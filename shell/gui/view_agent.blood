@@ -507,6 +507,18 @@ priv fn mode_button(mut v: ui.View<Msg>, key: str, label: str, pressed: bool, mo
     }
 }
 
+priv fn autonomy_button(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg, err_st: ui.StyleId, clear_st: ui.StyleId) needs { UiPrefs } {
+    let c = if active { c_err() } else { c_dim() }
+    let hc = if active { c_err() } else { c_hi() }
+    let st = v.style(ui.Style { color: .Some(c), hover_color: .Some(hc), inherit_hover: true, font: f_sans(12.0, F_SANS, 19.416) })
+    let ul_st = if active { err_st } else { clear_st }
+    v.col("autonomy", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, st)
+        v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st })
+    }
+}
+
 priv fn has_pending_question(s: State) -> bool {
     for ti in 0..s.turns.len() {
         for bi in 0..s.turns[ti].blocks.len() {
@@ -559,6 +571,14 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
     })
     let send_txt = if s.streaming { loc("Стоп", "Stop") } else { loc("Отправить", "Send") }
     let send_key = if s.streaming { "Esc" } else { "⏎" }
+    // Reserve a constant width for the send button across Send/Stop and RU/EN labels.
+    let send_font = f_sans(12.0, F_SANS, 19.416)
+    let send_alt_txt = if s.streaming { loc("Отправить", "Send") } else { loc("Стоп", "Stop") }
+    let send_alt_key = if s.streaming { "⏎" } else { "Esc" }
+    let send_w_cur = v.measure_text(send_txt, send_font) + 8.0 + v.measure_text(send_key, send_font)
+    let send_w_alt = v.measure_text(send_alt_txt, send_font) + 8.0 + v.measure_text(send_alt_key, send_font)
+    let send_w = if send_w_cur > send_w_alt { send_w_cur } else { send_w_alt }
+    let err_st = v.style(ui.Style { bg: .Some(c_err()) })
     v.col("dock", ui.Box {
         w: .Fill
         h: .Fixed { pt: dock_h }
@@ -648,9 +668,6 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                         v.row("mode", ui.Box { w: .Hug, align: .Center, gap: 13.0 }) { mut v =>
                             mode_button(mut v, "build", loc("Действие", "Act"), s.mode != "plan", .SetMode("build"), hi_st, clear_st)
                             mode_button(mut v, "plan", loc("План", "Plan"), s.mode == "plan", .SetMode("plan"), hi_st, clear_st)
-                            if !s.demo {
-                                mode_button(mut v, "autonomy", loc("Полная автономия", "Full autonomy"), s.autonomy, .ToggleAutonomy, hi_st, clear_st)
-                            }
                         }
                         v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
                         if s.streaming && !s.draft.trim().is_empty() {
@@ -666,10 +683,15 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                             }
                         }
                         if !state_txt.is_empty() { v.text("state", state_txt, m_st) }
-                        v.row("send", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                            v.on_click(if s.streaming { .CancelTurn } else { .SendPrompt })
-                            v.text("t", send_txt, send_st)
-                            v.text("i", send_key, send_st)
+                        v.row("tail", ui.Box { w: .Hug, align: .Center, gap: 13.0 }) { mut v =>
+                            if !s.demo {
+                                autonomy_button(mut v, loc("Полная автономия", "Full autonomy"), s.autonomy, .ToggleAutonomy, err_st, clear_st)
+                            }
+                            v.row("send", ui.Box { w: .Fixed { pt: send_w }, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                                v.on_click(if s.streaming { .CancelTurn } else { .SendPrompt })
+                                v.text("t", send_txt, send_st)
+                                v.text("i", send_key, send_st)
+                            }
                         }
                     }
                 }
