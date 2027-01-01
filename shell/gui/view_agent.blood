@@ -429,25 +429,19 @@ priv fn t_gap(mut v: ui.View<Msg>, key: str, h: f32, clear_st: ui.StyleId) {
 }
 
 priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui.StyleId, hi_st: ui.StyleId, spacer_st: ui.StyleId, spinner: u64, col_w: f32) needs { UiPrefs } {
-    let a_w = col_w - 34.0
-    let g_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
+    let a_w = col_w
     let q_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS_SEMI, 22.652))
     v.col("turn${ti}", ui.Box {
         w: .Fill
         pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: if last { 21.0 } else { 0.0 } }
     }) { mut v =>
-        v.row("qrow", ui.Box { w: .Fill, align: .Start }) { mut v =>
-            v.text_box("g", "›", .Fixed { pt: 34.0 }, .Hug, g_st)
-            v.col("qc", ui.Box {
-                w: .Fill
-                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 13.0 }
-            }) { mut v =>
-                v.text("q", t.question, q_st)
-            }
+        v.col("qc", ui.Box {
+            w: .Fill
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 13.0 }
+        }) { mut v =>
+            v.text("q", t.question, q_st)
         }
-        v.row("arow", ui.Box { w: .Fill, align: .Start }) { mut v =>
-            v.text_box("g", "π", .Fixed { pt: 34.0 }, .Hug, g_st)
-            v.col("a", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        v.col("a", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                 let cur_group: u64 = 0u64
                 let prev_margin: f32 = 0.0
                 let prev_prose = false
@@ -493,26 +487,19 @@ priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui
                 }
             }
         }
-    }
 }
 
-priv fn mode_button(mut v: ui.View<Msg>, key: str, label: str, pressed: bool, move msg: Msg, hi_st: ui.StyleId, clear_st: ui.StyleId) needs { UiPrefs } {
-    let c = if pressed { c_hi() } else { c_dim() }
-    let st = v.style(ui.Style { color: .Some(c), hover_color: .Some(c_hi()), inherit_hover: true, font: f_sans(12.0, F_SANS, 19.416) })
-    let ul_st = if pressed { hi_st } else { clear_st }
-    v.col(key, ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-        v.on_click(move msg)
-        v.text("t", label, st)
-        v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st })
-    }
-}
-
-priv fn autonomy_button(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg, err_st: ui.StyleId, clear_st: ui.StyleId) needs { UiPrefs } {
-    let c = if active { c_err() } else { c_dim() }
-    let hc = if active { c_err() } else { c_hi() }
+// Text toggle with an underline. The 3px top pad offsets the underline (1px + 2px gap)
+// so the label keeps the same optical center as neighboring single-line controls.
+priv fn underline_button(mut v: ui.View<Msg>, key: str, label: str, active: bool, active_col: ui.Color, move msg: Msg, ul_st: ui.StyleId) needs { UiPrefs } {
+    let c = if active { active_col } else { c_dim() }
+    let hc = if active { active_col } else { c_hi() }
     let st = v.style(ui.Style { color: .Some(c), hover_color: .Some(hc), inherit_hover: true, font: f_sans(12.0, F_SANS, 19.416) })
-    let ul_st = if active { err_st } else { clear_st }
-    v.col("autonomy", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box {
+        w: .Hug
+        gap: 2.0
+        pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
         v.on_click(move msg)
         v.text("t", label, st)
         v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st })
@@ -545,7 +532,6 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
         font: f_sans(14.0, F_SANS, 22.652)
         pad: ui.Insets.zero()
     })
-    let g_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
     let q_st = st_font(mut v, c_mute(), f_sans(12.0, F_SANS, 19.416))
     let m_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 17.8))
     let state_txt = if s.streaming && s.esc_armed {
@@ -572,12 +558,7 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
     let send_txt = if s.streaming { loc("Стоп", "Stop") } else { loc("Отправить", "Send") }
     let send_key = if s.streaming { "Esc" } else { "⏎" }
     // Reserve a constant width for the send button across Send/Stop and RU/EN labels.
-    let send_font = f_sans(12.0, F_SANS, 19.416)
-    let send_alt_txt = if s.streaming { loc("Отправить", "Send") } else { loc("Стоп", "Stop") }
-    let send_alt_key = if s.streaming { "⏎" } else { "Esc" }
-    let send_w_cur = v.measure_text(send_txt, send_font) + 8.0 + v.measure_text(send_key, send_font)
-    let send_w_alt = v.measure_text(send_alt_txt, send_font) + 8.0 + v.measure_text(send_alt_key, send_font)
-    let send_w = if send_w_cur > send_w_alt { send_w_cur } else { send_w_alt }
+    let send_w = if is_en() { 58.0 } else { 80.0 }
     let err_st = v.style(ui.Style { bg: .Some(c_err()) })
     v.col("dock", ui.Box {
         w: .Fill
@@ -595,7 +576,7 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                         v.col("queue", ui.Box {
                             w: .Fill
                             gap: 0.0
-                            pad: ui.Insets { left: 34.0, top: 0.0, right: 0.0, bottom: 5.0 }
+                            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 5.0 }
                         }) { mut v =>
                             let qshown = if s.queued.len() > 3u64 { 3u64 } else { s.queued.len() }
                             for qi in 0..qshown {
@@ -625,7 +606,6 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                         }
                     }
                     v.row("in_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
-                        v.text_box("g", "›", .Fixed { pt: 34.0 }, .Hug, g_st)
                         v.field("input", loc("Опишите задачу или наберите /", "Describe a task or type /"), s.draft,
                             ui.FieldSpec { w: .Fill, h: .Fixed { pt: 23.0 }, style: fld_st },
                             { move text => .SetDraft(move text) })
@@ -663,29 +643,45 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                         w: .Fill
                         align: .Center
                         gap: 21.0
-                        pad: ui.Insets { left: 34.0, top: 13.0, right: 0.0, bottom: 0.0 }
+                        pad: ui.Insets { left: 0.0, top: 13.0, right: 0.0, bottom: 0.0 }
                     }) { mut v =>
-                        v.row("mode", ui.Box { w: .Hug, align: .Center, gap: 13.0 }) { mut v =>
-                            mode_button(mut v, "build", loc("Действие", "Act"), s.mode != "plan", .SetMode("build"), hi_st, clear_st)
-                            mode_button(mut v, "plan", loc("План", "Plan"), s.mode == "plan", .SetMode("plan"), hi_st, clear_st)
-                        }
-                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-                        if s.streaming && !s.draft.trim().is_empty() {
-                            let steer_st = v.style(ui.Style {
+                        v.row("left", ui.Box { w: .Fill, align: .Center, justify: .Start }) { mut v =>
+                            let el_st = st_font(mut v, c_dim(), f_sans(12.0, F_SANS, 19.416))
+                            let ev_st = v.style(ui.Style {
                                 color: .Some(c_hi())
-                                hover_color: .Some(c_text())
+                                hover_color: .Some(c_hi())
                                 inherit_hover: true
                                 font: f_sans(12.0, F_SANS, 19.416)
                             })
-                            v.row("steer", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                v.on_click(.SendSteer)
-                                v.text("t", loc("Вмешаться", "Steer"), steer_st)
+                            let ec_st = st_font(mut v, c_dim(), f_mono(10.0, F_MONO, 14.0))
+                            let ev_txt = if s.telemetry.effort.is_empty() { "high".clone() } else { s.telemetry.effort.clone() }
+                            v.row("effortbtn", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.ToggleEffortMenu)
+                                v.text("l", loc("Рассуждения", "Reasoning"), el_st)
+                                v.text("v", ev_txt, ev_st)
+                                v.text("c", if s.effort_open { "▴" } else { "▾" }, ec_st)
                             }
                         }
-                        if !state_txt.is_empty() { v.text("state", state_txt, m_st) }
-                        v.row("tail", ui.Box { w: .Hug, align: .Center, gap: 13.0 }) { mut v =>
+                        v.row("mode", ui.Box { w: .Hug, align: .Center, gap: 13.0 }) { mut v =>
+                            underline_button(mut v, "build", loc("Действие", "Act"), s.mode != "plan", c_hi(), .SetMode("build"), if s.mode != "plan" { hi_st } else { clear_st })
+                            underline_button(mut v, "plan", loc("План", "Plan"), s.mode == "plan", c_hi(), .SetMode("plan"), if s.mode == "plan" { hi_st } else { clear_st })
+                        }
+                        v.row("rightcol", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                            if s.streaming && !s.draft.trim().is_empty() {
+                                let steer_st = v.style(ui.Style {
+                                    color: .Some(c_hi())
+                                    hover_color: .Some(c_text())
+                                    inherit_hover: true
+                                    font: f_sans(12.0, F_SANS, 19.416)
+                                })
+                                v.row("steer", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    v.on_click(.SendSteer)
+                                    v.text("t", loc("Вмешаться", "Steer"), steer_st)
+                                }
+                            }
+                            if !state_txt.is_empty() { v.text("state", state_txt, m_st) }
                             if !s.demo {
-                                autonomy_button(mut v, loc("Полная автономия", "Full autonomy"), s.autonomy, .ToggleAutonomy, err_st, clear_st)
+                                underline_button(mut v, "autonomy", loc("Автономия", "Full autonomy"), s.autonomy, c_err(), .ToggleAutonomy, if s.autonomy { err_st } else { clear_st })
                             }
                             v.row("send", ui.Box { w: .Fixed { pt: send_w }, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
                                 v.on_click(if s.streaming { .CancelTurn } else { .SendPrompt })

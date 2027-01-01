@@ -318,6 +318,9 @@ pub enum Msg {
     CompactNow
     ReloadMcp
     SetMode(str)
+    SetEffort(str)
+    ToggleEffortMenu
+    CloseEffortMenu
     CycleMode
     ToggleAutonomy
     SelectSession(str)
@@ -419,6 +422,7 @@ pub struct State {
     pub history_idx: i64 = -1i64
     pub history_draft: str = ""
     pub sessions_open: bool = false
+    pub effort_open: bool = false
     pub sessions_query: str = ""
     pub rename_id: str = ""
     pub rename_val: str = ""

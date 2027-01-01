@@ -831,6 +831,56 @@ priv fn draw_sessions_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) need
     }
 }
 
+// ---------- Reasoning-effort dropdown ----------
+priv fn draw_effort_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let left_w = vw * INV_PHI
+    let col_w = if left_w - 2.0 * LOG_X < COL_MAX { left_w - 2.0 * LOG_X } else { COL_MAX }
+    let menu_x = (left_w - col_w) * 0.5
+    let menu_w = 190.0
+    let dock_h = 21.0 + 1.0 + 13.0 + queue_panel_h(s) + 22.652 + 13.0 + 19.416
+    let menu_st = v.style(ui.Style {
+        bg: .Some(c_up())
+        border: .Some(c_line())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(4.0)
+    })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(c_sel())
+        radius: 5.0
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 }
+    })
+    v.stack("effortoverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(.CloseEffortMenu)
+        v.col("ewrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .End
+            pad: ui.Insets { left: menu_x, top: 0.0, right: 0.0, bottom: dock_h + 6.0 }
+        }) { mut v =>
+            v.col("emenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: menu_st, gap: 0.0 }) { mut v =>
+                let levels: Vec<str> = ["off".clone(), "low".clone(), "high".clone(), "xhigh".clone()]
+                for i in 0..levels.len() {
+                    let lv = levels[i]
+                    let active = s.telemetry.effort == lv
+                    let lcol = if active { c_hi() } else { c_text() }
+                    let st = st_font(mut v, lcol, f_sans(13.0, if active { F_SANS_SEMI } else { F_SANS }, 18.0))
+                    let dst = st_font(mut v, c_hi(), f_mono(10.0, F_MONO, 14.0))
+                    v.row("eo${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                        v.on_click(.SetEffort(lv.clone()))
+                        v.text("l", lv, st)
+                        if active { v.text("k", "●", dst) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------- Shortcuts help overlay ----------
 priv fn shortcut_row(mut v: ui.View<Msg>, key: str, k: str, desc: str) needs { UiPrefs } {
     let kst = st_font(mut v, c_hi(), f_mono(12.0, F_MONO, 18.0))
@@ -1196,6 +1246,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
             draw_slash_menu(s, vw, vh, mut v)
             draw_mention_menu(s, vw, vh, mut v)
             if s.sessions_open { draw_sessions_menu(s, vw, vh, mut v) }
+            if s.effort_open { draw_effort_menu(s, vw, vh, mut v) }
         }
     }
 }
@@ -2328,6 +2379,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.shortcuts_open = false
             s.sessions_open = false
             s.diff_open = false
+            s.effort_open = false
             s.palette_query = ""
             s.palette_sel = 0u64
             cmds.focus(ui.key("root").child("overlay").child("wrap").child("dialog").child("pinput").child("fp").child("pquery"))
@@ -2342,6 +2394,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.palette_open = false
             s.sessions_open = false
             s.diff_open = false
+            s.effort_open = false
         }
         .CloseShortcuts => {
             s.shortcuts_open = false
@@ -2356,6 +2409,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.palette_open = false
             s.shortcuts_open = false
             s.diff_open = false
+            s.effort_open = false
             if s.sessions_open && !s.demo {
                 spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
             }
@@ -2835,6 +2889,23 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
             }
         }
+        .SetEffort(e) => {
+            s.effort_open = false
+            if s.telemetry.effort != e {
+                s.telemetry.effort = e.clone()
+                if !s.demo { run_command_text(mut s, "/effort ${e}", 11u8) }
+            }
+        }
+        .ToggleEffortMenu => {
+            s.effort_open = !s.effort_open
+            s.sessions_open = false
+            s.palette_open = false
+            s.shortcuts_open = false
+            s.diff_open = false
+        }
+        .CloseEffortMenu => {
+            s.effort_open = false
+        }
         .ToggleAutonomy => {
             if s.autonomy {
                 s.autonomy = false
@@ -2886,6 +2957,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.shortcuts_open = false
             } else if s.diff_open {
                 s.diff_open = false
+            } else if s.effort_open {
+                s.effort_open = false
             } else if s.sessions_open {
                 s.sessions_open = false
             } else if s.streaming {
