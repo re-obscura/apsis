@@ -1,0 +1,35 @@
+# Build artifacts
+target/
+**/target/
+*.spv
+*.log
+
+# Local binaries and synced Blood package copies
+shell/bin/
+/tools/
+core/toolchain/
+core/vendor/
+core/.cargo/
+
+# Models and downloads
+models/
+*.gguf
+*.bin
+*.part
+*.aria2
+
+# Runtime state / secrets
+.apsis/
+*.pid
+permissions.local.json
+
+# Scratch / editor / OS
+.ruff_cache/
+__pycache__/
+.DS_Store
+*.swp
+*.png.tmp
+*.tmp
+
+# Forge build output
+forge/build/

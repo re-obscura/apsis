@@ -1,0 +1,3066 @@
+// Apsis Shell UI — shell, header, overlays, event pump, and backend wiring (1:1 to apsis-shell-ui-mockup.html).
+namespace apsis_shell
+
+// ---------- Small command tables ----------
+struct PalEntry { pub idx: u64, pub name: str, pub key: str, pub group: str = "Actions" }
+struct SlashEntry { pub cmd: str, pub desc: str }
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            i += 1u64
+        } else if b == 208u8 && i + 1u64 < s.len() {
+            let b2 = s.byte(i + 1u64)
+            if b2 >= 144u8 && b2 <= 159u8 {
+                // А-П -> а-п
+                out.push_byte(208u8)
+                out.push_byte(b2 + 32u8)
+                i += 2u64
+            } else if b2 >= 160u8 && b2 <= 175u8 {
+                // Р-Я -> р-я
+                out.push_byte(209u8)
+                out.push_byte(b2 - 32u8)
+                i += 2u64
+            } else if b2 == 129u8 {
+                // Ё -> ё
+                out.push_byte(209u8)
+                out.push_byte(145u8)
+                i += 2u64
+            } else {
+                out.push_byte(b)
+                out.push_byte(b2)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn palette_entries(s: State) -> Vec<PalEntry> needs { UiPrefs } {
+    let out: Vec<PalEntry> = [
+        PalEntry { idx: 0u64, name: loc("Открыть агента", "Open Agent"), key: "Alt 1" },
+        PalEntry { idx: 1u64, name: loc("Открыть мониторинг", "Open Monitor"), key: "Alt 2" },
+        PalEntry { idx: 2u64, name: loc("MCP и скиллы", "MCP & Skills"), key: "Alt 3" },
+        PalEntry { idx: 3u64, name: loc("Состояния", "States"), key: "Alt 4" },
+        PalEntry { idx: 4u64, name: loc("Новая сессия", "New session"), key: "Ctrl N" },
+        PalEntry { idx: 5u64, name: loc("Сжать контекст", "Compact context"), key: "/compact" },
+        PalEntry { idx: 6u64, name: loc("Отменить последний ход", "Undo last turn"), key: "/undo" },
+        PalEntry { idx: 7u64, name: loc("Форк сессии", "Fork session"), key: "/fork" },
+        PalEntry { idx: 8u64, name: loc("Переключить режим (план/действие)", "Switch mode (plan/act)"), key: "Shift Tab" },
+        PalEntry { idx: 9u64, name: loc("Уровень мышления: low", "Reasoning effort: low"), key: "/effort low" },
+        PalEntry { idx: 10u64, name: loc("Уровень мышления: high", "Reasoning effort: high"), key: "/effort high" },
+        PalEntry { idx: 11u64, name: loc("Уровень мышления: xhigh", "Reasoning effort: xhigh"), key: "/effort xhigh" },
+        PalEntry { idx: 12u64, name: loc("Перезагрузить MCP", "Reload MCP"), key: "/mcp reload" },
+        PalEntry { idx: 13u64, name: loc("Изменения последнего хода", "Last turn changes"), key: "/diff" },
+        PalEntry { idx: 14u64, name: loc("Разбивка контекста", "Context breakdown"), key: "/context" },
+        PalEntry { idx: 15u64, name: loc("Диагностика окружения", "Environment doctor"), key: "/doctor" },
+        PalEntry { idx: 16u64, name: loc("Горячие клавиши", "Keyboard shortcuts"), key: "Ctrl /" },
+        PalEntry { idx: 17u64, name: loc("Очистить очередь сессии", "Clear session queue"), key: "DELETE queue" },
+        PalEntry { idx: 18u64, name: loc("Локально сократить старые выводы", "Prune old outputs locally"), key: "/prune" },
+        PalEntry { idx: 19u64, name: loc("Полная автономия (без запросов разрешений)", "Full autonomy (no permission prompts)"), key: "/autonomy" },
+    ]
+    let theme_name = if UiPrefs.light() {
+        loc("Тема: переключить на тёмную", "Theme: switch to dark")
+    } else {
+        loc("Тема: переключить на светлую", "Theme: switch to light")
+    }
+    out.push(PalEntry { idx: 20u64, name: theme_name, key: "Ctrl T" })
+    let lang_name = if UiPrefs.en() {
+        loc("Язык: переключить на русский", "Language: switch to Russian")
+    } else {
+        loc("Язык: переключить на English", "Language: switch to English")
+    }
+    out.push(PalEntry { idx: 21u64, name: lang_name, key: "Ctrl L" })
+    out.push(PalEntry { idx: 22u64, name: loc("Показать план сессии", "Show session plan"), key: "/plan show", group: "Actions" })
+    out.push(PalEntry { idx: 23u64, name: loc("Изменения рабочего дерева", "Working tree changes"), key: "git diff", group: "Actions" })
+    for i in 0..out.len() {
+        let idx = out[i].idx
+        if idx <= 3u64 { out[i].group = "Navigation" }
+        else if idx >= 20u64 { out[i].group = "Settings" }
+    }
+    for i in 0..s.commands.len() {
+        let c = s.commands[i]
+        if c.source == "custom" {
+            let key = if c.hint.is_empty() { loc("команда", "command") } else { c.hint.clone() }
+            out.push(PalEntry { idx: 1000u64 + i, name: "/${c.name}", key: key, group: "Commands" })
+        }
+    }
+    for i in 0..s.sessions.len() {
+        if i >= 24u64 { break }
+        let it = s.sessions[i]
+        let mid = if it.id.len() > 10u64 { it.id[0u64..10u64].clone() } else { it.id.clone() }
+        out.push(PalEntry { idx: 5000u64 + i, name: it.title.clone(), key: mid, group: "Sessions" })
+    }
+    out
+}
+
+priv fn fuzzy_score(hay: str, needle: str) -> i32 {
+    if needle.is_empty() { return 0i32 }
+    let score = 0i32
+    let hi = 0u64
+    let nlen = needle.len()
+    let hlen = hay.len()
+    let matched = 0u64
+    let prev_was_boundary = true
+    while hi < hlen && matched < nlen {
+        let hb = hay.byte(hi)
+        let nb = needle.byte(matched)
+        if hb == nb {
+            score += 10i32
+            if prev_was_boundary { score += 8i32 }
+            if hi > 0u64 && hay.byte(hi - 1u64) == needle.byte(matched - 1u64) && matched > 0u64 { score += 6i32 }
+            matched += 1u64
+            prev_was_boundary = false
+        } else {
+            prev_was_boundary = hb == 32u8 || hb == 47u8 || hb == 95u8 || hb == 45u8
+            score -= 1i32
+        }
+        hi += 1u64
+    }
+    if matched < nlen { return -100000i32 }
+    score - hi.to_i32() / 8i32
+}
+
+priv fn palette_visible(s: State, query: str) -> Vec<PalEntry> needs { UiPrefs } {
+    let all = palette_entries(s)
+    let q = ascii_lower(query.trim())
+    let out: Vec<PalEntry> = []
+    for i in 0..all.len() {
+        let e = all[i]
+        let is_session = e.idx >= 5000u64
+        if s.palette_scope == 1u8 && is_session { continue }
+        if s.palette_scope == 2u8 && !is_session { continue }
+        let hay = ascii_lower("${e.name} ${e.key}")
+        if q.is_empty() || fuzzy_score(hay, q.clone()) > -99999i32 {
+            out.push(PalEntry { idx: e.idx, name: e.name.clone(), key: e.key.clone(), group: e.group.clone() })
+        }
+    }
+    if !q.is_empty() {
+        // Sort by fuzzy score descending (stable insertion sort for small lists).
+        for i in 1..out.len() {
+            let j = i
+            let cur = out[i].clone()
+            let cur_s = fuzzy_score(ascii_lower("${cur.name} ${cur.key}"), q.clone())
+            while j > 0u64 {
+                let prev = out[j - 1u64].clone()
+                let prev_s = fuzzy_score(ascii_lower("${prev.name} ${prev.key}"), q.clone())
+                if prev_s >= cur_s { break }
+                out[j] = prev
+                j -= 1u64
+            }
+            out[j] = cur
+        }
+    }
+    out
+}
+
+priv fn slash_visible(s: State) -> Vec<SlashEntry> needs { UiPrefs } {
+    let out: Vec<SlashEntry> = []
+    if s.slash_dismissed { return out }
+    if !s.draft.starts_with("/") { return out }
+    if s.draft.contains(" ") { return out }
+    let v = s.draft.trim()
+    if s.commands.len() > 0u64 {
+        for i in 0..s.commands.len() {
+            let c = s.commands[i]
+            let full = "/${c.name}"
+            if full.starts_with(v) && full != v {
+                let desc = if c.hint.is_empty() { c.description.clone() } else { "${c.description} · ${c.hint}" }
+                out.push(SlashEntry { cmd: full, desc: desc })
+            }
+        }
+        if out.len() == 0u64 {
+            let q = ascii_lower(v)
+            for i in 0..s.commands.len() {
+                let c = s.commands[i]
+                let full = "/${c.name}"
+                if ascii_lower("${full} ${c.description}").contains(q.clone()) {
+                    let desc = if c.hint.is_empty() { c.description.clone() } else { "${c.description} · ${c.hint}" }
+                    out.push(SlashEntry { cmd: full, desc: desc })
+                }
+            }
+        }
+        return out
+    }
+    let all: Vec<SlashEntry> = [
+        SlashEntry { cmd: "/plan", desc: loc("сначала составить план", "make a plan first") },
+        SlashEntry { cmd: "/build", desc: loc("выйти из плана", "exit plan mode") },
+        SlashEntry { cmd: "/compact", desc: loc("сжать контекст", "compact context") },
+        SlashEntry { cmd: "/prune", desc: loc("сократить старые выводы", "prune old outputs") },
+        SlashEntry { cmd: "/diff", desc: loc("изменения последнего хода", "last turn changes") },
+        SlashEntry { cmd: "/undo", desc: loc("отменить последний шаг", "undo the last step") },
+        SlashEntry { cmd: "/fork", desc: loc("форк сессии", "fork session") },
+        SlashEntry { cmd: "/stats", desc: loc("открыть мониторинг", "open monitor") },
+        SlashEntry { cmd: "/new", desc: loc("новая сессия", "new session") },
+    ]
+    for i in 0..all.len() {
+        let e = all[i]
+        if e.cmd.starts_with(v) && e.cmd != v {
+            out.push(SlashEntry { cmd: e.cmd.clone(), desc: e.desc.clone() })
+        }
+    }
+    out
+}
+
+priv fn tab_from_env() -> Tab needs { std.sys.Env } {
+    let raw = std.sys.Env.var("APSIS_SHELL_VIEW") ?? ""
+    match raw.trim() {
+        "monitor" => .Monitor
+        "extensions" => .Extensions
+        "mcp" => .Extensions
+        "skills" => .Extensions
+        "states" => .States
+        _ => .Agent
+    }
+}
+
+priv fn has_demo_flag() -> bool needs { std.sys.Env } {
+    let env_demo = (std.sys.Env.var("APSIS_DEMO") ?? "").trim()
+    if env_demo == "1" { return true }
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--demo" { return true }
+    }
+    false
+}
+
+priv fn gui_port() -> u16 needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("APSIS_SHELL_PORT") ?? std.sys.Env.var("APSIS_GUI_PORT") ?? "").trim()
+    if raw.is_empty() { return DEFAULT_PORT }
+    std.num.parse_u16(raw) catch { _ => DEFAULT_PORT }
+}
+
+// ---------- Header ----------
+priv fn nav_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, target: Tab) needs { UiPrefs } {
+    v.stack(key, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+        v.col("tc", ui.Box { w: .Hug, h: .Fill, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style {
+                color: .Some(if active { c_hi() } else { c_dim() })
+                hover_color: .Some(if active { c_hi() } else { c_text() })
+                font: f_sans(14.0, F_SANS, 22.652)
+            })
+            v.text("tx", label, st)
+        }
+        if active {
+            v.col("ul", ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
+                let ust = v.style(ui.Style { bg: .Some(c_hi()) })
+                v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ust })
+            }
+        }
+    }
+    v.on_click(.SelectTab(target))
+}
+
+priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let left_w = vw * INV_PHI
+    let right_w = vw - left_w
+    v.col("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, gap: 0.0 }) { mut v =>
+        v.row("hmain", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H - 1.0 }, gap: 0.0 }) { mut v =>
+            v.row("hl", ui.Box {
+                w: .Fixed { pt: left_w }
+                h: .Fill
+                align: .Center
+                gap: 34.0
+                pad: ui.Insets { left: 34.0, top: 0.0, right: 34.0, bottom: 0.0 }
+            }) { mut v =>
+                v.row("nav", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 21.0 }) { mut v =>
+                    nav_tab(mut v, "t0", loc("Агент", "Agent"), s.tab is .Agent, .Agent)
+                    nav_tab(mut v, "t1", loc("Мониторинг", "Monitor"), s.tab is .Monitor, .Monitor)
+                    nav_tab(mut v, "t2", loc("MCP и скиллы", "MCP & Skills"), s.tab is .Extensions, .Extensions)
+                    nav_tab(mut v, "t3", loc("Состояния", "States"), s.tab is .States, .States)
+                }
+            }
+            let vline = v.style(ui.Style { bg: .Some(c_line()) })
+            v.rect("vsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: vline })
+            v.row("hr", ui.Box {
+                w: .Fixed { pt: right_w - 1.0 }
+                h: .Fill
+                align: .Center
+                justify: .SpaceBetween
+                pad: ui.Insets { left: 34.0, top: 0.0, right: 8.0, bottom: 0.0 }
+            }) { mut v =>
+                v.row("open", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 13.0 }) { mut v =>
+                    let ot = v.style(ui.Style {
+                        color: .Some(c_hi())
+                        font: f_sans(14.0, F_SANS, 22.652)
+                    })
+                    let kt = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(11.0, F_MONO, 0.0) })
+                    v.row("ttl", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                        v.on_click(.ToggleSessions)
+                        v.text("t", s.session_title, ot)
+                        v.text("c", "⌄", ot)
+                    }
+                    v.row("kb", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                        v.on_click(.OpenPalette)
+                        v.text("k", "Ctrl K", kt)
+                    }
+                }
+                v.row("win", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+                    v.row("bmin", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon_min(mut c) }
+                    }
+                    v.row("bmax", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.ToggleFullscreen)
+                        v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon_max(mut c) }
+                    }
+                    v.row("bcls", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.Quit)
+                        v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon_close(mut c) }
+                    }
+                }
+            }
+        }
+        let bline = v.style(ui.Style { bg: .Some(c_line()) })
+        v.rect("hline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: bline })
+    }
+}
+
+// ---------- Full-autonomy confirmation dialog ----------
+priv fn draw_autonomy_confirm(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    v.stack("autooverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let bst = v.style(ui.Style { bg: .Some(c_backdrop()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: bst })
+        v.col("wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            let dst = v.style(ui.Style {
+                bg: .Some(c_up())
+                border: .Some(c_dialog_border())
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.all(20.0)
+            })
+            v.col("dialog", ui.Box { w: .Fixed { pt: 448.0 }, h: .Hug, style: dst, gap: 12.0 }) { mut v =>
+                let t_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS_SEMI, 21.0))
+                let p_st = st_font(mut v, c_text(), f_sans(13.0, F_SANS, 20.0))
+                let m_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                let chk_st = st_font(mut v, if s.autonomy_checked { c_hi() } else { c_mute() }, f_sans(13.0, F_SANS, 20.0))
+                v.text("t", loc("Включить полную автономию?", "Enable full autonomy?"), t_st)
+                v.text("p", loc("Агент будет выполнять команды и правки без запросов подтверждения (sandbox: full-access, approvals: unattended). Явные deny-правила и план-режим сохраняются.", "The agent will run commands and edits without asking for approval (sandbox: full-access, approvals: unattended). Explicit deny rules and plan mode still apply."), p_st)
+                v.row("chk", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.on_click(.ToggleAutonomyChecked)
+                    let box_txt = if s.autonomy_checked { "[x]" } else { "[ ]" }
+                    v.text("b", box_txt, m_st)
+                    v.text("l", loc("Я понимаю риск и включаю автономию", "I understand the risk and want to enable autonomy"), chk_st)
+                }
+                v.row("btns", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 18.0 }) { mut v =>
+                    let cancel_st = v.style(ui.Style {
+                        color: .Some(c_mute())
+                        hover_color: .Some(c_hi())
+                        inherit_hover: true
+                        font: f_mono(12.0, F_MONO, 16.0)
+                    })
+                    let ok_col = if s.autonomy_checked { c_err() } else { c_dim() }
+                    let ok_st = v.style(ui.Style {
+                        color: .Some(ok_col)
+                        hover_color: .Some(if s.autonomy_checked { c_err() } else { c_dim() })
+                        inherit_hover: true
+                        font: f_mono(12.0, F_MONO, 16.0)
+                    })
+                    v.row("cancel", ui.Box { w: .Hug }) { mut v =>
+                        v.on_click(.CancelAutonomy)
+                        v.text("t", loc("Отмена", "Cancel"), cancel_st)
+                    }
+                    v.row("ok", ui.Box { w: .Hug }) { mut v =>
+                        if s.autonomy_checked { v.on_click(.ConfirmAutonomy) }
+                        v.text("t", loc("Включить", "Enable"), ok_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Command palette (dialog) ----------
+priv fn draw_palette(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    v.stack("overlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let bst = v.style(ui.Style { bg: .Some(c_backdrop()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: bst })
+        v.on_click(.ClosePalette)
+        let top_pad = vh * 0.14
+        let dlg_w = if vw * 0.92 < 480.0 { vw * 0.92 } else { 480.0 }
+        v.col("wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Start
+            pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            let dst = v.style(ui.Style {
+                bg: .Some(c_up())
+                border: .Some(c_dialog_border())
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.all(5.0)
+            })
+            v.col("dialog", ui.Box { w: .Fixed { pt: dlg_w }, h: .Hug, style: dst, gap: 0.0 }) { mut v =>
+                v.on_click(.SetPaletteQuery(s.palette_query.clone()))
+                v.col("pinput", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                    v.col("fp", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 13.0 }
+                    }) { mut v =>
+                        let fst = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(ui.Color.clear())
+                            pressed_bg: .Some(ui.Color.clear())
+                            pad: ui.Insets.zero()
+                            color: .Some(c_text())
+                            caret_ink: .Some(c_hi())
+                            font: f_sans(14.0, F_SANS, 22.652)
+                        })
+                        v.field("pquery", loc("Что сделать?", "What to do?"), s.palette_query, ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 22.66 }
+                            style: fst
+                        }, { move tx => .SetPaletteQuery(move tx) })
+                        v.on_key(.Enter, ui.Mods {}, .PaletteSubmit)
+                        v.on_key(.Escape, ui.Mods {}, .ClosePalette)
+                        v.on_key(.Up, ui.Mods {}, .SlashUp)
+                        v.on_key(.Down, ui.Mods {}, .SlashDown)
+                    }
+                    let lts = v.style(ui.Style { bg: .Some(c_line()) })
+                    v.rect("pline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: lts })
+                }
+                if s.palette_scope > 0u8 || !s.palette_query.is_empty() || true {
+                    let scope_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                    let scope_hi = st_font(mut v, c_hi(), f_mono(11.0, F_MONO, 14.0))
+                    v.row("scopes", ui.Box {
+                        w: .Fill
+                        align: .Center
+                        gap: 14.0
+                        pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 4.0 }
+                    }) { mut v =>
+                        v.row("sa", ui.Box { w: .Hug }) { mut v =>
+                            v.on_click(.SetPaletteScope(0u8))
+                            v.text("t", loc("Все", "All"), if s.palette_scope == 0u8 { scope_hi } else { scope_st })
+                        }
+                        v.row("sb", ui.Box { w: .Hug }) { mut v =>
+                            v.on_click(.SetPaletteScope(1u8))
+                            v.text("t", loc("Действия", "Actions"), if s.palette_scope == 1u8 { scope_hi } else { scope_st })
+                        }
+                        v.row("sc", ui.Box { w: .Hug }) { mut v =>
+                            v.on_click(.SetPaletteScope(2u8))
+                            v.text("t", loc("Сессии", "Sessions"), if s.palette_scope == 2u8 { scope_hi } else { scope_st })
+                        }
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        v.text("hint", loc("↑↓ · ⏎ · Esc", "↑↓ · ⏎ · Esc"), scope_st)
+                    }
+                }
+                let vis = palette_visible(s, s.palette_query)
+                let total = vis.len()
+                let sel = if total > 0u64 && s.palette_sel < total { s.palette_sel } else { 0u64 }
+                let max_rows = 10u64
+                let start = if total > max_rows {
+                    let half = 4u64
+                    if sel > half && sel - half + max_rows > total { total - max_rows }
+                    else if sel > half { sel - half }
+                    else { 0u64 }
+                } else { 0u64 }
+                let shown = if total - start > max_rows { max_rows } else { total - start }
+                let prev_group = ""
+                for j in 0..shown {
+                    let i = start + j
+                    let e = vis[i]
+                    if e.group != prev_group {
+                        prev_group = e.group.clone()
+                        let gst = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                        v.row("ph${i}", ui.Box {
+                            w: .Fill
+                            pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 2.0 }
+                        }) { mut v =>
+                            v.text("g", e.group, gst)
+                        }
+                    }
+                    let is_sel = i == sel
+                    let rbg = if is_sel { c_sel() } else { ui.Color.clear() }
+                    let rcol = if is_sel { c_hi() } else { c_mute() }
+                    let rst = v.style(ui.Style {
+                        bg: .Some(rbg)
+                        hover_bg: .Some(c_sel())
+                        radius: 5.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
+                    })
+                    v.row("ci${i}", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        style: rst
+                        align: .Center
+                        justify: .SpaceBetween
+                        gap: 13.0
+                    }) { mut v =>
+                        v.on_click(.RunPalette(e.idx))
+                        let ts = v.style(ui.Style { color: .Some(rcol), font: f_sans(14.0, F_SANS, 22.652) })
+                        v.text("nm", e.name, ts)
+                        v.text("ky", e.key, ts)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Slash autocomplete menu (overlay above composer) ----------
+priv fn draw_slash_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let items = slash_visible(s)
+    if items.len() == 0u64 { return }
+    let left_w = vw * INV_PHI
+    let avail = left_w - 110.0
+    let prompt_w = if avail < COL_MAX { avail } else { COL_MAX }
+    let prompt_left = (left_w - prompt_w) * 0.5
+    let menu_left = prompt_left + 34.0
+    let menu_w = if prompt_w * 0.8 < 360.0 { prompt_w * 0.8 } else { 360.0 }
+    let qh = queue_panel_h(s)
+    let prompt_h = 1.0 + 13.0 + qh + 23.0 + 13.0 + 19.42
+    let prompt_top = vh - 21.0 - prompt_h
+    let row_h = 32.65
+    let total = items.len()
+    let sel_idx = if s.slash_sel < total { s.slash_sel } else { 0u64 }
+    let max_rows = 8u64
+    let start = if total > max_rows {
+        let half = 3u64
+        if sel_idx > half && sel_idx - half + max_rows > total { total - max_rows }
+        else if sel_idx > half { sel_idx - half }
+        else { 0u64 }
+    } else { 0u64 }
+    let shown = if total - start > max_rows { max_rows } else { total - start }
+    let menu_h = 8.0 + shown.to_f32() * row_h
+    let menu_top = prompt_top - 5.0 - menu_h
+    let top_pad = if menu_top > 0.0 { menu_top } else { 0.0 }
+
+    v.col("slashoverlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: menu_left, top: top_pad, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        let mst = v.style(ui.Style {
+            bg: .Some(c_up())
+            border: .Some(c_line())
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.all(4.0)
+        })
+        v.col("menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: mst, gap: 0.0 }) { mut v =>
+            for j in 0..shown {
+                let i = start + j
+                let e = items[i]
+                let sel = i == sel_idx
+                let rbg = if sel { c_sel() } else { ui.Color.clear() }
+                let rcol = if sel { c_hi() } else { c_mute() }
+                let rst = v.style(ui.Style {
+                    bg: .Some(rbg)
+                    hover_bg: .Some(c_sel())
+                    radius: 5.0
+                    pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
+                })
+                v.row("mi${i}", ui.Box { w: .Fill, h: .Hug, style: rst, align: .Center, gap: 13.0 }) { mut v =>
+                    v.on_click(.PickSlash(e.cmd.clone()))
+                    v.row("cw", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }) { mut v =>
+                        let ct = v.style(ui.Style { color: .Some(c_hi()), font: f_mono(12.5, F_MONO, 0.0) })
+                        v.text("c", e.cmd, ct)
+                    }
+                    let dt = v.style(ui.Style { color: .Some(rcol), font: f_sans(14.0, F_SANS, 22.652) })
+                    let dfont = f_sans(14.0, F_SANS, 22.652)
+                    let davail = menu_w - 8.0 - 20.0 - 76.0 - 13.0
+                    let dshort = ellipsize(mut v, e.desc, dfont, davail)
+                    v.text("d", dshort, dt)
+                }
+            }
+        }
+    }
+}
+
+// ---------- @ file mention menu ----------
+priv fn draw_mention_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    if !mention_open(s) { return }
+    let ms = mention_matches(s)
+    if ms.len() == 0u64 { return }
+    let left_w = vw * INV_PHI
+    let avail = left_w - 110.0
+    let prompt_w = if avail < COL_MAX { avail } else { COL_MAX }
+    let prompt_left = (left_w - prompt_w) * 0.5
+    let menu_left = prompt_left + 34.0
+    let menu_w = if prompt_w * 0.8 < 360.0 { prompt_w * 0.8 } else { 360.0 }
+    let qh = queue_panel_h(s)
+    let prompt_h = 1.0 + 13.0 + qh + 23.0 + 13.0 + 19.42
+    let prompt_top = vh - 21.0 - prompt_h
+    let row_h = 26.0
+    let total = ms.len()
+    let max_rows = 8u64
+    let sel_idx = if s.mention_sel < total { s.mention_sel } else { 0u64 }
+    let start = if total > max_rows {
+        let half = 3u64
+        if sel_idx > half && sel_idx - half + max_rows > total { total - max_rows }
+        else if sel_idx > half { sel_idx - half }
+        else { 0u64 }
+    } else { 0u64 }
+    let shown = if total - start > max_rows { max_rows } else { total - start }
+    let menu_h = 8.0 + shown.to_f32() * row_h
+    let menu_top = prompt_top - 5.0 - menu_h
+    let top_pad = if menu_top > 0.0 { menu_top } else { 0.0 }
+    v.col("mentionoverlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: menu_left, top: top_pad, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        let mst = v.style(ui.Style {
+            bg: .Some(c_up())
+            border: .Some(c_line())
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.all(4.0)
+        })
+        v.col("mmenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: mst, gap: 0.0 }) { mut v =>
+            for j in 0..shown {
+                let i = start + j
+                let f = ms[i]
+                let sel = i == sel_idx
+                let rbg = if sel { c_sel() } else { ui.Color.clear() }
+                let rcol = if sel { c_hi() } else { c_mute() }
+                let rst = v.style(ui.Style {
+                    bg: .Some(rbg)
+                    hover_bg: .Some(c_sel())
+                    radius: 5.0
+                    pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }
+                })
+                let ff = f_mono(12.0, F_MONO, 18.0)
+                let fit = ellipsize(mut v, f, ff, menu_w - 28.0)
+                v.row("mm${i}", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: row_h }
+                    style: rst
+                    align: .Center
+                }) { mut v =>
+                    v.on_click(.PickMention(i))
+                    let ft = v.style(ui.Style { color: .Some(rcol), font: ff })
+                    v.text("f", fit, ft)
+                }
+            }
+        }
+    }
+}
+
+// ---------- Session picker (live mode enhancement; closed state is 1:1 mockup) ----------
+priv fn draw_sessions_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let left_w = vw * INV_PHI
+    let menu_w = 360.0
+    let left_pad = left_w + 1.0 + 34.0
+    let top_pad = HEADER_H + 4.0
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let menu_st = v.style(ui.Style {
+        bg: .Some(c_up())
+        border: .Some(c_line())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(4.0)
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(c_line()) })
+    let title_f = f_sans(13.0, F_SANS, 18.0)
+    let meta_f = f_mono(11.0, F_MONO, 14.0)
+    v.stack("sessoverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(.CloseSessions)
+        v.col("swrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets { left: left_pad, top: top_pad, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.col("smenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: menu_st, gap: 0.0 }) { mut v =>
+                // New session action
+                let nst = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(c_sel())
+                    radius: 5.0
+                    pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 }
+                })
+                v.row("newrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 13.0, style: nst }) { mut v =>
+                    v.on_click(.NewSession)
+                    let nt = st_font(mut v, c_hi(), title_f)
+                    let nk = st_font(mut v, c_dim(), meta_f)
+                    v.text("n", loc("Новая сессия", "New session"), nt)
+                    v.text("k", "Ctrl N", nk)
+                }
+                v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                let sfst = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(ui.Color.clear())
+                    pressed_bg: .Some(ui.Color.clear())
+                    pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
+                    color: .Some(c_text())
+                    caret_ink: .Some(c_hi())
+                    font: f_sans(13.0, F_SANS, 18.0)
+                })
+                v.field("squery", loc("Поиск по названию…", "Search by name…"), s.sessions_query, ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 22.0 }
+                    style: sfst
+                }, { move txt => .SetSessionsQuery(move txt) })
+                if s.rename_id.is_empty() {
+                    v.on_key(.Escape, ui.Mods {}, .CloseSessions)
+                    v.on_key(.Enter, ui.Mods {}, .SessionsPick)
+                    v.on_key(.Up, ui.Mods {}, .SessionsUp)
+                    v.on_key(.Down, ui.Mods {}, .SessionsDown)
+                }
+                v.rect("sep2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                if !s.rename_id.is_empty() {
+                    let rnst = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(ui.Color.clear())
+                        pressed_bg: .Some(ui.Color.clear())
+                        pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0 }
+                        color: .Some(c_text())
+                        caret_ink: .Some(c_hi())
+                        font: f_sans(13.0, F_SANS, 18.0)
+                    })
+                    v.col("rnbox", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 3.0
+                        pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 4.0 }
+                    }) { mut v =>
+                        let rl = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+                        v.text("rnl", loc("Имя сессии · Enter сохранить · Esc отмена", "Session name · Enter to save · Esc to cancel"), rl)
+                        v.field("rnval", loc("Введите имя…", "Enter a name…"), s.rename_val, ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 22.0 }
+                            style: rnst
+                        }, { move txt => .SetRenameVal(move txt) })
+                        v.on_key(.Enter, ui.Mods {}, .SubmitRename)
+                        v.on_key(.Escape, ui.Mods {}, .CancelRename)
+                    }
+                    v.rect("rsep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                }
+                let sq = ascii_lower(s.sessions_query.trim())
+                let filtered: Vec<u64> = []
+                for i in 0..s.sessions.len() {
+                    if sq.is_empty() || ascii_lower(s.sessions[i].title.clone()).contains(sq.clone()) {
+                        filtered.push(i)
+                    }
+                }
+                if s.sessions.len() == 0u64 {
+                    let et = st_font(mut v, c_dim(), f_sans(12.0, F_SANS, 18.0))
+                    v.col("empty", ui.Box {
+                        w: .Fill
+                        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                    }) { mut v =>
+                        v.text("t", loc("Сессий пока нет", "No sessions yet"), et)
+                    }
+                } else if filtered.len() == 0u64 {
+                    let et = st_font(mut v, c_dim(), f_sans(12.0, F_SANS, 18.0))
+                    v.col("empty", ui.Box {
+                        w: .Fill
+                        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                    }) { mut v =>
+                        v.text("t", loc("Ничего не найдено", "Nothing found"), et)
+                    }
+                } else {
+                    let shown_n = if filtered.len() > 30u64 { 30u64 } else { filtered.len() }
+                    let list_h = if shown_n > 10u64 { 300.0 } else { shown_n.to_f32() * 31.0 }
+                    v.scroll("slist", ui.Box { w: .Fill, h: .Fixed { pt: list_h } }) { mut v =>
+                        v.col("slistc", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                            for j in 0..shown_n {
+                                let i = filtered[j]
+                                let it = s.sessions[i]
+                                let active = it.id == s.active_session_id
+                                let kbsel = j == s.sessions_sel
+                                let rbg = if active || kbsel { c_sel() } else { ui.Color.clear() }
+                                let rst = v.style(ui.Style {
+                                    bg: .Some(rbg)
+                                    hover_bg: .Some(c_sel())
+                                    radius: 5.0
+                                    pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
+                                })
+                                let tcol = if active { c_hi() } else { c_mute() }
+                                let tf = st_font(mut v, tcol, title_f)
+                                let mf = st_font(mut v, c_dim(), meta_f)
+                                let mtxt = "${it.turns}"
+                                let act_w = if s.delete_id == it.id { 130.0 } else if active { 84.0 } else { 118.0 }
+                                let avail = menu_w - 20.0 - 13.0 - 34.0 - act_w
+                                let ttl = ellipsize(mut v, it.title, title_f, avail)
+                                v.row("sr${i}", ui.Box {
+                                    w: .Fill
+                                    h: .Fixed { pt: 31.0 }
+                                    align: .Center
+                                    justify: .SpaceBetween
+                                    gap: 6.0
+                                    style: rst
+                                }) { mut v =>
+                                    v.row("sm${i}", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                        v.on_click(.SelectSession(it.id.clone()))
+                                        v.text("t", ttl, tf)
+                                        v.text("m", mtxt, mf)
+                                    }
+                                    let bst = v.style(ui.Style {
+                                        color: .Some(c_dim())
+                                        hover_color: .Some(c_hi())
+                                        font: f_mono(10.5, F_MONO, 14.0)
+                                    })
+                                    if s.delete_id == it.id {
+                                        v.row("dc${i}", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                                            let qt = st_font(mut v, c_err(), f_mono(10.5, F_MONO, 14.0))
+                                            v.text("q", loc("Удалить?", "Delete?"), qt)
+                                            v.row("dy${i}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 } }) { mut v =>
+                                                v.on_click(.ConfirmDelete(it.id.clone()))
+                                                v.text("t", loc("да", "yes"), bst)
+                                            }
+                                            v.row("dn${i}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 } }) { mut v =>
+                                                v.on_click(.CancelDelete)
+                                                v.text("t", loc("нет", "no"), bst)
+                                            }
+                                        }
+                                    } else {
+                                        v.row("ac${i}", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                                            v.row("rn${i}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 } }) { mut v =>
+                                                v.on_click(.StartRename(it.id.clone(), it.title.clone()))
+                                                v.text("t", loc("имя", "rename"), bst)
+                                            }
+                                            v.row("fk${i}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 } }) { mut v =>
+                                                v.on_click(.ForkSession(it.id.clone()))
+                                                v.text("t", loc("форк", "fork"), bst)
+                                            }
+                                            if !active {
+                                                v.row("dl${i}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 } }) { mut v =>
+                                                    v.on_click(.AskDelete(it.id.clone()))
+                                                    v.text("t", "×", bst)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Shortcuts help overlay ----------
+priv fn shortcut_row(mut v: ui.View<Msg>, key: str, k: str, desc: str) needs { UiPrefs } {
+    let kst = st_font(mut v, c_hi(), f_mono(12.0, F_MONO, 18.0))
+    let dst = st_font(mut v, c_text(), f_sans(13.0, F_SANS, 18.0))
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 13.0 }) { mut v =>
+        v.col("kb", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug }) { mut v =>
+            v.text("t", k, kst)
+        }
+        v.text("d", desc, dst)
+    }
+}
+
+priv fn shortcut_section(mut v: ui.View<Msg>, key: str, label: str) needs { UiPrefs } {
+    let st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    v.row(key, ui.Box {
+        w: .Fill
+        align: .Center
+        pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        v.text("t", label, st)
+    }
+}
+
+priv fn draw_shortcuts(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let bst = v.style(ui.Style { bg: .Some(c_backdrop()) })
+    v.stack("shoverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: bst })
+        v.on_click(.CloseShortcuts)
+        v.col("wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let dst = v.style(ui.Style {
+                bg: .Some(c_up())
+                border: .Some(c_dialog_border())
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 20.0 }
+            })
+            let sep = v.style(ui.Style { bg: .Some(c_line()) })
+            v.col("dlg", ui.Box { w: .Fixed { pt: 580.0 }, h: .Hug, style: dst, gap: 6.0 }) { mut v =>
+                v.on_click(.OpenShortcuts)
+                let hst = st_font(mut v, c_hi(), f_sans(15.0, F_SANS_SEMI, 21.0))
+                let hnt = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                v.row("hd", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween }) { mut v =>
+                    v.text("t", loc("Горячие клавиши", "Keyboard shortcuts"), hst)
+                    v.text("h", loc("Esc — закрыть", "Esc to close"), hnt)
+                }
+                v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep })
+                shortcut_section(mut v, "snav", loc("НАВИГАЦИЯ", "NAVIGATION"))
+                shortcut_row(mut v, "r0", "Ctrl K", loc("Палитра команд: вкладки, сессии, режимы, действия", "Command palette: tabs, sessions, modes, actions"))
+                shortcut_row(mut v, "r1", "Ctrl N", loc("Новая сессия", "New session"))
+                shortcut_row(mut v, "r2", "Ctrl /", loc("Эта справка", "This help"))
+                shortcut_row(mut v, "r3", "Alt 1..4", loc("Агент · Мониторинг · MCP и скиллы · Состояния", "Agent · Monitor · MCP & Skills · States"))
+                shortcut_section(mut v, "sin", loc("ВВОД И РЕЖИМЫ", "INPUT & MODES"))
+                shortcut_row(mut v, "r4", "Shift Tab", loc("Переключить режим: действие ↔ план", "Switch mode: act ↔ plan"))
+                shortcut_row(mut v, "r5", "Enter", loc("Отправить сообщение или выполнить команду", "Send a message or run a command"))
+                shortcut_row(mut v, "r6", "Esc", loc("Закрыть окно / отменить ход (дважды — стоп)", "Close window / cancel turn (double-tap to stop)"))
+                shortcut_row(mut v, "r7", "Up / Down", loc("История ввода и навигация в меню", "Input history and menu navigation"))
+                shortcut_row(mut v, "r9", "/", loc("Меню слэш-команд (включая пользовательские)", "Slash-command menu (including custom)"))
+                shortcut_section(mut v, "sperm", loc("РАЗРЕШЕНИЯ И ОЧЕРЕДЬ", "APPROVALS & QUEUE"))
+                shortcut_row(mut v, "r8", "y / a / n", loc("Подтвердить · всегда в сессии · отклонить с причиной", "Approve · always in session · deny with feedback"))
+                shortcut_row(mut v, "r10", loc("очередь", "queue"), loc("Сообщения во время ответа ждут хода; клик — правка или удаление", "Messages sent while busy wait for the turn; click to edit or remove"))
+                shortcut_section(mut v, "schg", loc("ИЗМЕНЕНИЯ И ВИД", "CHANGES & VIEW"))
+                shortcut_row(mut v, "r11", "/diff", loc("Изменения хода или рабочего дерева, откат", "Last turn or working tree changes, rewind"))
+                shortcut_row(mut v, "r12", "Ctrl T", loc("Переключить тему (тёмная/светлая)", "Toggle theme (dark/light)"))
+                shortcut_row(mut v, "r13", "Ctrl L", loc("Переключить язык (русский/English)", "Toggle language (Russian/English)"))
+                let _ = vw
+                let _ = vh
+                let _ = s
+            }
+        }
+    }
+}
+
+// ---------- Diff overlay (/diff) ----------
+priv fn draw_diff_overlay(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let bst = v.style(ui.Style { bg: .Some(c_backdrop()) })
+    let dlg_w = if vw * 0.86 < 880.0 { vw * 0.86 } else { 880.0 }
+    let body_max = if vh * 0.56 < 460.0 { vh * 0.56 } else { 460.0 }
+    let line_w = dlg_w - 44.0
+    v.stack("diffoverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: bst })
+        v.on_click(.CloseDiff)
+        v.col("wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let dst = v.style(ui.Style {
+                bg: .Some(c_up())
+                border: .Some(c_dialog_border())
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 22.0, top: 18.0, right: 22.0, bottom: 16.0 }
+            })
+            let sep = v.style(ui.Style { bg: .Some(c_line()) })
+            v.col("dlg", ui.Box { w: .Fixed { pt: dlg_w }, h: .Hug, style: dst, gap: 10.0 }) { mut v =>
+                v.on_click(.Noop)
+                let hst = st_font(mut v, c_hi(), f_sans(15.0, F_SANS_SEMI, 21.0))
+                let hnt = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                let sum_f = f_mono(11.5, F_MONO, 16.0)
+                let add_st = st_font(mut v, c_add(), sum_f)
+                let del_st = st_font(mut v, c_err(), sum_f)
+                v.row("hd", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("dhl", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("t", loc("Изменения", "Changes"), hst)
+                        let src_on = v.style(ui.Style {
+                            color: .Some(c_hi())
+                            font: f_mono(11.0, F_MONO, 14.0)
+                        })
+                        let src_off = v.style(ui.Style {
+                            color: .Some(c_dim())
+                            hover_color: .Some(c_hi())
+                            inherit_hover: true
+                            font: f_mono(11.0, F_MONO, 14.0)
+                        })
+                        v.row("s0", ui.Box { w: .Hug }) { mut v =>
+                            v.on_click(.SetDiffSource(0u8))
+                            if s.diff_source == 0u8 { v.text("t", loc("Последний ход", "Last turn"), src_on) } else { v.text("t", loc("Последний ход", "Last turn"), src_off) }
+                        }
+                        v.row("s1", ui.Box { w: .Hug }) { mut v =>
+                            v.on_click(.SetDiffSource(1u8))
+                            if s.diff_source == 1u8 { v.text("t", loc("Рабочее дерево", "Working tree"), src_on) } else { v.text("t", loc("Рабочее дерево", "Working tree"), src_off) }
+                        }
+                    }
+                    v.text("h", loc("Esc — закрыть", "Esc to close"), hnt)
+                }
+                v.row("sum", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    if s.diff_loading {
+                        let ld = st_font(mut v, c_dim(), f_mono(11.5, F_MONO, 16.0))
+                        v.text("l", loc("Загрузка…", "Loading…"), ld)
+                    } else if s.diff_files.len() == 0u64 {
+                        let et = st_font(mut v, c_dim(), sum_f)
+                        if s.diff_source == 1u8 {
+                            v.text("e", loc("Рабочее дерево чистое.", "Working tree is clean."), et)
+                        } else {
+                            v.text("e", loc("В последнем ходе файлы не менялись.", "No files changed in the last turn."), et)
+                        }
+                    } else {
+                        let nst = st_font(mut v, c_text(), sum_f)
+                        v.text("n", if is_en() { "Files: ${s.diff_files.len()}" } else { "Файлов: ${s.diff_files.len()}" }, nst)
+                        v.text("a", "+${s.diff_added}", add_st)
+                        v.text("r", "−${s.diff_removed}", del_st)
+                        if s.diff_reviewed.len() > 0u64 {
+                            let rv = st_font(mut v, c_dim(), sum_f)
+                            v.text("rv", if is_en() { "Reviewed: ${s.diff_reviewed.len()}/${s.diff_files.len()}" } else { "Просмотрено: ${s.diff_reviewed.len()}/${s.diff_files.len()}" }, rv)
+                        }
+                    }
+                }
+                v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep })
+                if s.diff_files.len() > 0u64 {
+                    let lf = f_mono(11.5, F_MONO, 18.0)
+                    v.scroll("diffbody", ui.Box { w: .Fill, h: .Fixed { pt: body_max } }) { mut v =>
+                        v.col("dcol", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                            for fi in 0..s.diff_files.len() {
+                                let f = s.diff_files[fi]
+                                let path_st = st_font(mut v, c_hi(), f_mono(12.0, F_MONO_SEMI, 18.0))
+                                let meta_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 16.0))
+                                let fa_st = st_font(mut v, c_add(), f_mono(11.0, F_MONO, 16.0))
+                                let fr_st = st_font(mut v, c_err(), f_mono(11.0, F_MONO, 16.0))
+                                let reviewed = s.diff_reviewed.contains(fi)
+                                let collapsed = s.diff_collapsed.contains(fi)
+                                let col_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                                let rv_st = if reviewed {
+                                    st_font(mut v, c_add(), f_mono(11.0, F_MONO, 14.0))
+                                } else {
+                                    v.style(ui.Style {
+                                        color: .Some(c_dim())
+                                        hover_color: .Some(c_hi())
+                                        inherit_hover: true
+                                        font: f_mono(11.0, F_MONO, 14.0)
+                                    })
+                                }
+                                let path_hover_st = v.style(ui.Style {
+                                    color: .Some(if reviewed { c_dim() } else { c_hi() })
+                                    hover_color: .Some(c_hi())
+                                    inherit_hover: true
+                                    font: f_mono(12.0, F_MONO_SEMI, 18.0)
+                                })
+                                v.row("fh${fi}", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    align: .Center
+                                    gap: 10.0
+                                    pad: ui.Insets { left: 0.0, top: if fi == 0u64 { 4.0 } else { 14.0 }, right: 0.0, bottom: 5.0 }
+                                }) { mut v =>
+                                    v.row("rv${fi}", ui.Box { w: .Hug }) { mut v =>
+                                        v.on_click(.ToggleDiffReviewed(fi))
+                                        v.text("t", if reviewed { "✓" } else { "○" }, rv_st)
+                                    }
+                                    v.row("pt${fi}", ui.Box { w: .Hug }) { mut v =>
+                                        v.on_click(.ToggleDiffCollapsed(fi))
+                                        let chev = if collapsed { "▸ " } else { "▾ " }
+                                        v.text("c", chev, col_st)
+                                        v.text("p", f.path, path_hover_st)
+                                    }
+                                    let stx = if f.status == "created" { loc("создан", "created") } else if f.status == "deleted" { loc("удалён", "deleted") } else { loc("изменён", "modified") }
+                                    v.text("s", stx, meta_st)
+                                    v.text("a", "+${f.added}", fa_st)
+                                    v.text("r", "−${f.removed}", fr_st)
+                                    if collapsed {
+                                        let cl = st_font(mut v, c_mute(), f_mono(11.0, F_MONO, 16.0))
+                                        v.text("cg", loc("свёрнуто", "collapsed"), cl)
+                                    }
+                                }
+                                if !collapsed {
+                                for li in 0..f.lines.len() {
+                                    let ln = f.lines[li]
+                                    let is_hunk = ln.text.starts_with("@@")
+                                    let col = if is_hunk { c_mute() }
+                                        else if ln.kind is .Add { c_add() }
+                                        else if ln.kind is .Remove { c_err() }
+                                        else { c_mute() }
+                                    let pfx = if is_hunk { "" }
+                                        else if ln.kind is .Add { "+ " }
+                                        else if ln.kind is .Remove { "− " }
+                                        else { "  " }
+                                    let rowtext = "${pfx}${ln.text}"
+                                    let shown = ellipsize(mut v, rowtext, lf, line_w)
+                                    let lst = st_font(mut v, col, lf)
+                                    v.row("dl${fi}_${li}", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                                        v.text("x", shown, lst)
+                                    }
+                                }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.rect("sep2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep })
+                v.row("ft", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 13.0 }) { mut v =>
+                    let hint = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                    let htxt = if s.diff_can_rewind { loc("Откат восстановит файлы из снимков хода", "Rewind restores files from turn snapshots") } else { loc("Нет снимков для отката", "No snapshots to rewind") }
+                    v.text("h", htxt, hint)
+                    v.row("btns", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        let can_r = s.diff_source == 0u8 && s.diff_can_rewind && !s.diff_loading
+                        let rst = v.style(ui.Style {
+                            border: .Some(if can_r { c_dialog_border() } else { c_line() })
+                            border_w: 1.0
+                            radius: 5.0
+                            pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
+                            hover_bg: .Some(c_sel())
+                        })
+                        let rcol = if can_r { c_err() } else { c_dim() }
+                        let rstt = st_font(mut v, rcol, f_sans(12.5, F_SANS_SEMI, 18.0))
+                        v.row("bw", ui.Box { w: .Hug, h: .Hug, style: rst }) { mut v =>
+                            if can_r { v.on_click(.RewindLast) }
+                            v.text("t", loc("Откатить ход", "Rewind turn"), rstt)
+                        }
+                        let cst = v.style(ui.Style {
+                            color: .Some(c_mute())
+                            hover_color: .Some(c_hi())
+                            font: f_sans(12.5, F_SANS, 18.0)
+                        })
+                        v.row("cl", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 8.0, top: 5.0, right: 4.0, bottom: 5.0 } }) { mut v =>
+                            v.on_click(.CloseDiff)
+                            v.text("t", loc("Закрыть", "Close"), cst)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Transcript auto-follow ----------
+priv fn log_scroll_id() -> ui.Id {
+    ui.key("root").child("main").child("body").child("agent").child("chat").child("chatstack").child("log")
+}
+
+pub fn reset_follow(mut s: State) {
+    s.autoscroll = true
+    s.follow_target = -1.0
+    s.follow_seen = -1.0
+}
+
+// Smoothly keeps the agent transcript scrolled to the newest content while following; a manual
+// wheel/trackpad scroll pauses follow until the user returns to the end, sends a prompt, or taps
+// "К последнему".
+pub fn tick_autoscroll(mut s: State, mut scene: ui.Scene<Msg>) {
+    if !(s.tab is .Agent) { return }
+    let id = log_scroll_id()
+    let .Some(info) = ui.Scene.scroll_info(scene, id) else { return }
+    s.log_off = info.offset
+    s.log_max = info.max
+    if s.follow_seen < 0.0 {
+        s.follow_seen = info.offset
+        s.follow_target = info.offset
+    }
+    let diff = info.offset - s.follow_seen
+    let user_moved = if diff < 0.0 { -diff > 1.0 } else { diff > 1.0 }
+    if user_moved {
+        s.follow_seen = info.offset
+        s.follow_target = info.offset
+        let at_bottom = info.max <= 0.5 || info.offset >= info.max - 6.0
+        s.autoscroll = at_bottom
+        if !at_bottom { return }
+    }
+    if s.autoscroll {
+        let want = info.max
+        let delta = want - s.follow_target
+        let need = if delta < 0.0 { -delta > 0.35 } else { delta > 0.35 }
+        if need {
+            let spring = motion.Spring { duration: 0.24, bounce: 0.0 }
+            let _ = ui.Scene.scroll_smooth(mut scene, id, want, .Some(spring))
+            s.follow_target = want
+            s.follow_seen = ui.Scene.scroll_of(scene, id)
+            s.log_off = s.follow_seen
+        }
+    }
+}
+
+// ---------- Root draw ----------
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let vp = v.vp()
+    let vw = if vp.w > 200.0 { vp.w } else { WIN_W }
+    let vh = if vp.h > 200.0 { vp.h } else { WIN_H }
+    let body_h = clamp_f32(vh - HEADER_H, 160.0, 4000.0)
+    let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .OpenPalette)
+            v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenPalette)
+            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods { ctrl: true }, .NewSession)
+            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods { cmd: true }, .NewSession)
+            v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { opt: true }, .SelectTab(.Agent))
+            v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { opt: true }, .SelectTab(.Monitor))
+            v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { opt: true }, .SelectTab(.Extensions))
+            v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { opt: true }, .SelectTab(.States))
+            v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .CycleMode)
+            v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods { ctrl: true }, .OpenShortcuts)
+            v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods { cmd: true }, .OpenShortcuts)
+            v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .ToggleTheme)
+            v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, .ToggleTheme)
+            v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .ToggleLang)
+            v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, .ToggleLang)
+            if has_pending_approval(s) && !has_open_reject(s) {
+                v.key(ui.KeyIn.Char { ch: 121u32 }, ui.Mods {}, .ApproveLast(1i32))
+                v.key(ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, .ApproveLast(2i32))
+                v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, .RejectStart(pending_approval_id(s)))
+            }
+            if has_open_reject(s) {
+                let rid_open = open_reject_id(s)
+                if rid_open != 0u64 {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .SubmitReject(rid_open))
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelReject)
+                }
+            }
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .DismissOverlay)
+
+            draw_header(s, vw, mut v)
+            v.col("body", ui.Box { w: .Fill, h: .Fixed { pt: body_h }, gap: 0.0 }) { mut v =>
+                match s.tab {
+                    .Agent => draw_agent(s, vw, body_h, mut v)
+                    .Monitor => draw_monitor(s, vw, body_h, mut v)
+                    .Extensions => draw_extensions(s, vw, body_h, mut v)
+                    .States => draw_states(s, vw, body_h, mut v)
+                }
+            }
+        }
+        if s.autonomy_confirm {
+            draw_autonomy_confirm(s, vw, vh, mut v)
+        } else if s.palette_open {
+            draw_palette(s, vw, vh, mut v)
+        } else if s.shortcuts_open {
+            draw_shortcuts(s, vw, vh, mut v)
+        } else if s.diff_open {
+            draw_diff_overlay(s, vw, vh, mut v)
+        } else {
+            draw_slash_menu(s, vw, vh, mut v)
+            draw_mention_menu(s, vw, vh, mut v)
+            if s.sessions_open { draw_sessions_menu(s, vw, vh, mut v) }
+        }
+    }
+}
+
+// ---------- State mutation helpers ----------
+priv fn add_notice(mut s: State, level: str, text: str) {
+    if text.is_empty() { return }
+    if s.turns.is_empty() {
+        let tid = next_id(mut s)
+        s.turns.push(Turn { id: tid, question: "", blocks: [], streaming: false })
+    }
+    let ti = s.turns.len() - 1u64
+    let bid = next_id(mut s)
+    s.turns[ti].blocks.push(Block { id: bid, kind: .Notice, body: text.clone(), level: level.clone() })
+}
+
+priv fn ensure_active_turn(mut s: State) -> u64 {
+    if s.turns.is_empty() {
+        let tid = next_id(mut s)
+        s.turns.push(Turn { id: tid, question: "", blocks: [], streaming: true })
+    }
+    let ti = s.turns.len() - 1u64
+    s.turns[ti].streaming = true
+    ti
+}
+
+priv fn stop_reasoning_running(mut s: State, ti: u64) {
+    let bs = s.turns[ti].blocks.len()
+    if bs > 0u64 {
+        let bi = bs - 1u64
+        if s.turns[ti].blocks[bi].kind is .Reasoning && s.turns[ti].blocks[bi].status is .Run {
+            s.turns[ti].blocks[bi].status = .Ok
+        }
+    }
+}
+
+priv fn stop_all_running(mut s: State, cancelled: bool) needs { UiPrefs } {
+    if s.turns.is_empty() { return }
+    let ti = s.turns.len() - 1u64
+    for bi in 0..s.turns[ti].blocks.len() {
+        if s.turns[ti].blocks[bi].status is .Run {
+            s.turns[ti].blocks[bi].status = if cancelled { .Stop } else { .Ok }
+            if cancelled && s.turns[ti].blocks[bi].meta.is_empty() {
+                s.turns[ti].blocks[bi].meta = loc("прервано", "interrupted")
+            }
+        }
+    }
+}
+
+priv fn start_prompt(mut s: State, text: str) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    s.autoscroll = true
+    let tid = next_id(mut s)
+    s.turns.push(Turn { id: tid, question: text.clone(), blocks: [], streaming: true })
+    s.streaming = true
+    s.phase = .Thinking
+    s.esc_armed = false
+    s.slash_dismissed = false
+    s.slash_sel = 0u64
+    if s.demo {
+        let ti = s.turns.len() - 1u64
+        let bid = next_id(mut s)
+        s.turns[ti].blocks.push(Block {
+            id: bid
+            kind: .Paragraph
+            body: loc("Демо-режим: команда «${text}» принята.", "Demo mode: command «${text}» accepted.")
+        })
+        s.turns[ti].streaming = false
+        s.streaming = false
+        s.phase = .Idle
+        return
+    }
+    let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+    std.sync.Shared.with_mutex(s.stream_cancel, { mut f => f = false })
+    spawn_prompt_stream(s.port, sid, text, s.stream_cancel, s.bg_tx, mut s.bg_threads)
+}
+
+priv fn run_command_text(mut s: State, cmd: str, kind: u8) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    if s.demo { return }
+    let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+    let body = "{\"command\":\"${json_escape(cmd)}\"}"
+    spawn_post(s.port, "/api/sessions/${sid}/command", body, kind, s.bg_tx, mut s.bg_threads)
+}
+
+priv fn do_compact(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    // Mockup: shrink clusters immediately; telemetry/SSE will confirm live.
+    s.context = ctx_compact(s.context)
+    if s.demo { return }
+    if !s.streaming {
+        if s.phase is .Idle || s.phase is .Offline { s.phase = .Compacting }
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        spawn_post(s.port, "/api/sessions/${sid}/command", "{\"command\":\"/compact\"}", 10u8, s.bg_tx, mut s.bg_threads)
+    }
+}
+
+priv fn open_diff(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    s.diff_open = true
+    s.diff_source = 0u8
+    s.diff_reviewed = []
+    s.diff_collapsed = []
+    s.diff_loading = true
+    s.diff_files = []
+    s.diff_turn = 0u64
+    s.diff_added = 0u64
+    s.diff_removed = 0u64
+    s.diff_can_rewind = false
+    s.palette_open = false
+    s.shortcuts_open = false
+    s.sessions_open = false
+    s.rename_id = ""
+    s.delete_id = ""
+    if !s.demo {
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        spawn_get(s.port, "/api/sessions/${sid}/diff", 22u8, s.bg_tx, mut s.bg_threads)
+    } else {
+        s.diff_loading = false
+    }
+}
+
+priv fn open_worktree_diff(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    s.diff_open = true
+    s.diff_source = 1u8
+    s.diff_reviewed = []
+    s.diff_collapsed = []
+    s.diff_loading = true
+    s.diff_files = []
+    s.diff_turn = 0u64
+    s.diff_added = 0u64
+    s.diff_removed = 0u64
+    s.diff_can_rewind = false
+    s.palette_open = false
+    s.shortcuts_open = false
+    s.sessions_open = false
+    s.rename_id = ""
+    s.delete_id = ""
+    if !s.demo {
+        spawn_get(s.port, "/api/vcs/diff", 22u8, s.bg_tx, mut s.bg_threads)
+    } else {
+        s.diff_loading = false
+    }
+}
+
+priv fn mention_start(s: State) -> u64 {
+    let d = s.draft
+    let n = d.len()
+    let i = n
+    while i > 0u64 {
+        let b = d.byte(i - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+        i -= 1u64
+    }
+    i
+}
+
+priv fn mention_open(s: State) -> bool {
+    let d = s.draft
+    let n = d.len()
+    if n == 0u64 { return false }
+    if d.byte(0u64) == 47u8 { return false }
+    let st = mention_start(s)
+    if st >= n { return false }
+    d.byte(st) == 64u8
+}
+
+priv fn mention_query(s: State) -> str {
+    if !mention_open(s) { return "" }
+    let d = s.draft
+    let st = mention_start(s)
+    let n = d.len()
+    if st + 1u64 >= n { return "" }
+    d[st + 1u64 .. n].clone()
+}
+
+priv fn mention_matches(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if !mention_open(s) { return out }
+    let q = ascii_lower(mention_query(s))
+    for i in 0..s.files.len() {
+        let f = s.files[i].clone()
+        if q.is_empty() || ascii_lower(f.clone()).contains(q.clone()) {
+            out.push(f)
+            if out.len() >= 60u64 { break }
+        }
+    }
+    out
+}
+
+priv fn pick_mention(mut s: State, path: str) {
+    let d = s.draft
+    let n = d.len()
+    let st = mention_start(s)
+    let prefix = if st > 0u64 { d[0u64..st].clone() } else { "" }
+    s.draft = "${prefix}@${path} "
+    s.slash_dismissed = true
+    s.slash_sel = 0u64
+    s.mention_sel = 0u64
+    s.history_idx = -1i64
+}
+
+priv fn pick_slash(mut s: State, cmd: str) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    if cmd == "/plan" {
+        s.draft = ""
+        s.mode = "plan"
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        if !s.demo { run_command_text(mut s, "/plan", 12u8) }
+    } else if cmd == "/build" {
+        s.draft = ""
+        s.mode = "build"
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        if !s.demo { run_command_text(mut s, "/build", 12u8) }
+    } else if cmd == "/new" {
+        s.draft = ""
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        start_new_session(mut s)
+    } else if cmd == "/compact" {
+        s.draft = ""
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        do_compact(mut s)
+    } else if cmd == "/stats" {
+        s.draft = ""
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        s.tab = .Monitor
+    } else if cmd == "/fork" {
+        s.draft = ""
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        if !s.demo { spawn_post(s.port, "/api/sessions/${sid}/fork", "{}", 7u8, s.bg_tx, mut s.bg_threads) }
+    } else if cmd == "/diff" {
+        s.draft = ""
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        open_diff(mut s)
+    } else if cmd == "/undo" || cmd == "/context" || cmd == "/doctor" {
+        s.draft = ""
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+        if !s.demo { run_command_text(mut s, cmd.clone(), 11u8) }
+    } else {
+        s.draft = cmd.clone()
+        s.slash_dismissed = false
+        s.slash_sel = 0u64
+    }
+}
+
+priv fn cycle_mode(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let next = if s.mode == "plan" { "build" } else { "plan" }
+    if s.mode != next {
+        s.mode = next.clone()
+        if !s.demo {
+            let cmd = if next == "plan" { "/plan" } else { "/build" }
+            run_command_text(mut s, cmd, 12u8)
+        }
+    }
+}
+
+priv fn toggle_theme() needs { UiPrefs, std.sys.Env, std.sys.Fs } {
+    UiPrefs.set_light(!UiPrefs.light())
+    save_prefs()
+}
+
+priv fn toggle_lang(mut s: State) needs { UiPrefs, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Net } {
+    UiPrefs.set_en(!UiPrefs.en())
+    save_prefs()
+    if s.demo {
+        populate_demo_state(mut s)
+    } else if !s.streaming {
+        spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+        spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+        spawn_get(s.port, "/api/mcp", 2u8, s.bg_tx, mut s.bg_threads)
+        spawn_get(s.port, "/api/skills", 3u8, s.bg_tx, mut s.bg_threads)
+        spawn_get(s.port, "/api/commands", 5u8, s.bg_tx, mut s.bg_threads)
+        spawn_get(s.port, "/api/files", 24u8, s.bg_tx, mut s.bg_threads)
+        if !s.active_session_id.is_empty() {
+            spawn_get(s.port, "/api/sessions/${s.active_session_id}/messages", 4u8, s.bg_tx, mut s.bg_threads)
+        }
+    }
+}
+
+priv fn palette_exec(mut s: State, idx: u64) needs { UiPrefs, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Net } {
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_sel = 0u64
+    if idx == 0u64 { s.tab = .Agent }
+    else if idx == 1u64 { s.tab = .Monitor }
+    else if idx == 2u64 { s.tab = .Extensions }
+    else if idx == 3u64 { s.tab = .States }
+    else if idx == 4u64 { start_new_session(mut s) }
+    else if idx == 5u64 { do_compact(mut s) }
+    else if idx == 6u64 { s.slash_dismissed = true; if !s.demo { run_command_text(mut s, "/undo", 13u8) } }
+    else if idx == 7u64 {
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        if !s.demo { spawn_post(s.port, "/api/sessions/${sid}/fork", "{}", 7u8, s.bg_tx, mut s.bg_threads) }
+    }
+    else if idx == 8u64 { cycle_mode(mut s) }
+    else if idx == 9u64 { if !s.demo { run_command_text(mut s, "/effort low", 11u8) } }
+    else if idx == 10u64 { if !s.demo { run_command_text(mut s, "/effort high", 11u8) } }
+    else if idx == 11u64 { if !s.demo { run_command_text(mut s, "/effort xhigh", 11u8) } }
+    else if idx == 12u64 { s.mcp_reloading = true; if !s.demo { spawn_post(s.port, "/api/mcp/reload", "{}", 2u8, s.bg_tx, mut s.bg_threads) } }
+    else if idx == 13u64 { open_diff(mut s) }
+    else if idx == 14u64 { if !s.demo { run_command_text(mut s, "/context", 11u8) } }
+    else if idx == 15u64 { if !s.demo { run_command_text(mut s, "/doctor", 11u8) } }
+    else if idx == 16u64 { s.shortcuts_open = true }
+    else if idx == 17u64 {
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        if !s.demo { spawn_delete(s.port, "/api/sessions/${sid}/queue", 15u8, s.bg_tx, mut s.bg_threads) }
+    } else if idx == 18u64 { if !s.demo { run_command_text(mut s, "/prune", 11u8) } }
+    else if idx == 19u64 { if s.autonomy { s.autonomy = false; if !s.demo { run_command_text(mut s, "/autonomy off", 12u8) } } else { s.autonomy_confirm = true; s.autonomy_checked = false } }
+    else if idx == 20u64 { toggle_theme() }
+    else if idx == 21u64 { toggle_lang(mut s) }
+    else if idx == 22u64 { if !s.demo { run_command_text(mut s, "/plan show", 11u8) } }
+    else if idx == 23u64 { open_worktree_diff(mut s) }
+    else if idx >= 5000u64 {
+        let si = idx - 5000u64
+        if si < s.sessions.len() {
+            let id = s.sessions[si].id.clone()
+            select_session(mut s, id)
+        }
+    }
+    else if idx >= 1000u64 {
+        let ci = idx - 1000u64
+        if ci < s.commands.len() {
+            let nm = s.commands[ci].name.clone()
+            s.slash_dismissed = true
+            if !s.demo { run_command_text(mut s, "/${nm}", 11u8) }
+        }
+    }
+}
+
+priv fn draft_sync(mut s: State) {
+    if s.active_session_id.is_empty() { return }
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].id == s.active_session_id {
+            s.drafts[i].text = s.draft.clone()
+            return
+        }
+    }
+    s.drafts.push(DraftEntry { id: s.active_session_id.clone(), text: s.draft.clone() })
+}
+
+priv fn draft_restore(mut s: State) {
+    s.draft = ""
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].id == s.active_session_id {
+            s.draft = s.drafts[i].text.clone()
+            s.history_idx = -1i64
+            s.history_draft = ""
+            return
+        }
+    }
+}
+
+priv fn clear_session_view(mut s: State) {
+    s.turns = []
+    s.todos = []
+    s.steps = []
+    s.subagents = []
+    s.context = ContextData {}
+    s.telemetry.todos = []
+    s.telemetry.step_metrics = []
+    s.telemetry.subagents = []
+    s.telemetry.context = ContextData {}
+    s.telemetry.context_used = 0u64
+    s.queued = []
+    s.streaming = false
+    s.history_loaded_for = ""
+}
+
+priv fn start_new_session(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    draft_sync(mut s)
+    s.sessions_open = false
+    s.rename_id = ""
+    s.rename_val = ""
+    s.delete_id = ""
+    reset_follow(mut s)
+    if s.demo { return }
+    if s.new_session_pending { return }
+    s.new_session_pending = true
+    spawn_post(s.port, "/api/sessions", "{}", 7u8, s.bg_tx, mut s.bg_threads)
+}
+
+priv fn select_session(mut s: State, id: str) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    s.sessions_open = false
+    s.rename_id = ""
+    s.rename_val = ""
+    s.delete_id = ""
+    if id.is_empty() { return }
+    draft_sync(mut s)
+    if s.demo {
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].id == id {
+                s.active_session_id = id.clone()
+                let t = s.sessions[i].title
+                if !t.is_empty() { s.session_title = t.clone() }
+            }
+        }
+        draft_restore(mut s)
+        return
+    }
+    s.active_session_id = id.clone()
+    draft_restore(mut s)
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == id {
+            let t = s.sessions[i].title
+            if !t.is_empty() { s.session_title = t.clone() }
+        }
+    }
+    clear_session_view(mut s)
+    reset_follow(mut s)
+    s.history_loaded_for = id.clone()
+    if s.telemetry.engine_running { s.phase = .Idle } else { s.phase = .Offline }
+    spawn_post(s.port, "/api/sessions/${id}/select", "{}", 6u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/sessions/${id}/messages", 4u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/sessions/${id}/queue", 25u8, s.bg_tx, mut s.bg_threads)
+}
+
+// ---------- Question resolution helper ----------
+priv fn question_resolve_ui(mut s: State, id: u64, selected: Vec<str>, text: str) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let rid = ""
+    let qtext = ""
+    let label = ""
+    let found = false
+    for ti in 0..s.turns.len() {
+        for bi in 0..s.turns[ti].blocks.len() {
+            if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Question && !s.turns[ti].blocks[bi].question_answered {
+                found = true
+                rid = s.turns[ti].blocks[bi].question_id.clone()
+                qtext = s.turns[ti].blocks[bi].question_text.clone()
+                let first = true
+                for i in 0..selected.len() {
+                    if !first { label.push(", ") }
+                    label.push(selected[i].clone())
+                    first = false
+                }
+                let trimmed = text.trim()
+                if !trimmed.is_empty() {
+                    if !label.is_empty() { label.push(", ") }
+                    label.push(trimmed.clone())
+                }
+                if label.is_empty() { label = loc("(без ответа)", "(no answer)") }
+                s.turns[ti].blocks[bi].question_answered = true
+                s.turns[ti].blocks[bi].question_answer = label.clone()
+                s.turns[ti].blocks[bi].status = .Ok
+                s.turns[ti].blocks[bi].meta = if is_en() { "answer: ${label}" } else { "ответ: ${label}" }
+                if selected.len() == 1u64 { s.turns[ti].blocks[bi].question_selected = 0i64 }
+            }
+        }
+    }
+    if !found { return }
+    if s.phase is .Approval && !has_pending_approval(s) {
+        s.phase = if s.streaming { .Thinking } else { .Idle }
+    }
+    if !s.demo && !rid.is_empty() {
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        let arr = "["
+        for i in 0..selected.len() {
+            if i > 0u64 { arr.push(",") }
+            arr.push("\"")
+            arr.push(json_escape(selected[i].clone()))
+            arr.push("\"")
+        }
+        arr.push("]")
+        let body = "{\"request_id\":\"${json_escape(rid)}\",\"answer\":{\"answers\":[{\"question\":\"${json_escape(qtext)}\",\"selected\":${arr}"
+        if !text.trim().is_empty() {
+            body.push(",\"text\":\"${json_escape(text.trim().clone())}\"")
+        }
+        body.push("}]}}")
+        spawn_post(s.port, "/api/sessions/${sid}/answer", body, 14u8, s.bg_tx, mut s.bg_threads)
+    }
+}
+
+// ---------- Background event drain ----------
+pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    loop {
+        match s.bg_rx.try_recv() {
+            .Err(_) => break
+            .Ok(ev) => {
+                match move ev {
+                    .TelemetryOk { stats } => {
+                        s.telemetry = move stats
+                        if !s.demo {
+                            if !s.telemetry.mode.is_empty() { s.mode = s.telemetry.mode.clone() }
+                            s.autonomy = s.telemetry.autonomy
+                            s.todos = s.telemetry.todos.clone()
+                            s.subagents = s.telemetry.subagents.clone()
+                            if s.telemetry.step_metrics.len() > 0u64 { s.steps = s.telemetry.step_metrics.clone() }
+                            if ctx_total(s.telemetry.context) > 0u64 { s.context = s.telemetry.context }
+                            if s.active_session_id.is_empty() && !s.telemetry.active_session_id.is_empty() {
+                                s.active_session_id = s.telemetry.active_session_id.clone()
+                            }
+                            if s.telemetry.engine_running { s.engine_starting = false }
+                            if !s.streaming {
+                                if has_pending_approval(s) { s.phase = .Approval }
+                                else if !s.telemetry.engine_running {
+                                    if !(s.phase is .Interrupted) { s.phase = .Offline }
+                                } else if s.phase is .Offline || s.phase is .Compacting {
+                                    s.phase = .Idle
+                                }
+                            } else if has_pending_approval(s) {
+                                s.phase = .Approval
+                            }
+                        }
+                    }
+                    .TelemetryDown => {
+                        if !s.demo {
+                            s.telemetry.connected = false
+                            s.telemetry.loaded = false
+                            s.telemetry.engine_running = false
+                            s.telemetry.engine_state = "offline"
+                            if !s.streaming && !has_pending_approval(s) { s.phase = .Offline }
+                        }
+                    }
+                    .SessionsOk { sessions } => {
+                        s.sessions = move sessions
+                        if !s.demo {
+                            if !s.sessions.is_empty() {
+                                let found_mut = false
+                                for i in 0..s.sessions.len() {
+                                    if s.sessions[i].id == s.active_session_id {
+                                        found_mut = true
+                                        let t = s.sessions[i].title
+                                        if !t.is_empty() { s.session_title = t.clone() }
+                                    }
+                                }
+                                if !found_mut {
+                                    draft_sync(mut s)
+                                    s.active_session_id = s.sessions[0u64].id.clone()
+                                    draft_restore(mut s)
+                                    let t0 = s.sessions[0u64].title
+                                    if !t0.is_empty() { s.session_title = t0.clone() }
+                                    s.history_loaded_for = ""
+                                }
+                            }
+                        }
+                    }
+                    .McpOk { servers } => {
+                        s.mcp_servers = move servers
+                        s.mcp_reloading = false
+                    }
+                    .SkillsOk { skills } => {
+                        s.skills = move skills
+                    }
+                    .HistoryOk { session_id, turns, todos, steps, context, mode } => {
+                        if !s.demo && !session_id.is_empty() {
+                            if s.active_session_id.is_empty() || session_id == s.active_session_id {
+                                let mut_changed = s.active_session_id != session_id
+                                s.active_session_id = session_id.clone()
+                                if mut_changed { draft_restore(mut s) }
+                                s.history_loaded_for = session_id
+                                reset_follow(mut s)
+                                s.turns = move turns
+                                s.todos = move todos
+                                s.steps = move steps
+                                if ctx_total(context) > 0u64 { s.context = context }
+                                if !mode.is_empty() { s.mode = mode.clone() }
+                                if !s.streaming {
+                                    if s.telemetry.engine_running { s.phase = .Idle } else { s.phase = .Offline }
+                                }
+                            }
+                        }
+                    }
+                    .SseReasoning { text } => {
+                        if text.is_empty() { continue }
+                        let ti = ensure_active_turn(mut s)
+                        let bs = s.turns[ti].blocks.len()
+                        let mut_append = false
+                        if bs > 0u64 {
+                            let bi = bs - 1u64
+                            if s.turns[ti].blocks[bi].kind is .Reasoning {
+                                s.turns[ti].blocks[bi].body.push(text)
+                                mut_append = true
+                            }
+                        }
+                        if !mut_append {
+                            let bid = next_id(mut s)
+                            let d = preview_str(text, 48u64)
+                            s.turns[ti].blocks.push(Block {
+                                id: bid
+                                kind: .Reasoning
+                                status: .Run
+                                title: loc("Размышление", "Reasoning")
+                                detail: d
+                                body: text.clone()
+                                open: false
+                            })
+                        }
+                        s.phase = .Thinking
+                    }
+                    .SseContent { text } => {
+                        if text.is_empty() { continue }
+                        let ti = ensure_active_turn(mut s)
+                        stop_reasoning_running(mut s, ti)
+                        let bs = s.turns[ti].blocks.len()
+                        let mut_p = false
+                        if bs > 0u64 {
+                            let bi = bs - 1u64
+                            if s.turns[ti].blocks[bi].kind is .Paragraph {
+                                s.turns[ti].blocks[bi].body.push(text)
+                                mut_p = true
+                            }
+                        }
+                        if !mut_p {
+                            let bid = next_id(mut s)
+                            s.turns[ti].blocks.push(Block { id: bid, kind: .Paragraph, body: text })
+                        }
+                        s.phase = .Thinking
+                    }
+                    .SseToolStart { call_id, name, args } => {
+                        let ti = ensure_active_turn(mut s)
+                        stop_reasoning_running(mut s, ti)
+                        let bid = next_id(mut s)
+                        let detail = tool_args_preview(name, args)
+                        s.turns[ti].blocks.push(Block {
+                            id: bid
+                            kind: .Tool
+                            status: .Run
+                            title: tool_label(name)
+                            detail: detail
+                            meta: ""
+                            tool: name
+                            call_id: call_id
+                        })
+                        s.phase = .Tool
+                    }
+                    .SseToolFinish { call_id, name, output, is_error, cancelled, duration_ms, exit_code, tokens, added, removed, diff_file, diffs } => {
+                        let found_mut = false
+                        for ti in 0..s.turns.len() {
+                            for bi in 0..s.turns[ti].blocks.len() {
+                                if s.turns[ti].blocks[bi].call_id == call_id {
+                                    let is_diff = diffs.len() > 0u64
+                                    let st = if cancelled { BlockStatus.Stop } else if is_error { BlockStatus.Err } else { BlockStatus.Ok }
+                                    s.turns[ti].blocks[bi].status = st
+                                    s.turns[ti].blocks[bi].body = output.clone()
+                                    s.turns[ti].blocks[bi].tokens = tokens
+                                    if is_diff {
+                                        s.turns[ti].blocks[bi].kind = .Diff
+                                        s.turns[ti].blocks[bi].title = loc("Правка", "Edit")
+                                        s.turns[ti].blocks[bi].detail = if diff_file.is_empty() { preview_str(output, 60u64) } else { diff_file.clone() }
+                                        s.turns[ti].blocks[bi].meta = "+${added} −${removed}"
+                                        s.turns[ti].blocks[bi].diff_lines = diffs.clone()
+                                        s.turns[ti].blocks[bi].open = true
+                                    } else {
+                                        let meta_s = if cancelled { loc("отменено", "cancelled") }
+                                            else if is_error && exit_code != 0i32 { "exit ${exit_code}" }
+                                            else if tokens > 0u64 { fmt_tok(tokens) }
+                                            else if duration_ms > 0.0 { fmt_ms_or_s(duration_ms) }
+                                            else { "" }
+                                        s.turns[ti].blocks[bi].meta = meta_s
+                                        s.turns[ti].blocks[bi].open = is_error
+                                    }
+                                    let _ = name
+                                    found_mut = true
+                                }
+                            }
+                        }
+                        if !found_mut {
+                            let ti = ensure_active_turn(mut s)
+                            let bid = next_id(mut s)
+                            let st = if cancelled { BlockStatus.Stop } else if is_error { BlockStatus.Err } else { BlockStatus.Ok }
+                            let meta_s = if cancelled { loc("отменено", "cancelled") } else if is_error && exit_code != 0i32 { "exit ${exit_code}" } else { fmt_tok(tokens) }
+                            s.turns[ti].blocks.push(Block {
+                                id: bid, kind: .Tool, status: st, title: tool_label(name),
+                                detail: "", meta: meta_s, body: output, tool: name, call_id: call_id, tokens: tokens, open: is_error
+                            })
+                        }
+                    }
+                    .SseApproval { request_id, tool, summary, details } => {
+                        let ti = ensure_active_turn(mut s)
+                        let bid = next_id(mut s)
+                        let det = if summary.is_empty() { preview_str(details.clone(), 72u64) } else { summary.clone() }
+                        s.turns[ti].blocks.push(Block {
+                            id: bid
+                            kind: .Approval
+                            status: .Wait
+                            title: tool_label(tool)
+                            detail: det
+                            body: details.clone()
+                            meta: loc("ждёт вас", "waiting for you")
+                            tool: tool
+                            approval_id: request_id
+                        })
+                        s.phase = .Approval
+                    }
+                    .SseApprovalResolved { request_id, approved } => {
+                        for ti in 0..s.turns.len() {
+                            for bi in 0..s.turns[ti].blocks.len() {
+                                if s.turns[ti].blocks[bi].approval_id == request_id {
+                                    s.turns[ti].blocks[bi].approval_resolved = true
+                                    s.turns[ti].blocks[bi].approval_choice = if approved { 1i32 } else { 0i32 }
+                                    s.turns[ti].blocks[bi].status = if approved { BlockStatus.Ok } else { BlockStatus.Stop }
+                                    if approved && s.turns[ti].blocks[bi].approval_choice == 2i32 {
+                                        s.turns[ti].blocks[bi].meta = loc("всегда", "always")
+                                    } else {
+                                        s.turns[ti].blocks[bi].meta = if approved { loc("разрешено", "approved") } else { loc("отклонено", "denied") }
+                                    }
+                                }
+                            }
+                        }
+                        if s.phase is .Approval && !has_pending_approval(s) {
+                            s.phase = if s.streaming { .Thinking } else { .Idle }
+                        }
+                    }
+                    .SseStepFinish { step, ttft_ms, tok_s, hit_pct, tier, context } => {
+                        let exists = false
+                        for i in 0..s.steps.len() {
+                            if s.steps[i].step_index == step.step_index { exists = true }
+                        }
+                        if !exists { s.steps.push(step) }
+                        s.telemetry.decode_tok_s = tok_s
+                        s.telemetry.ttft_ms = ttft_ms
+                        s.telemetry.kv_hit_pct = hit_pct
+                        if ctx_total(context) > 0u64 { s.context = context }
+                        let _ = tier
+                    }
+                    .SseTodos { todos } => {
+                        s.todos = move todos
+                    }
+                    .SseMode { mode, goal } => {
+                        if !mode.is_empty() {
+                            s.mode = mode.clone()
+                            s.telemetry.mode = mode
+                        }
+                        let _ = goal
+                    }
+                    .SseCompacted { tokens_before, tokens_after } => {
+                        s.context = ctx_compact(s.context)
+                        s.telemetry.context_used = tokens_after
+                        spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                        if !s.streaming && s.phase is .Compacting { s.phase = .Idle }
+                        let _ = tokens_before
+                    }
+                    .SseNotice { level, text } => {
+                        add_notice(mut s, level, text)
+                    }
+                    .SseDone { error, cancelled } => {
+                        s.streaming = false
+                        if !s.turns.is_empty() {
+                            let ti = s.turns.len() - 1u64
+                            s.turns[ti].streaming = false
+                            stop_all_running(mut s, cancelled)
+                        }
+                        if !error.is_empty() {
+                            add_notice(mut s, "error", error.clone())
+                            let low = ascii_lower(error.clone())
+                            if low.contains("соедин") || low.contains("connect") || low.contains("engine") || low.contains("offline") || low.contains("connection") {
+                                s.phase = .Offline
+                            } else {
+                                s.phase = .Idle
+                            }
+                        } else if cancelled {
+                            s.phase = .Interrupted
+                        } else if has_pending_approval(s) {
+                            s.phase = .Approval
+                        } else {
+                            s.phase = .Idle
+                        }
+                    }
+                    .ActionDone { kind, msg } => {
+                        if kind == 10u8 {
+                            if !s.streaming && s.phase is .Compacting { s.phase = .Idle }
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 11u8 {
+                            if !msg.is_empty() { add_notice(mut s, "info", msg) }
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 13u8 {
+                            if !msg.is_empty() { add_notice(mut s, "info", msg) }
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                            if !s.streaming && !s.active_session_id.is_empty() {
+                                spawn_get(s.port, "/api/sessions/${s.active_session_id}/messages", 4u8, s.bg_tx, mut s.bg_threads)
+                            }
+                        } else if kind == 2u8 {
+                            s.mcp_reloading = false
+                            spawn_get(s.port, "/api/mcp", 2u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 16u8 {
+                            if !s.active_session_id.is_empty() {
+                                let qsid = s.active_session_id.clone()
+                                spawn_get(s.port, "/api/sessions/${qsid}/queue", 25u8, s.bg_tx, mut s.bg_threads)
+                            }
+                        } else if kind == 15u8 {
+                            add_notice(mut s, "info", loc("Очередь сессии очищена", "Session queue cleared"))
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 12u8 {
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 20u8 {
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 19u8 {
+                            if !msg.is_empty() { add_notice(mut s, "info", msg) }
+                            spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 21u8 {
+                            add_notice(mut s, "info", loc("Сессия удалена", "Session deleted"))
+                            spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+                        } else if kind == 23u8 {
+                            if !msg.is_empty() { add_notice(mut s, "info", msg) }
+                            s.diff_open = false
+                            s.diff_files = []
+                            spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+                            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                            if !s.active_session_id.is_empty() {
+                                spawn_get(s.port, "/api/sessions/${s.active_session_id}/messages", 4u8, s.bg_tx, mut s.bg_threads)
+                            }
+                        } else {
+                            let _ = msg
+                        }
+                    }
+                    .ActionErr { kind, msg } => {
+                        if !msg.is_empty() { add_notice(mut s, "error", msg) }
+                        if kind == 2u8 { s.mcp_reloading = false }
+                        if kind == 7u8 { s.new_session_pending = false }
+                        if kind == 10u8 && s.phase is .Compacting { s.phase = .Idle }
+                        if kind == 20u8 {
+                            s.engine_starting = false
+                            if s.queued.len() > 0u64 && s.draft.is_empty() {
+                                s.draft = s.queued[0u64].text.clone()
+                            }
+                            s.queued = []
+                            if !s.streaming { s.phase = .Offline }
+                        }
+                    }
+                    .CommandsOk { commands } => {
+                        s.commands = move commands
+                    }
+                    .SseQuestion { request_id, question, header, options, multi } => {
+                        let ti = ensure_active_turn(mut s)
+                        let bid = next_id(mut s)
+                        let hdr = if header.is_empty() { loc("Вопрос агента", "Agent question") } else { header.clone() }
+                        let q_txt = question.clone()
+                        let q_prev = preview_str(question.clone(), 56u64)
+                        let opts: Vec<str> = []
+                        let descs: Vec<str> = []
+                        for i in 0..options.len() {
+                            let o = options[i]
+                            opts.push(o.label.clone())
+                            descs.push(o.desc.clone())
+                        }
+                        s.turns[ti].blocks.push(Block {
+                            id: bid
+                            kind: .Question
+                            status: .Wait
+                            title: hdr.clone()
+                            detail: q_prev
+                            body: q_txt.clone()
+                            question_text: q_txt
+                            question_header: hdr
+                            meta: loc("ждёт ответа", "waiting for answer")
+                            question_id: request_id
+                            question_options: move opts
+                            question_descs: move descs
+                            question_multi: multi
+                        })
+                    }
+                    .SseQuestionResolved { request_id, cancelled } => {
+                        for ti in 0..s.turns.len() {
+                            for bi in 0..s.turns[ti].blocks.len() {
+                                if s.turns[ti].blocks[bi].question_id == request_id && s.turns[ti].blocks[bi].kind is .Question {
+                                    if cancelled && !s.turns[ti].blocks[bi].question_answered {
+                                        s.turns[ti].blocks[bi].question_answered = true
+                                        s.turns[ti].blocks[bi].question_cancelled = true
+                                        s.turns[ti].blocks[bi].status = .Stop
+                                        s.turns[ti].blocks[bi].meta = loc("отменено", "cancelled")
+                                    } else if s.turns[ti].blocks[bi].question_answered {
+                                        s.turns[ti].blocks[bi].status = .Ok
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .QueueOk { items } => {
+                        if !s.demo { s.queued = move items }
+                    }
+                    .DiffOk { turn_id, files, added, removed, can_rewind } => {
+                        s.diff_loading = false
+                        s.diff_turn = turn_id
+                        s.diff_files = move files
+                        s.diff_added = added
+                        s.diff_removed = removed
+                        s.diff_can_rewind = can_rewind
+                    }
+                    .DiffErr { msg } => {
+                        s.diff_loading = false
+                        add_notice(mut s, "error", msg)
+                    }
+                    .FilesOk { files } => {
+                        s.files = move files
+                    }
+                    .SessionCreated { id, title } => {
+                        s.new_session_pending = false
+                        if !id.is_empty() {
+                            s.active_session_id = id.clone()
+                            s.session_title = if title.is_empty() { loc("Новая сессия", "New session") } else { title.clone() }
+                            draft_restore(mut s)
+                            clear_session_view(mut s)
+                            s.history_loaded_for = id.clone()
+                            s.phase = if s.telemetry.engine_running { .Idle } else { .Offline }
+                            spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_approval_ui(mut s: State, id: u64, decision: i32, feedback: str) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let mut_rid = ""
+    let mut_tool = ""
+    let mut_ap = ""
+    for ti in 0..s.turns.len() {
+        for bi in 0..s.turns[ti].blocks.len() {
+            if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Approval {
+                mut_rid = s.turns[ti].blocks[bi].approval_id.clone()
+                mut_tool = s.turns[ti].blocks[bi].tool.clone()
+                mut_ap = s.turns[ti].blocks[bi].approval_id.clone()
+                break
+            }
+        }
+    }
+    if s.demo {
+        demo_after_approval(mut s, id, decision)
+    } else if !mut_rid.is_empty() {
+        for ti in 0..s.turns.len() {
+            for bi in 0..s.turns[ti].blocks.len() {
+                if s.turns[ti].blocks[bi].approval_id == mut_rid {
+                    s.turns[ti].blocks[bi].approval_resolved = true
+                    s.turns[ti].blocks[bi].approval_choice = if decision == 2i32 { 2i32 } else if decision == 1i32 { 1i32 } else { 0i32 }
+                    s.turns[ti].blocks[bi].status = if decision == 0i32 { BlockStatus.Stop } else { BlockStatus.Ok }
+                    s.turns[ti].blocks[bi].meta = if decision == 0i32 { loc("отклонено", "denied") } else if decision == 2i32 { loc("всегда", "always") } else { loc("разрешено", "approved") }
+                }
+            }
+        }
+        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+        let approved = if decision == 0i32 { "false" } else { "true" }
+        let always = if decision == 2i32 { "true" } else { "false" }
+        let tl = if mut_tool.is_empty() { "bash" } else { mut_tool.clone() }
+        let body = "{\"request_id\":\"${json_escape(mut_ap)}\",\"approved\":${approved},\"always\":${always},\"tool\":\"${json_escape(tl)}\""
+        if !feedback.trim().is_empty() {
+            body.push(",\"feedback\":\"${json_escape(feedback.trim().clone())}\"")
+        }
+        body.push("}")
+        spawn_post(s.port, "/api/sessions/${sid}/approval", body, 4u8, s.bg_tx, mut s.bg_threads)
+    }
+}
+
+priv fn history_prev(mut s: State) {
+    let n = s.history.len()
+    if n == 0u64 { return }
+    if s.history_idx < 0i64 {
+        s.history_draft = s.draft.clone()
+        s.history_idx = n.to_i64() - 1i64
+    } else if s.history_idx > 0i64 {
+        s.history_idx -= 1i64
+    }
+    let idx = s.history_idx.to_u64()
+    if idx < n {
+        s.draft = s.history[idx].clone()
+        s.slash_dismissed = true
+        s.slash_sel = 0u64
+    }
+}
+
+priv fn history_next(mut s: State) {
+    let n = s.history.len()
+    if n == 0u64 || s.history_idx < 0i64 { return }
+    s.history_idx += 1i64
+    if s.history_idx >= n.to_i64() {
+        s.history_idx = -1i64
+        s.draft = s.history_draft.clone()
+    } else {
+        let idx = s.history_idx.to_u64()
+        if idx < n { s.draft = s.history[idx].clone() }
+    }
+    s.slash_dismissed = true
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { UiPrefs, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Net } {
+    match move msg {
+        .SelectTab(t) => {
+            s.tab = t
+        }
+        .OpenDiff => {
+            open_diff(mut s)
+        }
+        .SetDiffSource(src) => {
+            if s.diff_source != src {
+                s.diff_source = src
+                s.diff_reviewed = []
+                s.diff_collapsed = []
+                s.diff_loading = true
+                s.diff_files = []
+                s.diff_turn = 0u64
+                s.diff_added = 0u64
+                s.diff_removed = 0u64
+                s.diff_can_rewind = false
+                if s.demo {
+                    s.diff_loading = false
+                } else if src == 1u8 {
+                    spawn_get(s.port, "/api/vcs/diff", 22u8, s.bg_tx, mut s.bg_threads)
+                } else {
+                    let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                    spawn_get(s.port, "/api/sessions/${sid}/diff", 22u8, s.bg_tx, mut s.bg_threads)
+                }
+            }
+        }
+        .ToggleDiffReviewed(i) => {
+            let has = s.diff_reviewed.contains(i)
+            let next: Vec<u64> = []
+            for k in 0..s.diff_reviewed.len() {
+                if s.diff_reviewed[k] != i { next.push(s.diff_reviewed[k]) }
+            }
+            if !has { next.push(i) }
+            s.diff_reviewed = move next
+        }
+        .ToggleDiffCollapsed(i) => {
+            let has = s.diff_collapsed.contains(i)
+            let next: Vec<u64> = []
+            for k in 0..s.diff_collapsed.len() {
+                if s.diff_collapsed[k] != i { next.push(s.diff_collapsed[k]) }
+            }
+            if !has { next.push(i) }
+            s.diff_collapsed = move next
+        }
+        .CloseDiff => {
+            s.diff_open = false
+        }
+        .RewindLast => {
+            if !s.demo {
+                let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                spawn_post(s.port, "/api/sessions/${sid}/rewind", "{\"turns\":1}", 23u8, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .StartRename(id, title) => {
+            s.rename_id = move id
+            s.rename_val = move title
+            s.delete_id = ""
+        }
+        .SetRenameVal(txt) => {
+            s.rename_val = move txt
+        }
+        .SubmitRename => {
+            let id = s.rename_id.clone()
+            let title = s.rename_val.trim().clone()
+            s.rename_id = ""
+            s.rename_val = ""
+            if !id.is_empty() && !title.is_empty() {
+                if s.demo {
+                    for i in 0..s.sessions.len() {
+                        if s.sessions[i].id == id {
+                            s.sessions[i].title = title.clone()
+                            if s.active_session_id == id { s.session_title = title.clone() }
+                        }
+                    }
+                } else {
+                    let body = "{\"title\":\"${json_escape(title)}\"}"
+                    spawn_post(s.port, "/api/sessions/${id}/rename", body, 19u8, s.bg_tx, mut s.bg_threads)
+                }
+            }
+        }
+        .CancelRename => {
+            s.rename_id = ""
+            s.rename_val = ""
+        }
+        .AskDelete(id) => {
+            s.delete_id = move id
+            s.rename_id = ""
+        }
+        .ConfirmDelete(id) => {
+            s.delete_id = ""
+            if s.demo {
+                let kept: Vec<SessionItem> = []
+                for i in 0..s.sessions.len() {
+                    if s.sessions[i].id != id {
+                        kept.push(SessionItem {
+                            id: s.sessions[i].id.clone()
+                            title: s.sessions[i].title.clone()
+                            model: s.sessions[i].model.clone()
+                            turns: s.sessions[i].turns
+                        })
+                    }
+                }
+                s.sessions = move kept
+            } else {
+                spawn_delete(s.port, "/api/sessions/${id}", 21u8, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .CancelDelete => {
+            s.delete_id = ""
+        }
+        .ForkSession(id) => {
+            if !s.demo && !id.is_empty() {
+                s.sessions_open = false
+                spawn_post(s.port, "/api/sessions/${id}/fork", "{}", 7u8, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .PickMention(i) => {
+            let ms = mention_matches(s)
+            if i < ms.len() {
+                let path = ms[i].clone()
+                pick_mention(mut s, path)
+            }
+        }
+        .PickMentionSelected => {
+            let ms = mention_matches(s)
+            if ms.len() > 0u64 {
+                let idx = if s.mention_sel < ms.len() { s.mention_sel } else { 0u64 }
+                let path = ms[idx].clone()
+                pick_mention(mut s, path)
+            }
+        }
+        .Noop => {}
+        .SetDraft(txt) => {
+            s.draft = move txt
+            s.slash_dismissed = false
+            s.slash_sel = 0u64
+            s.mention_sel = 0u64
+            s.history_idx = -1i64
+        }
+        .SetPaletteQuery(txt) => {
+            s.palette_query = move txt
+            s.palette_sel = 0u64
+        }
+        .OpenPalette => {
+            s.palette_open = true
+            s.shortcuts_open = false
+            s.sessions_open = false
+            s.diff_open = false
+            s.palette_query = ""
+            s.palette_sel = 0u64
+            cmds.focus(ui.key("root").child("overlay").child("wrap").child("dialog").child("pinput").child("fp").child("pquery"))
+        }
+        .ClosePalette => {
+            s.palette_open = false
+            s.palette_query = ""
+            s.palette_sel = 0u64
+        }
+        .OpenShortcuts => {
+            s.shortcuts_open = true
+            s.palette_open = false
+            s.sessions_open = false
+            s.diff_open = false
+        }
+        .CloseShortcuts => {
+            s.shortcuts_open = false
+        }
+        .ToggleSessions => {
+            s.sessions_open = !s.sessions_open
+            s.sessions_query = ""
+            s.sessions_sel = 0u64
+            s.rename_id = ""
+            s.rename_val = ""
+            s.delete_id = ""
+            s.palette_open = false
+            s.shortcuts_open = false
+            s.diff_open = false
+            if s.sessions_open && !s.demo {
+                spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .SetSessionsQuery(txt) => {
+            s.sessions_query = move txt
+            s.sessions_sel = 0u64
+        }
+        .CloseSessions => {
+            s.sessions_open = false
+            s.sessions_query = ""
+            s.rename_id = ""
+            s.rename_val = ""
+            s.delete_id = ""
+        }
+        .NewSession => {
+            start_new_session(mut s)
+        }
+        .PaletteSubmit => {
+            let vis = palette_visible(s, s.palette_query)
+            if vis.len() > 0u64 {
+                let sel = if s.palette_sel < vis.len() { s.palette_sel } else { 0u64 }
+                palette_exec(mut s, vis[sel].idx)
+            }
+        }
+        .RunPalette(idx) => {
+            palette_exec(mut s, idx)
+        }
+        .PickSlash(cmd) => {
+            pick_slash(mut s, cmd)
+        }
+        .SlashUp => {
+            if s.palette_open {
+                let vis = palette_visible(s, s.palette_query)
+                if vis.len() > 0u64 {
+                    s.palette_sel = if s.palette_sel == 0u64 { vis.len() - 1u64 } else { s.palette_sel - 1u64 }
+                }
+            } else if mention_open(s) {
+                let ms = mention_matches(s)
+                if ms.len() > 0u64 {
+                    s.mention_sel = if s.mention_sel == 0u64 { ms.len() - 1u64 } else { s.mention_sel - 1u64 }
+                }
+            } else {
+                let items = slash_visible(s)
+                if items.len() > 0u64 {
+                    s.slash_sel = if s.slash_sel == 0u64 { items.len() - 1u64 } else { s.slash_sel - 1u64 }
+                } else {
+                    history_prev(mut s)
+                }
+            }
+        }
+        .SlashDown => {
+            if s.palette_open {
+                let vis = palette_visible(s, s.palette_query)
+                if vis.len() > 0u64 {
+                    s.palette_sel = (s.palette_sel + 1u64) % vis.len()
+                }
+            } else if mention_open(s) {
+                let ms = mention_matches(s)
+                if ms.len() > 0u64 {
+                    s.mention_sel = (s.mention_sel + 1u64) % ms.len()
+                }
+            } else {
+                let items = slash_visible(s)
+                if items.len() > 0u64 {
+                    s.slash_sel = (s.slash_sel + 1u64) % items.len()
+                } else {
+                    history_next(mut s)
+                }
+            }
+        }
+        .SendSteer => {
+            let text = s.draft.trim().clone()
+            if !text.is_empty() && s.streaming {
+                s.draft = ""
+                draft_sync(mut s)
+                if !s.demo {
+                    let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                    let body = "{\"text\":\"${json_escape(text.clone())}\",\"steer\":true}"
+                    spawn_post(s.port, "/api/sessions/${sid}/prompt", body, 27u8, s.bg_tx, mut s.bg_threads)
+                }
+                add_notice(mut s, "info", loc("Вмешательство: ${preview_str(text.clone(), 80u64)}", "Steer: ${preview_str(text.clone(), 80u64)}"))
+            }
+        }
+        .SendPrompt => {
+            if mention_open(s) {
+                let ms = mention_matches(s)
+                if ms.len() > 0u64 {
+                    let idx = if s.mention_sel < ms.len() { s.mention_sel } else { 0u64 }
+                    let path = ms[idx].clone()
+                    pick_mention(mut s, path)
+                    return move cmds
+                }
+            }
+            let text = s.draft.trim().clone()
+            if text.is_empty() {
+                if s.streaming {
+                    // Mockup: Enter with empty input while busy stops generation.
+                    if s.streaming {
+                        std.sync.Shared.with_mutex(s.stream_cancel, { mut f => f = true })
+                    }
+                    s.streaming = false
+                    s.phase = .Interrupted
+                    stop_all_running(mut s, true)
+                    s.queued = []
+                    if !s.demo {
+                        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                        spawn_post(s.port, "/api/sessions/${sid}/cancel", "{}", 3u8, s.bg_tx, mut s.bg_threads)
+                        spawn_delete(s.port, "/api/sessions/${sid}/queue", 26u8, s.bg_tx, mut s.bg_threads)
+                    }
+                }
+                return move cmds
+            }
+            let items = slash_visible(s)
+            if items.len() > 0u64 {
+                let idx = if s.slash_sel < items.len() { s.slash_sel } else { 0u64 }
+                let cmd = items[idx].cmd.clone()
+                pick_slash(mut s, cmd)
+                return move cmds
+            }
+            if text == "/new" {
+                s.draft = ""
+                s.slash_dismissed = true
+                start_new_session(mut s)
+                return move cmds
+            }
+            if text == "/plan" {
+                s.draft = ""
+                s.mode = "plan"
+                s.slash_dismissed = true
+                if !s.demo { run_command_text(mut s, "/plan", 12u8) }
+                return move cmds
+            }
+            if text == "/build" {
+                s.draft = ""
+                s.mode = "build"
+                s.slash_dismissed = true
+                if !s.demo { run_command_text(mut s, "/build", 12u8) }
+                return move cmds
+            }
+            if text == "/compact" {
+                s.draft = ""
+                s.slash_dismissed = true
+                do_compact(mut s)
+                return move cmds
+            }
+            if text == "/stats" {
+                s.draft = ""
+                s.slash_dismissed = true
+                s.tab = .Monitor
+                return move cmds
+            }
+            if text == "/undo" {
+                s.draft = ""
+                s.slash_dismissed = true
+                if !s.demo { run_command_text(mut s, "/undo", 13u8) }
+                return move cmds
+            }
+            if text == "/fork" {
+                s.draft = ""
+                s.slash_dismissed = true
+                let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                if !s.demo { spawn_post(s.port, "/api/sessions/${sid}/fork", "{}", 7u8, s.bg_tx, mut s.bg_threads) }
+                return move cmds
+            }
+            if text.starts_with("/resume ") {
+                let rid = text[8u64..text.len()].trim().clone()
+                s.draft = ""
+                s.slash_dismissed = true
+                if !rid.is_empty() { select_session(mut s, rid) }
+                return move cmds
+            }
+            if text == "/diff" {
+                s.draft = ""
+                s.slash_dismissed = true
+                open_diff(mut s)
+                return move cmds
+            }
+            if text.starts_with("/") {
+                let cmd = text.clone()
+                s.draft = ""
+                s.slash_dismissed = true
+                if !s.demo { run_command_text(mut s, cmd, 11u8) }
+                return move cmds
+            }
+            if s.history.len() == 0u64 || s.history[s.history.len() - 1u64] != text {
+                s.history.push(text.clone())
+                if s.history.len() > 50u64 {
+                    let trimmed: Vec<str> = []
+                    for k in 1..s.history.len() { trimmed.push(s.history[k].clone()) }
+                    s.history = move trimmed
+                }
+            }
+            s.history_idx = -1i64
+            s.history_draft = ""
+            s.draft = ""
+            s.slash_dismissed = false
+            s.slash_sel = 0u64
+            if s.streaming {
+                if s.demo {
+                    s.queued.push(QueuedRow { id: "", text: text.clone() })
+                } else {
+                    let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                    let body = "{\"text\":\"${json_escape(text.clone())}\",\"manual\":true}"
+                    spawn_post(s.port, "/api/sessions/${sid}/queue", body, 16u8, s.bg_tx, mut s.bg_threads)
+                }
+                return move cmds
+            }
+            if !s.demo && !s.telemetry.engine_running {
+                let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                let body = "{\"text\":\"${json_escape(text.clone())}\",\"manual\":true}"
+                spawn_post(s.port, "/api/sessions/${sid}/queue", body, 16u8, s.bg_tx, mut s.bg_threads)
+                if !s.engine_starting {
+                    s.engine_starting = true
+                    spawn_post(s.port, "/api/engine/start", "{}", 20u8, s.bg_tx, mut s.bg_threads)
+                }
+                return move cmds
+            }
+            start_prompt(mut s, text.clone())
+        }
+        .CancelTurn => {
+            if s.streaming {
+                std.sync.Shared.with_mutex(s.stream_cancel, { mut f => f = true })
+                s.streaming = false
+                s.phase = .Interrupted
+                stop_all_running(mut s, true)
+                s.queued = []
+                if !s.demo {
+                    let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                    spawn_post(s.port, "/api/sessions/${sid}/cancel", "{}", 3u8, s.bg_tx, mut s.bg_threads)
+                    spawn_delete(s.port, "/api/sessions/${sid}/queue", 26u8, s.bg_tx, mut s.bg_threads)
+                }
+            }
+        }
+        .ToggleReasoning(id) => {
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id {
+                        s.turns[ti].blocks[bi].open = !s.turns[ti].blocks[bi].open
+                    }
+                }
+            }
+        }
+        .ResolveApproval(id, decision) => {
+            resolve_approval_ui(mut s, id, decision, "")
+        }
+        .ApproveLast(decision) => {
+            let target_id: u64 = 0u64
+            for ti in 0..s.turns.len() {
+                let t_i = s.turns.len() - 1u64 - ti
+                for bi in 0..s.turns[t_i].blocks.len() {
+                    let b_i = s.turns[t_i].blocks.len() - 1u64 - bi
+                    let b = s.turns[t_i].blocks[b_i]
+                    if b.kind is .Approval && !b.approval_resolved && target_id == 0u64 {
+                        target_id = b.id
+                    }
+                }
+            }
+            if target_id != 0u64 { resolve_approval_ui(mut s, target_id, decision, "") }
+        }
+        .PickQuestion(id, opt) => {
+            let label = ""
+            let multi = false
+            let picked: Vec<u64> = []
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Question && !s.turns[ti].blocks[bi].question_answered {
+                        multi = s.turns[ti].blocks[bi].question_multi
+                        picked = s.turns[ti].blocks[bi].question_picks.clone()
+                        if opt < s.turns[ti].blocks[bi].question_options.len() {
+                            label = s.turns[ti].blocks[bi].question_options[opt].clone()
+                        }
+                    }
+                }
+            }
+            if multi {
+                let found_idx = false
+                let next: Vec<u64> = []
+                for i in 0..picked.len() {
+                    if picked[i] == opt { found_idx = true } else { next.push(picked[i]) }
+                }
+                if !found_idx { next.push(opt) }
+                for ti in 0..s.turns.len() {
+                    for bi in 0..s.turns[ti].blocks.len() {
+                        if s.turns[ti].blocks[bi].id == id { s.turns[ti].blocks[bi].question_picks = move next.clone() }
+                    }
+                }
+            } else if !label.is_empty() {
+                let sel: Vec<str> = []
+                sel.push(label.clone())
+                question_resolve_ui(mut s, id, sel, "")
+            }
+        }
+        .ToggleQuestionOption(id, opt) => {
+            let picked: Vec<u64> = []
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Question && !s.turns[ti].blocks[bi].question_answered {
+                        picked = s.turns[ti].blocks[bi].question_picks.clone()
+                    }
+                }
+            }
+            let found_idx = false
+            let next: Vec<u64> = []
+            for i in 0..picked.len() {
+                if picked[i] == opt { found_idx = true } else { next.push(picked[i]) }
+            }
+            if !found_idx { next.push(opt) }
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id { s.turns[ti].blocks[bi].question_picks = move next.clone() }
+                }
+            }
+        }
+        .SubmitQuestion(id) => {
+            let selected: Vec<str> = []
+            let custom = ""
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Question && !s.turns[ti].blocks[bi].question_answered {
+                        let b = s.turns[ti].blocks[bi]
+                        if b.question_multi {
+                            for k in 0..b.question_picks.len() {
+                                let idx = b.question_picks[k]
+                                if idx < b.question_options.len() { selected.push(b.question_options[idx].clone()) }
+                            }
+                        } else if !b.question_picks.is_empty() && b.question_picks[0u64] < b.question_options.len() {
+                            selected.push(b.question_options[b.question_picks[0u64]].clone())
+                        }
+                        custom = b.question_custom.clone()
+                    }
+                }
+            }
+            if selected.len() > 0u64 || !custom.trim().is_empty() {
+                question_resolve_ui(mut s, id, selected, custom)
+            }
+        }
+        .SkipQuestion(id) => {
+            question_resolve_ui(mut s, id, [], "")
+        }
+        .OpenQuestionOther(id) => {
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id { s.turns[ti].blocks[bi].question_other_open = true }
+                }
+            }
+        }
+        .SetQuestionCustom(id, txt) => {
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Question {
+                        s.turns[ti].blocks[bi].question_custom = move txt.clone()
+                        s.turns[ti].blocks[bi].question_other_open = true
+                    }
+                }
+            }
+        }
+        .RejectStart(id) => {
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Approval && !s.turns[ti].blocks[bi].approval_resolved {
+                        s.turns[ti].blocks[bi].reject_open = true
+                        s.turns[ti].blocks[bi].reject_text = ""
+                        s.reject_for = id
+                    }
+                }
+            }
+        }
+        .SetRejectText(txt) => {
+            s.reject_text = move txt.clone()
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].kind is .Approval && s.turns[ti].blocks[bi].reject_open {
+                        s.turns[ti].blocks[bi].reject_text = move txt.clone()
+                    }
+                }
+            }
+        }
+        .CancelReject => {
+            s.reject_for = 0u64
+            s.reject_text = ""
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].kind is .Approval {
+                        s.turns[ti].blocks[bi].reject_open = false
+                        s.turns[ti].blocks[bi].reject_text = ""
+                    }
+                }
+            }
+        }
+        .SubmitReject(id) => {
+            let fb = ""
+            for ti in 0..s.turns.len() {
+                for bi in 0..s.turns[ti].blocks.len() {
+                    if s.turns[ti].blocks[bi].id == id && s.turns[ti].blocks[bi].kind is .Approval {
+                        fb = s.turns[ti].blocks[bi].reject_text.clone()
+                        s.turns[ti].blocks[bi].reject_open = false
+                    }
+                }
+            }
+            s.reject_for = 0u64
+            s.reject_text = ""
+            resolve_approval_ui(mut s, id, 0i32, fb)
+        }
+        .QueueRemove(i) => {
+            if i < s.queued.len() {
+                let rid = s.queued[i].id.clone()
+                let rest: Vec<QueuedRow> = []
+                for k in 0..s.queued.len() {
+                    if k != i { rest.push(s.queued[k].clone()) }
+                }
+                s.queued = move rest
+                if !s.demo && !rid.is_empty() {
+                    let qsid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                    spawn_delete(s.port, "/api/sessions/${qsid}/queue/${rid}", 26u8, s.bg_tx, mut s.bg_threads)
+                }
+            }
+        }
+        .QueueEdit(i) => {
+            if i < s.queued.len() {
+                let item = s.queued[i].clone()
+                let rest: Vec<QueuedRow> = []
+                for k in 0..s.queued.len() {
+                    if k != i { rest.push(s.queued[k].clone()) }
+                }
+                s.queued = move rest
+                s.draft = item.text.clone()
+                draft_sync(mut s)
+                if !s.demo && !item.id.is_empty() {
+                    let qsid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                    spawn_delete(s.port, "/api/sessions/${qsid}/queue/${item.id}", 26u8, s.bg_tx, mut s.bg_threads)
+                }
+            }
+        }
+        .SetPaletteScope(scope) => {
+            s.palette_scope = scope
+            s.palette_sel = 0u64
+        }
+        .SessionsUp => {
+            if s.sessions_sel > 0u64 { s.sessions_sel -= 1u64 }
+        }
+        .SessionsDown => {
+            if s.sessions_sel + 1u64 < s.sessions.len() { s.sessions_sel += 1u64 }
+        }
+        .SessionsPick => {
+            let sq = ascii_lower(s.sessions_query.trim())
+            let filtered: Vec<u64> = []
+            for i in 0..s.sessions.len() {
+                if sq.is_empty() || ascii_lower(s.sessions[i].title.clone()).contains(sq.clone()) {
+                    filtered.push(i)
+                }
+            }
+            if filtered.len() > 0u64 {
+                let idx = if s.sessions_sel < filtered.len() { s.sessions_sel } else { 0u64 }
+                let id = s.sessions[filtered[idx]].id.clone()
+                select_session(mut s, id)
+            }
+        }
+        .CycleMode => {
+            cycle_mode(mut s)
+        }
+        .CompactNow => {
+            do_compact(mut s)
+        }
+        .ReloadMcp => {
+            if !s.demo {
+                s.mcp_reloading = true
+                spawn_post(s.port, "/api/mcp/reload", "{}", 2u8, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .SetMode(m) => {
+            if s.mode != m {
+                s.mode = m.clone()
+                if !s.demo {
+                    let cmd = if m == "plan" { "/plan" } else { "/build" }
+                    run_command_text(mut s, cmd, 12u8)
+                }
+            }
+        }
+        .ToggleAutonomy => {
+            if s.autonomy {
+                s.autonomy = false
+                if !s.demo { run_command_text(mut s, "/autonomy off", 12u8) }
+            } else {
+                s.autonomy_confirm = true
+                s.autonomy_checked = false
+            }
+        }
+        .ToggleAutonomyChecked => {
+            s.autonomy_checked = !s.autonomy_checked
+        }
+        .ConfirmAutonomy => {
+            if s.autonomy_checked {
+                s.autonomy_confirm = false
+                s.autonomy_checked = false
+                s.autonomy = true
+                if !s.demo { run_command_text(mut s, "/autonomy on", 12u8) }
+            }
+        }
+        .CancelAutonomy => {
+            s.autonomy_confirm = false
+            s.autonomy_checked = false
+        }
+        .SelectSession(id) => {
+            select_session(mut s, id)
+        }
+        .HoverSpiral(i) => {
+            if i >= 0i32 && i < 7i32 { s.spiral_hover = i } else { s.spiral_hover = -1i32 }
+        }
+        .RequestHistory(id) => {
+            if !s.demo && !id.is_empty() {
+                s.history_loaded_for = id.clone()
+                spawn_get(s.port, "/api/sessions/${id}/messages", 4u8, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .ToggleFullscreen => {
+            cmds.fullscreen()
+        }
+        .DismissOverlay => {
+            if s.autonomy_confirm {
+                s.autonomy_confirm = false
+                s.autonomy_checked = false
+            } else if s.palette_open {
+                s.palette_open = false
+                s.palette_query = ""
+                s.palette_sel = 0u64
+            } else if s.shortcuts_open {
+                s.shortcuts_open = false
+            } else if s.diff_open {
+                s.diff_open = false
+            } else if s.sessions_open {
+                s.sessions_open = false
+            } else if s.streaming {
+                if s.esc_armed && s.tick_count - s.last_esc_tick <= 7u64 {
+                    s.esc_armed = false
+                    std.sync.Shared.with_mutex(s.stream_cancel, { mut f => f = true })
+                    s.streaming = false
+                    s.phase = .Interrupted
+                    stop_all_running(mut s, true)
+                    s.queued = []
+                    if !s.demo {
+                        let sid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                        spawn_post(s.port, "/api/sessions/${sid}/cancel", "{}", 3u8, s.bg_tx, mut s.bg_threads)
+                        spawn_delete(s.port, "/api/sessions/${sid}/queue", 26u8, s.bg_tx, mut s.bg_threads)
+                    }
+                } else {
+                    s.esc_armed = true
+                    s.last_esc_tick = s.tick_count
+                }
+            } else {
+                let items = slash_visible(s)
+                if items.len() > 0u64 && !s.draft.is_empty() { s.slash_dismissed = true }
+            }
+        }
+        .PollTick => {
+            s.tick_count += 1u64
+            s.spinner = s.tick_count
+            draft_sync(mut s)
+            if s.esc_armed && s.tick_count - s.last_esc_tick > 7u64 { s.esc_armed = false }
+            if !s.demo {
+                drain_bg(mut s)
+                reap_threads(mut s.bg_threads)
+                if s.tick_count % 10u64 == 0u64 {
+                    spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+                }
+                if s.tick_count % 40u64 == 0u64 {
+                    spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+                    spawn_get(s.port, "/api/mcp", 2u8, s.bg_tx, mut s.bg_threads)
+                    spawn_get(s.port, "/api/skills", 3u8, s.bg_tx, mut s.bg_threads)
+                    spawn_get(s.port, "/api/commands", 5u8, s.bg_tx, mut s.bg_threads)
+                    spawn_get(s.port, "/api/files", 24u8, s.bg_tx, mut s.bg_threads)
+                }
+                if s.tick_count % 20u64 == 0u64 && !s.active_session_id.is_empty() {
+                    let qsid = s.active_session_id.clone()
+                    spawn_get(s.port, "/api/sessions/${qsid}/queue", 25u8, s.bg_tx, mut s.bg_threads)
+                }
+                if s.turns.is_empty() && !s.active_session_id.is_empty() && s.history_loaded_for != s.active_session_id {
+                    let id = s.active_session_id.clone()
+                    s.history_loaded_for = id.clone()
+                    spawn_get(s.port, "/api/sessions/${id}/messages", 4u8, s.bg_tx, mut s.bg_threads)
+                }
+                if !s.streaming && !s.queued.is_empty() && s.telemetry.engine_running && !s.engine_starting {
+                    let item = s.queued[0u64].clone()
+                    let rest: Vec<QueuedRow> = []
+                    for k in 1..s.queued.len() { rest.push(s.queued[k].clone()) }
+                    s.queued = move rest
+                    if !s.demo && !item.id.is_empty() {
+                        let qsid = if s.active_session_id.is_empty() { "active" } else { s.active_session_id.clone() }
+                        spawn_delete(s.port, "/api/sessions/${qsid}/queue/${item.id}", 26u8, s.bg_tx, mut s.bg_threads)
+                    }
+                    start_prompt(mut s, item.text.clone())
+                }
+            }
+            cmds.after(std.time.millis(80), .PollTick)
+        }
+        .JumpLatest => {
+            s.autoscroll = true
+            s.follow_target = s.log_off
+            s.follow_seen = s.log_off
+        }
+        .ToggleTheme => {
+            toggle_theme()
+        }
+        .ToggleLang => {
+            toggle_lang(mut s)
+        }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+pub fn bootstrap_poll_tick(mut scene: ui.Scene<Msg>, s: State) needs { UiPrefs } {
+    let drv = ui.engine.InputDriver.for_dispatch(0u64)
+    let sink = ui.dispatch_prepare(mut scene)
+    sink.after(std.time.millis(80), .PollTick)
+    ui.dispatch_enqueue(mut scene, move sink)
+    let p = drv.after_on(mut scene)
+    if p is .Draw {
+        draw(s, mut scene.draft)
+        let _ = drv.after_draw(mut scene)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.sys.Threads.Live, UiPrefs.Live } {
+        let prefs = load_prefs()
+        UiPrefs.set_light(prefs.0)
+        UiPrefs.set_en(prefs.1)
+        let init_theme = if prefs.0 { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+        let demo = has_demo_flag()
+        let init_tab = tab_from_env()
+        let s = make_initial_state(demo, init_tab, gui_port())
+
+        let sh = ui.Window.open(
+            WIN_W,
+            WIN_H,
+            "Apsis Shell",
+            init_theme,
+            ui.SurfaceMode.Standard { min_w_pt: WIN_MIN_W, min_h_pt: WIN_MIN_H },
+        )
+        if !sh.is_open() {
+            close_state(move s)
+            return 2u8
+        }
+        defer sh.close()
+        register_fonts(mut sh)
+
+        if !demo {
+            spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+            spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+            spawn_get(s.port, "/api/mcp", 2u8, s.bg_tx, mut s.bg_threads)
+            spawn_get(s.port, "/api/skills", 3u8, s.bg_tx, mut s.bg_threads)
+            spawn_get(s.port, "/api/commands", 5u8, s.bg_tx, mut s.bg_threads)
+            spawn_get(s.port, "/api/files", 24u8, s.bg_tx, mut s.bg_threads)
+        }
+
+        let scene = ui.Scene.open<Msg>(512, WIN_W, WIN_H)
+        bootstrap_poll_tick(mut scene, s)
+        let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+        let done = false
+        defer { if !done { drv.abort(mut scene) } }
+        let pump_cur = move pump
+        let last_light = prefs.0
+
+        loop {
+            match move pump_cur {
+                .Done => break
+                .Draw => {
+                    tick_autoscroll(mut s, mut scene)
+                    draw(s, mut scene.draft)
+                    let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                    drv = move next_d
+                    pump_cur = move next_p
+                    tick_autoscroll(mut s, mut scene)
+                }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut scene)
+                    let sink2 = on(mut s, move msg, move sink)
+                    ui.dispatch_enqueue(mut scene, move sink2)
+                    pump_cur = drv.after_on(mut scene)
+                    let now_light = UiPrefs.light()
+                    if now_light != last_light {
+                        last_light = now_light
+                        let _ = sh.set_theme(if now_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+                    }
+                    tick_autoscroll(mut s, mut scene)
+                }
+            }
+        }
+        done = true
+        close_state(move s)
+        0u8
+    }
+}

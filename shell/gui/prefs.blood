@@ -1,0 +1,188 @@
+// Apsis Shell UI — GUI preferences: theme (dark/light) and locale (ru/en), persisted in ~/.apsis/gui.prefs.
+namespace apsis_shell
+
+pub service UiPrefs {
+    fn light() -> bool;
+    fn en() -> bool;
+    fn set_light(on: bool);
+    fn set_en(on: bool);
+}
+
+pub layer UiPrefs.Live: UiPrefs {
+    // bit 0 = light theme, bit 1 = English locale (English + dark are the defaults).
+    let bits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn light() -> bool {
+        bits.with_mutex { mut b => (b & 1u64) != 0u64 }
+    }
+
+    fn en() -> bool {
+        bits.with_mutex { mut b => (b & 2u64) != 0u64 }
+    }
+
+    fn set_light(on: bool) {
+        bits.with_mutex { mut b =>
+            let cur = (b & 1u64) != 0u64
+            if on && !cur { b = b + 1u64 }
+            else if !on && cur { b = b - 1u64 }
+        }
+    }
+
+    fn set_en(on: bool) {
+        bits.with_mutex { mut b =>
+            let cur = (b & 2u64) != 0u64
+            if on && !cur { b = b + 2u64 }
+            else if !on && cur { b = b - 2u64 }
+        }
+    }
+}
+
+pub fn is_en() -> bool needs { UiPrefs } { UiPrefs.en() }
+
+pub fn is_light() -> bool needs { UiPrefs } { UiPrefs.light() }
+
+// Locale picker: English is the default; Russian remains available via Ctrl+L or APSIS_LANG=ru.
+pub fn loc(ru: str, en: str) -> str needs { UiPrefs } {
+    if UiPrefs.en() { en.clone() } else { ru.clone() }
+}
+
+pub fn prefs_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "/tmp/apsis-shell-gui.prefs" } else { "${home}/.apsis/gui.prefs" }
+}
+
+priv fn prefs_env_light() -> Option<bool> needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("APSIS_THEME") ?? "").trim()
+    if raw == "light" { return .Some(true) }
+    if raw == "dark" { return .Some(false) }
+    .None
+}
+
+priv fn prefs_env_en() -> Option<bool> needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("APSIS_LANG") ?? "").trim()
+    if raw == "" {
+        raw = (std.sys.Env.var("APSIS_LOCALE") ?? "").trim()
+    }
+    if raw == "en" || raw == "english" || raw.starts_with("en-") || raw.starts_with("en_") { return .Some(true) }
+    if raw == "ru" || raw == "russian" || raw.starts_with("ru-") || raw.starts_with("ru_") { return .Some(false) }
+    .None
+}
+
+pub fn load_prefs() -> (bool, bool) needs { std.sys.Env, std.sys.Fs } {
+    let mut_light = false
+    let mut_en = true
+    let path = prefs_path()
+    let exists = std.sys.Fs.exists(path.clone()) catch { _ => false }
+    if exists {
+        let raw = std.sys.Fs.read_text(path.clone()) catch { _ => "" }
+        for line in raw.lines() {
+            let t = line.trim()
+            if t.starts_with("theme=light") { mut_light = true }
+            else if t.starts_with("theme=dark") { mut_light = false }
+            else if t.starts_with("lang=en") { mut_en = true }
+            else if t.starts_with("lang=ru") { mut_en = false }
+        }
+    }
+    if prefs_env_light() is .Some(v) { mut_light = v }
+    if prefs_env_en() is .Some(v) { mut_en = v }
+    (mut_light, mut_en)
+}
+
+pub fn save_prefs() needs { std.sys.Env, std.sys.Fs, UiPrefs } {
+    let path = prefs_path()
+    let raw = std.sys.Env.var("HOME") ?? ""
+    if !raw.is_empty() {
+        let dir = "${raw}/.apsis"
+        let has_dir = std.sys.Fs.exists(dir.clone()) catch { _ => false }
+        if !has_dir { std.sys.Fs.create_dir(dir) catch { _ => () } }
+    }
+    let theme_s = if UiPrefs.light() { "light" } else { "dark" }
+    let lang_s = if UiPrefs.en() { "en" } else { "ru" }
+    let text = "theme=${theme_s}\nlang=${lang_s}\n"
+    std.sys.write_text(path, text) catch { _ => () }
+}
+
+// ---------- Palette: dark (mockup 1:1) and light variants ----------
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.Color
+    pub text: ui.Color
+    pub hi: ui.Color
+    pub mute: ui.Color
+    pub dim: ui.Color
+    pub line: ui.Color
+    pub up: ui.Color
+    pub err: ui.Color
+    pub add: ui.Color
+    pub prompt_line: ui.Color
+    pub sel: ui.Color
+    pub dialog_border: ui.Color
+    pub code_dim: ui.Color
+    pub tree_line: ui.Color
+    pub spiral: ui.Color
+    pub dot_on: ui.Color
+    pub dot_off: ui.Color
+    pub chart_target: ui.Color
+    pub chart_dots: ui.Color
+    pub chart_big: ui.Color
+    pub backdrop: ui.Color
+    pub code_bg: ui.Color
+}
+
+pub fn palette_dark() -> Palette {
+    Palette {
+        bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+        text: ui.Color.srgb(207u8, 205u8, 199u8, 1.0)
+        hi: ui.Color.srgb(244u8, 242u8, 236u8, 1.0)
+        mute: ui.Color.srgb(151u8, 150u8, 143u8, 1.0)
+        dim: ui.Color.srgb(119u8, 118u8, 111u8, 1.0)
+        line: ui.Color.srgb(34u8, 34u8, 32u8, 1.0)
+        up: ui.Color.srgb(18u8, 18u8, 17u8, 1.0)
+        err: ui.Color.srgb(238u8, 123u8, 99u8, 1.0)
+        add: ui.Color.srgb(134u8, 196u8, 134u8, 1.0)
+        prompt_line: ui.Color.srgb(58u8, 58u8, 55u8, 1.0)
+        sel: ui.Color.srgb(36u8, 36u8, 34u8, 1.0)
+        dialog_border: ui.Color.srgb(51u8, 51u8, 51u8, 1.0)
+        code_dim: ui.Color.srgb(85u8, 85u8, 79u8, 1.0)
+        tree_line: ui.Color.srgb(48u8, 48u8, 45u8, 1.0)
+        spiral: ui.Color.srgb(236u8, 234u8, 227u8, 1.0)
+        dot_on: ui.Color.srgb(220u8, 218u8, 212u8, 1.0)
+        dot_off: ui.Color.srgb(51u8, 50u8, 46u8, 1.0)
+        chart_target: ui.Color.srgb(143u8, 142u8, 133u8, 1.0)
+        chart_dots: ui.Color.srgb(119u8, 118u8, 110u8, 1.0)
+        chart_big: ui.Color.srgb(240u8, 238u8, 232u8, 1.0)
+        backdrop: ui.Color.srgb(0u8, 0u8, 0u8, 0.8)
+        code_bg: ui.Color.srgb(18u8, 18u8, 17u8, 1.0)
+    }
+}
+
+pub fn palette_light() -> Palette {
+    Palette {
+        bg: ui.Color.srgb(247u8, 246u8, 242u8, 1.0)
+        text: ui.Color.srgb(43u8, 42u8, 39u8, 1.0)
+        hi: ui.Color.srgb(20u8, 20u8, 19u8, 1.0)
+        mute: ui.Color.srgb(107u8, 106u8, 100u8, 1.0)
+        dim: ui.Color.srgb(139u8, 138u8, 131u8, 1.0)
+        line: ui.Color.srgb(224u8, 222u8, 216u8, 1.0)
+        up: ui.Color.srgb(239u8, 237u8, 232u8, 1.0)
+        err: ui.Color.srgb(190u8, 68u8, 48u8, 1.0)
+        add: ui.Color.srgb(47u8, 125u8, 58u8, 1.0)
+        prompt_line: ui.Color.srgb(201u8, 198u8, 190u8, 1.0)
+        sel: ui.Color.srgb(233u8, 231u8, 225u8, 1.0)
+        dialog_border: ui.Color.srgb(205u8, 202u8, 193u8, 1.0)
+        code_dim: ui.Color.srgb(141u8, 138u8, 128u8, 1.0)
+        tree_line: ui.Color.srgb(213u8, 210u8, 201u8, 1.0)
+        spiral: ui.Color.srgb(48u8, 49u8, 48u8, 1.0)
+        dot_on: ui.Color.srgb(58u8, 58u8, 56u8, 1.0)
+        dot_off: ui.Color.srgb(216u8, 214u8, 207u8, 1.0)
+        chart_target: ui.Color.srgb(126u8, 124u8, 115u8, 1.0)
+        chart_dots: ui.Color.srgb(155u8, 153u8, 144u8, 1.0)
+        chart_big: ui.Color.srgb(42u8, 41u8, 38u8, 1.0)
+        backdrop: ui.Color.srgb(30u8, 29u8, 27u8, 0.38)
+        code_bg: ui.Color.srgb(239u8, 237u8, 232u8, 1.0)
+    }
+}
+
+pub fn active_palette() -> Palette needs { UiPrefs } {
+    if UiPrefs.light() { palette_light() } else { palette_dark() }
+}

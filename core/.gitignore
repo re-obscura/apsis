@@ -1,0 +1,19 @@
+# Build outputs
+target/
+release/
+
+# Local toolchain and vendored dependencies
+toolchain/
+
+# Models and downloads
+models/
+*.gguf
+*.bin
+*.part
+*.aria2
+*.log
+shaders/*.spv
+
+# Local notes / editors
+.DS_Store
+*.swp

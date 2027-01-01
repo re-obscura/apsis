@@ -1,0 +1,242 @@
+// Apsis Shell UI — design tokens, fonts, formatters, and shared styles (1:1 to apsis-shell-ui-mockup.html).
+namespace apsis_shell
+
+// ---------- Window / layout constants ----------
+pub const WIN_W: f32 = 1440.0
+pub const WIN_H: f32 = 900.0
+pub const WIN_MIN_W: f32 = 900.0
+pub const WIN_MIN_H: f32 = 560.0
+pub const HEADER_H: f32 = 55.0
+pub const PHI: f32 = 1.618034
+pub const INV_PHI: f32 = 0.618034
+pub const INV_PHI2: f32 = 0.381966
+pub const PAD_X: f32 = 34.0
+pub const LOG_X: f32 = 55.0
+pub const COL_MAX: f32 = 680.0
+
+// ---------- Registered IBM Plex face slots (Window.font) ----------
+pub const F_SANS: u8 = 16u8;
+pub const F_SANS_SEMI: u8 = 17u8;
+pub const F_SANS_BOLD: u8 = 18u8;
+pub const F_MONO_LIGHT: u8 = 19u8;
+pub const F_MONO: u8 = 20u8;
+pub const F_MONO_MED: u8 = 21u8;
+pub const F_MONO_SEMI: u8 = 22u8;
+pub const F_SYM: u8 = 23u8;
+pub const F_SYM_DJV: u8 = 24u8;
+pub const F_SANS_ITALIC: u8 = 25u8;
+pub const F_SANS_SEMI_ITALIC: u8 = 26u8;
+pub const F_SANS_BOLD_ITALIC: u8 = 27u8;
+
+pub fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = reg_one(mut sh, F_SANS, "IBMPlexSans-Regular", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-Regular.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SANS_SEMI, "IBMPlexSans-SemiBold", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-SemiBold.ttf", 2u8)
+    let _ = reg_one(mut sh, F_SANS_BOLD, "IBMPlexSans-Bold", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-Bold.ttf", 3u8)
+    let _ = reg_one(mut sh, F_MONO_LIGHT, "IBMPlexMono-Light", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-Light.ttf", 0u8)
+    let _ = reg_one(mut sh, F_MONO, "IBMPlexMono-Regular", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-Regular.ttf", 0u8)
+    let _ = reg_one(mut sh, F_MONO_MED, "IBMPlexMono-Medium", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-Medium.ttf", 1u8)
+    let _ = reg_one(mut sh, F_MONO_SEMI, "IBMPlexMono-SemiBold", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-SemiBold.ttf", 2u8)
+    let _ = reg_one(mut sh, F_SYM, "Noto Sans Mono", "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SYM_DJV, "DejaVu Sans", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SANS_ITALIC, "IBMPlexSans-Italic", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-Italic.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SANS_SEMI_ITALIC, "IBMPlexSans-SemiBoldItalic", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-SemiBoldItalic.ttf", 2u8)
+    let _ = reg_one(mut sh, F_SANS_BOLD_ITALIC, "IBMPlexSans-BoldItalic", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-BoldItalic.ttf", 3u8)
+}
+
+priv fn reg_one(mut sh: ui.Window, slot: u8, name: str, path: str, weight: u8) -> bool needs { ui.WindowHost } {
+    if sh.font(slot, name, weight) { return true }
+    sh.font(slot, path, weight)
+}
+
+// ---------- Palette (CSS :root + literals; dark defaults, light via UiPrefs) ----------
+pub fn c_bg() -> ui.Color needs { UiPrefs } { active_palette().bg }
+pub fn c_text() -> ui.Color needs { UiPrefs } { active_palette().text }
+pub fn c_hi() -> ui.Color needs { UiPrefs } { active_palette().hi }
+pub fn c_mute() -> ui.Color needs { UiPrefs } { active_palette().mute }
+pub fn c_dim() -> ui.Color needs { UiPrefs } { active_palette().dim }
+pub fn c_line() -> ui.Color needs { UiPrefs } { active_palette().line }
+pub fn c_up() -> ui.Color needs { UiPrefs } { active_palette().up }
+pub fn c_err() -> ui.Color needs { UiPrefs } { active_palette().err }
+pub fn c_add() -> ui.Color needs { UiPrefs } { active_palette().add }
+pub fn c_prompt_line() -> ui.Color needs { UiPrefs } { active_palette().prompt_line }
+pub fn c_sel() -> ui.Color needs { UiPrefs } { active_palette().sel }
+pub fn c_dialog_border() -> ui.Color needs { UiPrefs } { active_palette().dialog_border }
+pub fn c_code_dim() -> ui.Color needs { UiPrefs } { active_palette().code_dim }
+pub fn c_tree_line() -> ui.Color needs { UiPrefs } { active_palette().tree_line }
+pub fn c_spiral() -> ui.Color needs { UiPrefs } { active_palette().spiral }
+pub fn c_dot_on() -> ui.Color needs { UiPrefs } { active_palette().dot_on }
+pub fn c_dot_off() -> ui.Color needs { UiPrefs } { active_palette().dot_off }
+pub fn c_chart_target() -> ui.Color needs { UiPrefs } { active_palette().chart_target }
+pub fn c_chart_dots() -> ui.Color needs { UiPrefs } { active_palette().chart_dots }
+pub fn c_chart_big() -> ui.Color needs { UiPrefs } { active_palette().chart_big }
+pub fn c_backdrop() -> ui.Color needs { UiPrefs } { active_palette().backdrop }
+pub fn c_code_bg() -> ui.Color needs { UiPrefs } { active_palette().code_bg }
+
+pub fn mix_color(a: ui.Color, b: ui.Color, t_raw: f32) -> ui.Color {
+    let t = clamp_f32(t_raw, 0.0, 1.0)
+    ui.Color {
+        r: a.r + (b.r - a.r) * t
+        g: a.g + (b.g - a.g) * t
+        b: a.b + (b.b - a.b) * t
+        a: a.a + (b.a - a.a) * t
+    }
+}
+
+// ---------- Fonts & styles ----------
+pub fn f_sans(px: f32, face: u8, lh: f32) -> ui.Font {
+    ui.Font { face: face, size_pt: px, line_height: lh, trim_line_height: false, ..ui.Font {} }
+}
+
+pub fn f_mono(px: f32, face: u8, lh: f32) -> ui.Font {
+    ui.Font { face: face, size_pt: px, line_height: lh, trim_line_height: false, ..ui.Font {} }
+}
+
+pub fn f_sans_align(px: f32, face: u8, lh: f32, align: ui.TextAlign) -> ui.Font {
+    ui.Font { face: face, size_pt: px, line_height: lh, align: align, trim_line_height: false, ..ui.Font {} }
+}
+
+pub fn f_mono_align(px: f32, face: u8, lh: f32, align: ui.TextAlign) -> ui.Font {
+    ui.Font { face: face, size_pt: px, line_height: lh, align: align, trim_line_height: false, ..ui.Font {} }
+}
+
+pub fn st_font<M>(mut v: ui.View<M>, col: ui.Color, f: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: f })
+}
+
+pub fn st_text<M>(mut v: ui.View<M>, col: ui.Color, px: f32, face: u8, lh: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: f_sans(px, face, lh) })
+}
+
+pub fn st_mono<M>(mut v: ui.View<M>, col: ui.Color, px: f32, face: u8, lh: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: f_mono(px, face, lh) })
+}
+
+pub fn st_text_align<M>(mut v: ui.View<M>, col: ui.Color, px: f32, face: u8, lh: f32, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: f_sans_align(px, face, lh, align) })
+}
+
+pub fn st_mono_align<M>(mut v: ui.View<M>, col: ui.Color, px: f32, face: u8, lh: f32, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: f_mono_align(px, face, lh, align) })
+}
+
+pub fn hover_spring<M>(mut v: ui.View<M>, key: str) -> f32 {
+    let hov = v.hover_within(v.scope_id().child(key))
+    v.spring("hov.${key}", if hov { 1.0 } else { 0.0 }, motion.SWIFT)
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn ellipsize<M>(mut v: ui.View<M>, text: str, font: ui.Font, max_w: f32) -> str {
+    if max_w <= 8.0 { return "" }
+    if text.is_empty() { return "" }
+    let w = v.measure_text(text, font)
+    if w <= max_w { return text.clone() }
+    let ell = "…"
+    let ew = v.measure_text(ell, font)
+    if ew >= max_w { return "" }
+    let lo: u64 = 0u64
+    let hi: u64 = text.len()
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        if !std.text.is_char_boundary(text, mid) { hi = mid - 1u64; continue }
+        let sub = text[0u64..mid].clone()
+        let sw = v.measure_text(sub, font)
+        if sw + ew <= max_w { lo = mid } else { hi = mid - 1u64 }
+    }
+    let head = text[0u64..lo].clone()
+    "${head}${ell}"
+}
+
+// ---------- Number / size formatters (match mockup JS) ----------
+pub fn fmt_u_sp(n: u64) -> str {
+    let digits = "${n}"
+    let len = digits.len()
+    let out = ""
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(" ") }
+        let ch = digits[i..i + 1u64].clone()
+        out.push(ch)
+    }
+    out
+}
+
+pub fn fmt_1(v: f32) -> str {
+    let s = "${v}"
+    // Blood f32 show keeps full precision; round to 1 decimal via integer math.
+    let r = std.f32.round(v * 10.0) / 10.0
+    fmt_fixed1(r)
+}
+
+pub fn fmt_fixed1(v: f32) -> str {
+    let neg = v < 0.0
+    let a = std.f32.abs(v)
+    let scaled = std.f32.round(a * 10.0).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn fmt_fixed2(v: f32) -> str {
+    let neg = v < 0.0
+    let a = std.f32.abs(v)
+    let scaled = std.f32.round(a * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let fs = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${fs}" } else { "${whole}.${fs}" }
+}
+
+pub fn fmt_fixed3(v: f32) -> str {
+    let a = std.f32.abs(v)
+    let scaled = std.f32.round(a * 1000.0).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let fs = if frac < 10u64 { "00${frac}" } else if frac < 100u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${fs}"
+}
+
+pub fn fmt_tok(n: u64) -> str {
+    if n < 1000u64 { return "${n}" }
+    "${fmt_fixed1(n.to_f32() / 1000.0)}k"
+}
+
+pub fn fmt_ms_or_s(ms: f32) -> str {
+    if ms <= 0.0 { return "0 ms" }
+    if ms >= 1000.0 { return "${fmt_fixed2(ms / 1000.0)} s" }
+    "${std.f32.round(ms).to_u64()} ms"
+}
+
+pub fn fmt_s(ms: f32) -> str {
+    fmt_fixed2(ms / 1000.0)
+}
+
+pub fn fmt_dur_s(ms: f32) -> str {
+    if ms >= 1000.0 { "${fmt_fixed2(ms / 1000.0)} s" } else { "${std.f32.round(ms / 100.0) / 10.0} s" }
+}
+
+pub fn fmt_int(f: f32) -> str {
+    "${std.f32.round(f).to_u64()}"
+}
+
+pub fn fmt_ctx_used(tokens: u64) -> str {
+    let pct = tokens.to_f32() / 2621.44
+    "${fmt_fixed1(pct)}% · ${fmt_u_sp(tokens)}"
+}
+
+pub fn fmt_vram(v: f32) -> str {
+    // 5.65 / 5.78 GB
+    "${fmt_fixed2(v)}"
+}
+
+pub fn kind_ok_col(status: BlockStatus) -> ui.Color needs { UiPrefs } {
+    match status {
+        .Ok => c_dim()
+        .Err => c_err()
+        .Run => c_mute()
+        .Wait => c_mute()
+        .Queue => c_mute()
+        .Stop => c_dim()
+    }
+}

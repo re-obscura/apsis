@@ -1,0 +1,903 @@
+// Apsis Forge — Wind-Blown Optical Flow Engine (96 3-segment C^1 B-spline hair strands across 2 canvas layers).
+// Honest proportional routing: VRAM / RAM / NVMe strand counts reflect actual data volume (0 strands to disk when no spill).
+// Backdrop: pure #000000 negative space (no background lines, no glow, no vertical meridian).
+// Hard budget: <= 175 strokes, <= 24 triangles per layer (Ctx.dropped() == 0).
+namespace apsis_forge
+
+const FLOW_TAU: f32 = 6.2831853
+const FLOW_TOTAL: u64 = 96u64
+const FLOW_PER_LAYER: u64 = 48u64
+
+@overflow(wrap)
+priv fn hash01(i: u64) -> f32 {
+    let x = i * 2654435761u64 + 1013904223u64
+    let y = (x ^ (x >> 15u64)) * 2246822519u64
+    let z = (y ^ (y >> 13u64)) & 65535u64
+    z.to_f32() / 65535.0
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * clamp_f32(t, 0.0, 1.0)
+}
+
+priv fn lerp_u8_f32(a: f32, b: f32, t: f32) -> u8 {
+    let v = clamp_f32(lerp_f32(a, b, t), 0.0, 255.0)
+    (v + 0.5).to_u64().to_u8()
+}
+
+priv fn lerp_color(a_r: f32, a_g: f32, a_b: f32, b_r: f32, b_g: f32, b_b: f32, t: f32, alpha: f32) -> ui.Color {
+    ui.Color.srgb(
+        lerp_u8_f32(a_r, b_r, t),
+        lerp_u8_f32(a_g, b_g, t),
+        lerp_u8_f32(a_b, b_b, t),
+        clamp_f32(alpha, 0.0, 1.0),
+    )
+}
+
+priv fn ease_out_cubic(x: f32) -> f32 {
+    let t = clamp_f32(x, 0.0, 1.0)
+    let k = 1.0 - t
+    1.0 - k * k * k
+}
+
+priv fn draw_gate(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    y_center: f32,
+    half_h: f32,
+    col: ui.Color,
+    leader_dx: f32,
+    breathe: bool,
+) {
+    let y0 = y_center - half_h
+    let y1 = y_center + half_h
+    let dr = if breathe {
+        ui.canvas.Drift.Breathe { period_ns: 4200000000u64, low: 0.72 }
+    } else {
+        ui.canvas.Drift.Still
+    }
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: col, caps: ui.CAP_ROUND, drift: dr }
+    c.line(ui.canvas.Pt.new(x, y0), ui.canvas.Pt.new(x, y1), st)
+    c.line(ui.canvas.Pt.new(x - 4.0, y0), ui.canvas.Pt.new(x + 4.0, y0), st)
+    c.line(ui.canvas.Pt.new(x - 4.0, y1), ui.canvas.Pt.new(x + 4.0, y1), st)
+    if leader_dx != 0.0 {
+        c.line(ui.canvas.Pt.new(x, y_center), ui.canvas.Pt.new(x + leader_dx, y_center), st)
+    }
+}
+
+// Exact C^1 3-segment quadratic B-spline for organic wind-blown strands.
+// Internal knots k1, k2 sit at control-point midpoints, guaranteeing seamless curvature.
+priv fn draw_strand_wind(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    b1x: f32,
+    b1y: f32,
+    b2x: f32,
+    b2y: f32,
+    b3x: f32,
+    b3y: f32,
+    x1: f32,
+    y1: f32,
+    st: ui.canvas.StrokeStyle,
+) {
+    let k1x = (b1x + b2x) * 0.5
+    let k1y = (b1y + b2y) * 0.5
+    let k2x = (b2x + b3x) * 0.5
+    let k2y = (b2y + b3y) * 0.5
+    c.quad_bezier(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(b1x, b1y), ui.canvas.Pt.new(k1x, k1y), st)
+    c.quad_bezier(ui.canvas.Pt.new(k1x, k1y), ui.canvas.Pt.new(b2x, b2y), ui.canvas.Pt.new(k2x, k2y), st)
+    c.quad_bezier(ui.canvas.Pt.new(k2x, k2y), ui.canvas.Pt.new(b3x, b3y), ui.canvas.Pt.new(x1, y1), st)
+}
+
+priv fn draw_strand_s(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    split: f32,
+    st: ui.canvas.StrokeStyle,
+) {
+    let _ = split
+    draw_strand_wind(
+        mut c,
+        x0, y0,
+        lerp_f32(x0, x1, 0.23), lerp_f32(y0, y1, 0.14),
+        lerp_f32(x0, x1, 0.50), lerp_f32(y0, y1, 0.50),
+        lerp_f32(x0, x1, 0.77), lerp_f32(y0, y1, 0.86),
+        x1, y1,
+        st,
+    )
+}
+
+// Symmetrical spatial coordinates shared by flow.blood and view_system.blood labels.
+pub fn flow_source_x() -> f32 { 182.0 }
+pub fn flow_target_x(w: f32) -> f32 { clamp_f32(w - 258.0, 280.0, 1400.0) }
+pub fn flow_source_y(h: f32) -> f32 { h * 0.500 }
+pub fn flow_vram_y(h: f32) -> f32 { h * 0.200 }
+pub fn flow_ram_y(h: f32) -> f32 { h * 0.500 }
+pub fn flow_disk_y(h: f32) -> f32 { h * 0.800 }
+
+// One of 2 stacked canvas layers rendering 48 living swaying strands each (96 total, ZERO running dots).
+// Strand counts are visually proportional to distributed data volume across VRAM / RAM / NVMe.
+pub fn paint_flow_layer(
+    mut c: ui.canvas.Ctx,
+    layer_ix: u64,
+    dgpu_t_raw: f32,
+    weak_t_raw: f32,
+    err_t_raw: f32,
+    scan_t_raw: f32,
+    speed_norm_raw: f32,
+    frac_vram_raw: f32,
+    frac_ram_raw: f32,
+) {
+    paint_flow_morph_layer(
+        mut c, layer_ix, dgpu_t_raw, weak_t_raw, err_t_raw, scan_t_raw, speed_norm_raw,
+        frac_vram_raw, frac_ram_raw,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+    )
+}
+
+pub fn paint_flow_morph_layer(
+    mut c: ui.canvas.Ctx,
+    layer_ix: u64,
+    dgpu_t_raw: f32,
+    weak_t_raw: f32,
+    err_t_raw: f32,
+    scan_t_raw: f32,
+    speed_norm_raw: f32,
+    frac_vram_raw: f32,
+    frac_ram_raw: f32,
+    morph_t_raw: f32,
+    stage_off_x: f32,
+    hero_x0: f32,
+    hero_x1: f32,
+    hero_y: f32,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 300.0 || h < 220.0 { return }
+
+    let dgpu_t = clamp_f32(dgpu_t_raw, 0.0, 1.0)
+    let weak_t = clamp_f32(weak_t_raw, 0.0, 1.0)
+    let err_t = clamp_f32(err_t_raw, 0.0, 1.0)
+    let scan_lin = clamp_f32(scan_t_raw, 0.0, 1.0)
+    let scan_t = ease_out_cubic(scan_lin)
+    let spd = clamp_f32(speed_norm_raw, 0.20, 1.35)
+    let m_raw = clamp_f32(morph_t_raw, 0.0, 1.0)
+    let morph_t = m_raw * m_raw * (3.0 - 2.0 * m_raw)
+    let gate_fade = clamp_f32(1.0 - m_raw * 2.2, 0.0, 1.0)
+    let t_s = (c.t_ns % 60000000000u64).to_f32() / 1000000000.0
+    let live_amp = (1.0 - err_t * 0.82) * (1.0 - morph_t * 0.85)
+
+    // Honest proportional strand counts summing strictly to 96.
+    // When disk spill is zero (fd < 0.01), Disk receives exactly 0 strands.
+    let fv = clamp_f32(frac_vram_raw, 0.06, 0.94)
+    let fr = clamp_f32(frac_ram_raw, 0.0, 1.0 - fv)
+    let fd = clamp_f32(1.0 - fv - fr, 0.0, 0.85)
+    let n_disk: u64 = if fd < 0.01 {
+        0u64
+    } else {
+        clamp_f32((fd * 96.0 + 0.5).floor(), 4.0, 78.0).to_u64()
+    }
+    let n_vram: u64 = if n_disk == 0u64 {
+        clamp_f32((fv * 96.0 + 0.5).floor(), 6.0, 90.0).to_u64()
+    } else {
+        let max_v = (FLOW_TOTAL - n_disk - 4u64).to_f32()
+        clamp_f32((fv * 96.0 + 0.5).floor(), 6.0, if max_v > 6.0 { max_v } else { 6.0 }).to_u64()
+    }
+    let used_vd = n_vram + n_disk
+    let n_ram: u64 = if FLOW_TOTAL > used_vd { FLOW_TOTAL - used_vd } else { 0u64 }
+    let n_end_ram = n_vram + n_ram
+    let d_vram = if n_vram > 1u64 { (n_vram - 1u64).to_f32() } else { 1.0 }
+    let d_ram = if n_ram > 1u64 { (n_ram - 1u64).to_f32() } else { 1.0 }
+    let d_disk = if n_disk > 1u64 { (n_disk - 1u64).to_f32() } else { 1.0 }
+
+    // Staggered 3-tier arrival across scan sweep (VRAM -> RAM -> NVMe).
+    let reach_vram = ease_out_cubic(clamp_f32(scan_lin * 1.45, 0.0, 1.0))
+    let reach_ram = ease_out_cubic(clamp_f32((scan_lin - 0.14) * 1.40, 0.0, 1.0))
+    let reach_disk = ease_out_cubic(clamp_f32((scan_lin - 0.28) * 1.40, 0.0, 1.0))
+
+    let local_w = clamp_f32(w - stage_off_x, 320.0, 1800.0)
+    let x0_base = stage_off_x + flow_source_x()
+    let x1_full_base = stage_off_x + flow_target_x(local_w)
+    let x_stop = x0_base + (x1_full_base - x0_base) * 0.44
+    let y_src = flow_source_y(h)
+    let y_vram = flow_vram_y(h)
+    let y_ram = flow_ram_y(h)
+    let y_disk = flow_disk_y(h)
+
+    // Identical 56 pt right collector rulers (half-height 28.0) on all 3 rows.
+    let src_half: f32 = 34.0
+    let vram_half: f32 = 28.0
+    let ram_half: f32 = 28.0
+    let disk_half: f32 = 28.0
+
+    if layer_ix == 0u64 && gate_fade > 0.04 {
+        if scan_lin < 0.96 && err_t < 0.50 && morph_t < 0.10 {
+            let wave_x = lerp_f32(x0_base + 24.0, x1_full_base, scan_t)
+            let wave_st = ui.canvas.StrokeStyle {
+                width: 1.2
+                ink: c_teal().with_alpha(0.46 * gate_fade)
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Breathe { period_ns: 1400000000u64, low: 0.25 }
+            }
+            c.line(ui.canvas.Pt.new(wave_x, h * 0.09), ui.canvas.Pt.new(wave_x, h * 0.90), wave_st)
+        }
+
+        let src_col = lerp_color(244.0, 242.0, 236.0, 238.0, 123.0, 99.0, err_t, 0.70 * gate_fade)
+        draw_gate(mut c, x0_base, y_src, src_half + 2.0, src_col, -12.0, err_t < 0.50 && morph_t < 0.05)
+
+        let gv = clamp_f32((reach_vram - 0.58) / 0.42, 0.0, 1.0)
+        if gv > 0.05 {
+            let vr0 = lerp_f32(244.0, 238.0, dgpu_t * 0.30)
+            let vg0 = lerp_f32(242.0, 123.0, dgpu_t * 0.30)
+            let vb0 = lerp_f32(236.0, 99.0, dgpu_t * 0.30)
+            let vram_col = lerp_color(vr0, vg0, vb0, 85.0, 85.0, 79.0, err_t, lerp_f32(0.74, 0.38, err_t) * gv * gate_fade)
+            draw_gate(mut c, x1_full_base, y_vram + dgpu_t * 7.0, vram_half - dgpu_t * 7.0, vram_col, 12.0, err_t < 0.50 && morph_t < 0.05)
+            if dgpu_t > 0.12 && err_t < 0.30 {
+                let amb_col = c_amber().with_alpha(0.88 * dgpu_t * gv * (1.0 - err_t) * gate_fade)
+                draw_gate(mut c, x1_full_base, y_vram - 23.0, 5.0, amb_col, 0.0, false)
+            }
+        }
+
+        let gr = clamp_f32((reach_ram - 0.58) / 0.42, 0.0, 1.0)
+        if gr > 0.05 {
+            if n_ram == 0u64 {
+                draw_gate(mut c, x1_full_base, y_ram, ram_half, c_rule_frame().with_alpha(0.65 * gr * gate_fade), 12.0, false)
+            } else {
+                let rr0 = lerp_f32(151.0, 238.0, weak_t)
+                let rg0 = lerp_f32(150.0, 123.0, weak_t)
+                let rb0 = lerp_f32(143.0, 99.0, weak_t)
+                let ram_col = lerp_color(rr0, rg0, rb0, 85.0, 85.0, 79.0, err_t, lerp_f32(0.64, 0.36, err_t) * gr * gate_fade)
+                draw_gate(mut c, x1_full_base, y_ram, ram_half, ram_col, 12.0, err_t < 0.50 && morph_t < 0.05)
+            }
+        }
+
+        let gd = clamp_f32((reach_disk - 0.58) / 0.42, 0.0, 1.0)
+        if gd > 0.05 {
+            if n_disk == 0u64 {
+                draw_gate(mut c, x1_full_base, y_disk, disk_half, c_rule_frame().with_alpha(0.65 * gd * gate_fade), 12.0, false)
+            } else {
+                let dr0 = lerp_f32(119.0, 238.0, weak_t * 0.65)
+                let dg0 = lerp_f32(118.0, 123.0, weak_t * 0.65)
+                let db0 = lerp_f32(111.0, 99.0, weak_t * 0.65)
+                let disk_col = lerp_color(dr0, dg0, db0, 85.0, 85.0, 79.0, err_t, lerp_f32(0.58, 0.32, err_t) * gd * gate_fade)
+                draw_gate(mut c, x1_full_base, y_disk, disk_half, disk_col, 12.0, err_t < 0.50 && morph_t < 0.05)
+            }
+        }
+    }
+
+    let start = layer_ix * FLOW_PER_LAYER
+    let end = start + FLOW_PER_LAYER
+    let denom = (FLOW_TOTAL - 1u64).to_f32()
+    let over_n = if n_vram >= 12u64 { n_vram / 4u64 } else { 2u64 }
+    let main_n = if n_vram > over_n { n_vram - over_n } else { 1u64 }
+    let d_over = if over_n > 1u64 { (over_n - 1u64).to_f32() } else { 1.0 }
+    let d_main = if main_n > 1u64 { (main_n - 1u64).to_f32() } else { 1.0 }
+
+    for i in start..end {
+        let u = i.to_f32() / denom
+        let r2 = hash01(i * 3u64 + 91u64)
+        let r = hash01(i + 17u64)
+        let y0_base = y_src + (u - 0.5) * (src_half * 2.0)
+
+        let y1_base: f32 = y_ram
+        let x1_tier: f32 = x1_full_base
+        let col_r: f32 = 244.0
+        let col_g: f32 = 242.0
+        let col_b: f32 = 236.0
+        let base_a: f32 = 0.16
+        let lw: f32 = 0.90
+        let z_bundle: f32 = 0.5
+        let tier_phase: f32 = 0.0
+
+        if i < n_vram {
+            let z = i.to_f32() / d_vram
+            z_bundle = z
+            tier_phase = 0.0
+            let core = 1.0 - (z - 0.5) * (z - 0.5) * 2.4
+            let is_overhead = i < over_n
+            let overhead_t = if is_overhead { dgpu_t } else { 0.0 }
+
+            let y_normal = y_vram + (z - 0.5) * (vram_half * 2.0)
+            let y_over = (y_vram - 28.0) + (i.to_f32() / d_over) * 10.0
+            let main_i = if i >= over_n { i - over_n } else { 0u64 }
+            let y_main = (y_vram + 7.0) + ((main_i.to_f32() / d_main) - 0.5) * 42.0
+            y1_base = if is_overhead {
+                lerp_f32(y_normal, y_over, dgpu_t)
+            } else {
+                lerp_f32(y_normal, y_main, dgpu_t)
+            }
+            x1_tier = lerp_f32(x0_base + 36.0, x1_full_base, reach_vram)
+
+            col_r = lerp_f32(244.0, 238.0, overhead_t)
+            col_g = lerp_f32(242.0, 123.0, overhead_t)
+            col_b = lerp_f32(236.0, 99.0, overhead_t)
+            base_a = 0.18 + 0.25 * clamp_f32(core, 0.0, 1.0) + 0.18 * overhead_t
+            lw = if is_overhead && dgpu_t > 0.2 { 1.18 } else { 0.88 + 0.26 * r2 }
+        } else if i < n_end_ram {
+            let z = (i - n_vram).to_f32() / d_ram
+            z_bundle = z
+            tier_phase = 1.4
+            let core = 1.0 - (z - 0.5) * (z - 0.5) * 2.2
+            y1_base = y_ram + (z - 0.5) * (ram_half * 2.0)
+            x1_tier = lerp_f32(x0_base + 36.0, x1_full_base, reach_ram)
+
+            col_r = lerp_f32(207.0, 238.0, weak_t)
+            col_g = lerp_f32(205.0, 123.0, weak_t)
+            col_b = lerp_f32(199.0, 99.0, weak_t)
+            base_a = 0.15 + 0.22 * clamp_f32(core, 0.0, 1.0) + 0.14 * weak_t
+            lw = 0.84 + 0.24 * r2
+        } else {
+            let z = (i - n_end_ram).to_f32() / d_disk
+            z_bundle = z
+            tier_phase = 2.8
+            let core = 1.0 - (z - 0.5) * (z - 0.5) * 2.2
+            y1_base = y_disk + (z - 0.5) * (disk_half * 2.0)
+            x1_tier = lerp_f32(x0_base + 36.0, x1_full_base, reach_disk)
+
+            col_r = lerp_f32(151.0, 238.0, weak_t * 0.72)
+            col_g = lerp_f32(150.0, 123.0, weak_t * 0.72)
+            col_b = lerp_f32(143.0, 99.0, weak_t * 0.72)
+            base_a = 0.14 + 0.20 * clamp_f32(core, 0.0, 1.0) + 0.16 * weak_t
+            lw = 0.82 + 0.22 * r2
+        }
+
+        // Calm hair-in-the-wind physics: slow traveling breeze + gentle ripple + graceful lock billow + airy flyaways.
+        let w_speed = 0.78 * clamp_f32(0.75 + 0.25 * spd, 0.55, 1.25)
+        let r_speed = 1.35 * clamp_f32(0.75 + 0.25 * spd, 0.55, 1.30)
+        let strand_lag = z_bundle * 2.05 + (r - 0.5) * 0.48
+        let wisp_grp = (i % 5u64).to_f32() * 0.85
+
+        let g1 = std.f32.sin(t_s * w_speed - 0.95 - strand_lag + tier_phase)
+        let g2 = std.f32.sin(t_s * w_speed - 2.35 - strand_lag + tier_phase)
+        let g3 = std.f32.sin(t_s * w_speed - 3.75 - strand_lag + tier_phase)
+
+        let s1 = std.f32.sin(t_s * r_speed - 1.50 - z_bundle * 3.6 + wisp_grp)
+        let s2 = std.f32.sin(t_s * r_speed - 3.60 - z_bundle * 3.6 + wisp_grp)
+        let s3 = std.f32.sin(t_s * r_speed - 5.70 - z_bundle * 3.6 + wisp_grp)
+
+        let is_flyaway = (i % 7u64) == 0u64
+        let edge_d = (z_bundle - 0.5) * 2.0
+        let billow = edge_d * (10.5 + 6.5 * std.f32.sin(t_s * 0.38 + tier_phase + r * 1.4))
+        let amp = (if is_flyaway { 1.42 } else { 1.0 }) * live_amp
+        let dy1 = (g1 * 8.5 + s1 * 2.6 + billow * 0.36) * amp
+        let dy2 = (g2 * 14.5 + s2 * 4.2 + billow * 0.85) * amp
+        let dy3 = (g3 * 9.5 + s3 * 3.0 + billow * 0.42) * amp
+
+        let breath = 0.84 + 0.16 * std.f32.sin(t_s * 0.78 - z_bundle * 2.4 + wisp_grp)
+
+        let x1_err = lerp_f32(x1_tier, x_stop + (r - 0.5) * 42.0, err_t)
+        let sx = lerp_f32(x0_base, hero_x0, morph_t)
+        let sy = lerp_f32(y0_base, hero_y, morph_t)
+        let ex = lerp_f32(x1_err, hero_x1, morph_t)
+        let ey = lerp_f32(y1_base, hero_y, morph_t)
+
+        let dx_span = ex - sx
+        let b1x = sx + dx_span * 0.23 + std.f32.cos(t_s * 0.52 - strand_lag + tier_phase) * 5.0 * live_amp
+        let b2x = sx + dx_span * 0.50 + std.f32.cos(t_s * 0.52 - 1.4 - strand_lag + tier_phase) * 7.5 * live_amp
+        let b3x = sx + dx_span * 0.77 + std.f32.cos(t_s * 0.52 - 2.8 - strand_lag + tier_phase) * 5.0 * live_amp
+        let b1y = lerp_f32(sy, ey, 0.14) + dy1
+        let b2y = lerp_f32(sy, ey, 0.50) + dy2
+        let b3y = lerp_f32(sy, ey, 0.86) + dy3
+
+        let eff_lw = if is_flyaway { lw * 0.76 } else { lw }
+        let fly_a: f32 = if is_flyaway { 0.68 } else { 1.0 }
+        let eff_r = lerp_f32(col_r, 238.0, err_t * 0.75)
+        let eff_g = lerp_f32(col_g, 123.0, err_t * 0.75)
+        let eff_b = lerp_f32(col_b, 99.0, err_t * 0.75)
+        let mr = lerp_f32(eff_r, 244.0, morph_t * 0.85)
+        let mg = lerp_f32(eff_g, 242.0, morph_t * 0.85)
+        let mb = lerp_f32(eff_b, 236.0, morph_t * 0.85)
+
+        // Subtle luminous silk glow woven directly along every 4th strand (24 soft ribbons total)
+        if (i % 4u64) == 0u64 && morph_t < 0.85 {
+            let glow_a = lerp_f32(base_a * 0.24 * breath * (1.0 - 0.55 * err_t), 0.0, morph_t)
+            let glow_st = ui.canvas.StrokeStyle {
+                width: 10.5
+                ink: lerp_color(mr, mg, mb, mr, mg, mb, 0.0, glow_a)
+                caps: ui.CAP_ROUND
+            }
+            draw_strand_wind(mut c, sx, sy, b1x, b1y, b2x, b2y, b3x, b3y, ex, ey, glow_st)
+        }
+
+        let eff_a = lerp_f32(base_a * fly_a * breath * (1.0 - 0.45 * err_t), 0.11, morph_t * 0.60)
+        let base_st = ui.canvas.StrokeStyle {
+            width: eff_lw
+            ink: lerp_color(mr, mg, mb, mr, mg, mb, 0.0, eff_a)
+            dash_period: if err_t > 0.45 && morph_t < 0.2 { 10.0 } else { 0.0 }
+            dash_duty: 0.42
+            caps: ui.CAP_ROUND
+        }
+        draw_strand_wind(mut c, sx, sy, b1x, b1y, b2x, b2y, b3x, b3y, ex, ey, base_st)
+    }
+}
+
+// 4-segment Dieter Rams continuous liquid-mercury optical readiness scale.
+pub fn paint_readiness_scale(
+    mut c: ui.canvas.Ctx,
+    rating_t_raw: f32,
+    warn_t_raw: f32,
+    err_t_raw: f32,
+    scanning: bool,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 40.0 { return }
+    let gap: f32 = 5.0
+    let seg_w = (w - gap * 3.0) / 4.0
+    let y = h * 0.5
+    let rating_t = clamp_f32(rating_t_raw, 0.0, 4.0)
+    let warn_t = clamp_f32(warn_t_raw, 0.0, 1.0)
+    let err_t = clamp_f32(err_t_raw, 0.0, 1.0)
+
+    let mr = lerp_f32(244.0, 238.0, warn_t)
+    let mg = lerp_f32(242.0, 123.0, warn_t)
+    let mb = lerp_f32(236.0, 99.0, warn_t)
+    let lit_col = lerp_color(mr, mg, mb, 238.0, 123.0, 99.0, err_t, 0.95)
+
+    for i in 0..4u64 {
+        let sx = i.to_f32() * (seg_w + gap)
+        let base_st = ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: if err_t > 0.50 { c_err().with_alpha(0.24) } else { c_rule_quiet() }
+            caps: ui.CAP_ROUND
+        }
+        c.line(ui.canvas.Pt.new(sx, y), ui.canvas.Pt.new(sx + seg_w, y), base_st)
+
+        let seg_fill = clamp_f32(rating_t - i.to_f32(), 0.0, 1.0)
+        if seg_fill > 0.02 {
+            let ex = sx + seg_w * seg_fill
+            let lit_st = ui.canvas.StrokeStyle { width: 2.0, ink: lit_col, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(sx, y), ui.canvas.Pt.new(ex, y), lit_st)
+        }
+    }
+
+    if rating_t > 0.10 {
+        let idx_f = clamp_f32(rating_t - 0.001, 0.0, 3.999)
+        let seg_i = idx_f.floor()
+        let seg_frac = rating_t - seg_i
+        let tx = seg_i * (seg_w + gap) + seg_w * clamp_f32(seg_frac, 0.0, 1.0)
+        let tick = ui.canvas.StrokeStyle { width: 1.0, ink: lit_col.with_alpha(0.90) }
+        c.line(ui.canvas.Pt.new(tx, y - 4.0), ui.canvas.Pt.new(tx, y + 4.0), tick)
+    }
+
+    if scanning {
+        let sweep = ui.canvas.StrokeStyle {
+            width: 2.0
+            ink: c_teal().with_alpha(0.85)
+            s0: 0.0
+            s1: 0.28
+            tail_feather_px: 18.0
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Slide { period_ns: 1500000000u64 }
+        }
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), sweep)
+    }
+}
+
+// Calibrated Braun / Dieter Rams VRAM allocation ruler for display output switching.
+// Shows usable VRAM as a continuous 1-GB graduated optical gauge; when the display uses the discrete GPU,
+// a hatched 0.7 GB coral slice carves smoothly out of the right side on the spring.
+pub fn paint_vram_output_gauge(mut c: ui.canvas.Ctx, dgpu_t_raw: f32, vram_total_raw: f32, hover_t_raw: f32) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 80.0 || h < 16.0 { return }
+    let dgpu_t = clamp_f32(dgpu_t_raw, 0.0, 1.0)
+    let hov = clamp_f32(hover_t_raw, 0.0, 1.0)
+    let total_gb = clamp_f32(vram_total_raw, 2.0, 48.0)
+    let reserved_gb = 0.7 * dgpu_t
+    let model_frac = clamp_f32((total_gb - reserved_gb) / total_gb, 0.25, 1.0)
+
+    let y = h * 0.44
+    let gap: f32 = if dgpu_t > 0.02 { 4.0 * dgpu_t } else { 0.0 }
+    let x_split = w * model_frac
+    let x_mod_end = clamp_f32(x_split - gap * 0.5, 4.0, w)
+    let x_res_start = clamp_f32(x_split + gap * 0.5, 0.0, w)
+
+    // Base hairline rail
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle {
+        width: 1.0
+        ink: c_rule_quiet()
+        caps: ui.CAP_ROUND
+    })
+
+    // 1-GB graduation ticks below the ruler (capped cleanly to stay minimal on large GPUs)
+    let max_ticks = clamp_f32(total_gb.floor(), 2.0, 16.0).to_u64()
+    let tick_col = c_ink().with_alpha(0.14 + 0.08 * hov)
+    for i in 0..(max_ticks + 1u64) {
+        let tx = if i == max_ticks { w } else { w * (i.to_f32() / total_gb) }
+        if tx > w + 0.5 { break }
+        let is_end = i == 0u64 || i == max_ticks
+        let th: f32 = if is_end { 5.0 } else { 3.0 }
+        let ty0 = if is_end { y - 4.0 } else { y + 3.0 }
+        let ty1 = y + th + 2.0
+        c.line(ui.canvas.Pt.new(tx, ty0), ui.canvas.Pt.new(tx, ty1), ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: if is_end { c_whisper().with_alpha(0.90) } else { tick_col }
+        })
+    }
+
+    // Model VRAM primary bar (warm primary ink, subtle lift on hover)
+    let prim_col = lerp_color(244.0, 242.0, 236.0, 207.0, 205.0, 199.0, hov * 0.65, 0.94)
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(x_mod_end, y), ui.canvas.StrokeStyle {
+        width: 6.0
+        ink: prim_col.with_alpha(0.10 + 0.04 * hov)
+        caps: ui.CAP_ROUND
+    })
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(x_mod_end, y), ui.canvas.StrokeStyle {
+        width: 2.5
+        ink: prim_col
+        caps: ui.CAP_ROUND
+    })
+
+    // Carved-out display-reserved amber slice with fine diagonal engraving hatch
+    if dgpu_t > 0.02 && (w - x_res_start) > 3.0 {
+        let amb = c_amber().with_alpha(0.92 * dgpu_t)
+        c.line(ui.canvas.Pt.new(x_res_start, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle {
+            width: 6.0
+            ink: c_amber().with_alpha(0.12 * dgpu_t)
+            caps: ui.CAP_ROUND
+        })
+        c.line(ui.canvas.Pt.new(x_res_start, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle {
+            width: 2.5
+            ink: amb
+            caps: ui.CAP_ROUND
+        })
+        // Diagonal hatch marks across the reserved slice (max 8 strokes)
+        let span = w - x_res_start
+        let step: f32 = 5.5
+        let n_hatch_f = clamp_f32((span / step).floor(), 1.0, 8.0)
+        let n_hatch = n_hatch_f.to_u64()
+        let hatch_st = ui.canvas.StrokeStyle { width: 0.9, ink: c_amber().with_alpha(0.45 * dgpu_t), caps: ui.CAP_ROUND }
+        for k in 0..n_hatch {
+            let hx = x_res_start + (k.to_f32() + 0.5) * (span / n_hatch_f)
+            let dx: f32 = 2.5
+            let x_a = clamp_f32(hx - dx, x_res_start, w)
+            let x_b = clamp_f32(hx + dx, x_res_start, w)
+            c.line(ui.canvas.Pt.new(x_a, y + 3.0), ui.canvas.Pt.new(x_b, y - 3.0), hatch_st)
+        }
+        // Precision vernier divider tick between model VRAM and monitor reservation
+        c.line(ui.canvas.Pt.new(x_split, y - 6.0), ui.canvas.Pt.new(x_split, y + 6.0), ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: c_ink().with_alpha(0.72 * dgpu_t)
+        })
+    }
+}
+
+// Micro vernier line for the bottom naked tok/s readout (~5 strokes).
+pub fn paint_micro_vernier(mut c: ui.canvas.Ctx, ratio_raw: f32, target_ratio: f32, is_warn: bool, err_t_raw: f32) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 40.0 { return }
+    let y = h * 0.5
+    let err_t = clamp_f32(err_t_raw, 0.0, 1.0)
+    if err_t > 0.50 {
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_err().with_alpha(0.24) })
+        c.line(ui.canvas.Pt.new(1.0, y - 4.0), ui.canvas.Pt.new(1.0, y + 4.0), ui.canvas.StrokeStyle { width: 1.5, ink: c_err().with_alpha(0.75) })
+        return
+    }
+    let ratio = clamp_f32(ratio_raw, 0.0, 1.0)
+    let fx = w * ratio
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() })
+    if target_ratio > 0.05 && target_ratio < 0.95 {
+        let tx = w * target_ratio
+        c.line(ui.canvas.Pt.new(tx, y - 4.0), ui.canvas.Pt.new(tx, y + 4.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_amber().with_alpha(0.75) })
+    }
+    if fx > 2.0 {
+        let col = if is_warn { c_amber() } else { c_teal() }
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(fx, y), ui.canvas.StrokeStyle { width: 1.8, ink: col.with_alpha(0.92), caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(fx, y - 3.5), ui.canvas.Pt.new(fx, y + 3.5), ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.75) })
+    }
+}
+
+// ═══ SCREEN 2 ("MODEL") PRECISION INSTRUMENTS ═══
+
+// Ultra-clean 3-segment VRAM hairline bar (weights + KV/drafter + hot cache slots, ~8 strokes).
+pub fn paint_model_vram_bar(
+    mut c: ui.canvas.Ctx,
+    base_f_raw: f32,
+    kv_f_raw: f32,
+    cache_f_raw: f32,
+    fits_vram: bool,
+    fits_ram: bool,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 40.0 { return }
+    let y = h * 0.5
+    let b = clamp_f32(base_f_raw, 0.0, 1.0)
+    let k = clamp_f32(kv_f_raw, 0.0, 1.0 - b)
+    let ca = clamp_f32(cache_f_raw, 0.0, 1.0 - b - k)
+
+    let xb = w * b
+    let xk = xb + w * k
+    let xc = xk + w * ca
+
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet(), caps: ui.CAP_ROUND })
+    c.line(ui.canvas.Pt.new(w - 0.5, y - 4.0), ui.canvas.Pt.new(w - 0.5, y + 4.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_whisper() })
+
+    if b > 0.005 {
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(xb, y), ui.canvas.StrokeStyle { width: 2.0, ink: c_sec().with_alpha(0.62), caps: ui.CAP_ROUND })
+    }
+    if k > 0.005 {
+        c.line(ui.canvas.Pt.new(xb, y), ui.canvas.Pt.new(xk, y), ui.canvas.StrokeStyle { width: 2.0, ink: c_amber().with_alpha(0.88), caps: ui.CAP_ROUND })
+    }
+    if ca > 0.005 {
+        let cc = if !fits_vram { c_err() } else if !fits_ram { c_amber() } else { c_teal() }
+        c.line(ui.canvas.Pt.new(xk, y), ui.canvas.Pt.new(xc, y), ui.canvas.StrokeStyle { width: 2.0, ink: cc.with_alpha(0.95), caps: ui.CAP_ROUND })
+        if ca > 0.08 && fits_vram {
+            let pulse = ui.canvas.StrokeStyle {
+                width: 2.0
+                ink: c_ink().with_alpha(0.55)
+                s0: 0.0
+                s1: 0.22
+                tail_feather_px: 18.0
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: 3800000000u64 }
+            }
+            c.line(ui.canvas.Pt.new(xk, y), ui.canvas.Pt.new(xc, y), pulse)
+        }
+    }
+    let end_col = if !fits_vram { c_err() } else if !fits_ram { c_amber() } else { c_ink().with_alpha(0.75) }
+    c.line(ui.canvas.Pt.new(xc, y - 4.0), ui.canvas.Pt.new(xc, y + 4.0), ui.canvas.StrokeStyle { width: 1.0, ink: end_col })
+}
+
+// Speculative cadence ribbon inspired by engine/assets/mtp.svg (~29 strokes).
+pub fn paint_spec_cadence(
+    mut c: ui.canvas.Ctx,
+    tok_s_raw: f32,
+    tpv_raw: f32,
+    use_spec: bool,
+    playing: bool,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 80.0 || h < 8.0 { return }
+    let y = h * 0.55
+    let tok_s = if std.f32.is_finite(tok_s_raw) { tok_s_raw } else { 0.0 }
+    let _ = tpv_raw
+
+    // Engraved base rail + 24 micro graduation ticks.
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_hairline() })
+    let tick_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() }
+    for i in 0..24u64 {
+        let tx = w * i.to_f32() / 23.0
+        let th: f32 = if i % 6u64 == 0u64 { 4.5 } else { 2.5 }
+        c.line(ui.canvas.Pt.new(tx, y - th), ui.canvas.Pt.new(tx, y + th), tick_st)
+    }
+
+    if playing && tok_s > 1.0 {
+        let spd = clamp_f32(tok_s / 55.2, 0.20, 1.50)
+        let period_ns = clamp_f32(3600000000.0 / spd, 1200000000.0, 14000000000.0).to_u64()
+        let v_col = if use_spec { c_teal() } else { c_sec() }
+        let verified = ui.canvas.StrokeStyle {
+            width: 2.0
+            ink: v_col.with_alpha(0.92)
+            s0: 0.0
+            s1: if use_spec { 0.16 } else { 0.09 }
+            tail_feather_px: 34.0
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Slide { period_ns: period_ns }
+        }
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), verified)
+
+        if use_spec {
+            let lead = ui.canvas.StrokeStyle {
+                width: 2.2
+                ink: c_amber().with_alpha(0.90)
+                s0: 0.15
+                s1: 0.22
+                tail_feather_px: 12.0
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: period_ns }
+            }
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), lead)
+
+            let verified2 = ui.canvas.StrokeStyle {
+                width: 1.6
+                ink: c_teal().with_alpha(0.55)
+                s0: 0.50
+                s1: 0.62
+                tail_feather_px: 26.0
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: period_ns }
+            }
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), verified2)
+        }
+    } else {
+        c.line(ui.canvas.Pt.new(0.0, y - 4.0), ui.canvas.Pt.new(0.0, y + 4.0), ui.canvas.StrokeStyle { width: 1.5, ink: c_whisper() })
+    }
+}
+
+// Resumable download progress hairline (~3 strokes).
+pub fn paint_dl_hairline(mut c: ui.canvas.Ctx, progress_raw: f32, paused: bool) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 12.0 { return }
+    let y = h * 0.5
+    let p = clamp_f32(progress_raw, 0.0, 1.0)
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() })
+    if p > 0.005 {
+        let fx = w * p
+        let col = if paused { c_amber() } else { c_teal() }
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(fx, y), ui.canvas.StrokeStyle { width: 1.6, ink: col.with_alpha(0.95), caps: ui.CAP_ROUND })
+        if !paused && p > 0.02 && p < 0.99 {
+            let shimmer = ui.canvas.StrokeStyle {
+                width: 1.8
+                ink: c_ink().with_alpha(0.75)
+                s0: 0.0
+                s1: 0.24
+                tail_feather_px: 14.0
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: 1800000000u64 }
+            }
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(fx, y), shimmer)
+        }
+    }
+}
+
+// Calibrated speed/fit micro-bar for horizontal model stops (~4 strokes, 0 tris).
+pub fn paint_slot_meter(
+    mut c: ui.canvas.Ctx,
+    speed_ratio_raw: f32,
+    target_ratio: f32,
+    is_selected: bool,
+    is_warn: bool,
+    is_installed: bool,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 24.0 { return }
+    let y = h * 0.5
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet(), caps: ui.CAP_ROUND })
+    if target_ratio > 0.05 && target_ratio < 0.95 {
+        let tx = w * target_ratio
+        c.line(ui.canvas.Pt.new(tx, y - 3.0), ui.canvas.Pt.new(tx, y + 3.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_whisper() })
+    }
+    let ratio = clamp_f32(speed_ratio_raw, 0.04, 1.0)
+    let fx = w * ratio
+    let col = if is_warn {
+        c_amber().with_alpha(if is_selected { 0.95 } else { 0.65 })
+    } else if is_selected {
+        c_teal().with_alpha(0.95)
+    } else if is_installed {
+        c_sec().with_alpha(0.50)
+    } else {
+        c_muted().with_alpha(0.42)
+    }
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(fx, y), ui.canvas.StrokeStyle { width: 2.0, ink: col, caps: ui.CAP_ROUND })
+    if is_selected {
+        c.line(ui.canvas.Pt.new(fx, y - 3.0), ui.canvas.Pt.new(fx, y + 3.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.80) })
+    }
+}
+
+// Serene wind-blown filament for Screen 2 Chat Theater (ZERO running dots, 7 strokes).
+pub fn paint_chat_filament(mut c: ui.canvas.Ctx, tok_s_raw: f32, use_spec: bool, playing: bool) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 60.0 { return }
+    let y = h * 0.5
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_hairline() })
+    let tok_s = if std.f32.is_finite(tok_s_raw) { tok_s_raw } else { 0.0 }
+    if !playing || tok_s <= 1.0 { return }
+
+    let t_s = (c.t_ns % 60000000000u64).to_f32() / 1000000000.0
+    let spd = clamp_f32(tok_s / 55.2, 0.25, 1.50)
+    let amp = 3.2 * clamp_f32(spd, 0.50, 1.15)
+    let col_a = if use_spec { c_teal().with_alpha(0.56) } else { c_sec().with_alpha(0.40) }
+    let col_b = if use_spec { c_teal().with_alpha(0.24) } else { c_sec().with_alpha(0.18) }
+    let st_a = ui.canvas.StrokeStyle { width: 1.15, ink: col_a, caps: ui.CAP_ROUND }
+    let st_b = ui.canvas.StrokeStyle { width: 0.85, ink: col_b, caps: ui.CAP_ROUND }
+
+    let ws = 0.75 * spd
+    let a1 = std.f32.sin(t_s * ws - 0.8) * amp * 0.65
+    let a2 = std.f32.sin(t_s * ws - 2.1) * amp * 0.85
+    let a3 = std.f32.sin(t_s * ws - 3.4) * amp * 0.70
+    let b1 = std.f32.sin(t_s * ws - 1.9) * amp * 0.58
+    let b2 = std.f32.sin(t_s * ws - 3.2) * amp * 0.78
+    let b3 = std.f32.sin(t_s * ws - 4.5) * amp * 0.60
+    let glow_col = if use_spec { c_teal().with_alpha(0.11) } else { c_sec().with_alpha(0.08) }
+    let st_glow = ui.canvas.StrokeStyle { width: 7.0, ink: glow_col, caps: ui.CAP_ROUND }
+    draw_strand_wind(mut c, 0.0, y, w * 0.23, y + a1, w * 0.50, y + a2, w * 0.77, y + a3, w, y, st_glow)
+    draw_strand_wind(mut c, 0.0, y, w * 0.23, y + a1, w * 0.50, y + a2, w * 0.77, y + a3, w, y, st_a)
+    draw_strand_wind(mut c, 0.0, y, w * 0.23, y + b1, w * 0.50, y + b2, w * 0.77, y + b3, w, y, st_b)
+}
+
+priv fn radar_pt(cx: f32, cy: f32, r: f32, idx: u64) -> ui.canvas.Pt {
+    let ang = -1.5707963 + FLOW_TAU * idx.to_f32() / 5.0
+    ui.canvas.Pt.new(cx + r * std.f32.cos(ang), cy + r * std.f32.sin(ang))
+}
+
+// 5-axis optical benchmark pentagon radar (~35 strokes, 5 tris, Ctx.dropped() == 0).
+pub fn paint_benchmark_radar(
+    mut c: ui.canvas.Ctx,
+    v0: f32, v1: f32, v2: f32, v3: f32, v4: f32,
+    r0: f32, r1: f32, r2: f32, r3: f32, r4: f32,
+    is_warn: bool,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 80.0 || h < 80.0 { return }
+    let cx = w * 0.5
+    let cy = h * 0.52
+    let rad = (if w < h { w } else { h }) * 0.42
+
+    let ring_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() }
+    let rings: [f32; 3] = [0.34, 0.67, 1.00]
+    for rk in 0..3u64 {
+        let rr = rad * rings[rk]
+        for i in 0..5u64 {
+            c.line(radar_pt(cx, cy, rr, i), radar_pt(cx, cy, rr, (i + 1u64) % 5u64), ring_st)
+        }
+    }
+    let spoke_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_hairline() }
+    for i in 0..5u64 {
+        c.line(ui.canvas.Pt.new(cx, cy), radar_pt(cx, cy, rad, i), spoke_st)
+    }
+
+    // Reference baseline pentagon (recommended/current model)
+    let refs: [f32; 5] = [
+        clamp_f32(r0, 0.12, 1.0),
+        clamp_f32(r1, 0.12, 1.0),
+        clamp_f32(r2, 0.12, 1.0),
+        clamp_f32(r3, 0.12, 1.0),
+        clamp_f32(r4, 0.12, 1.0),
+    ]
+    let ref_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.26), dash_period: 5.0, dash_duty: 0.45 }
+    for i in 0..5u64 {
+        c.line(radar_pt(cx, cy, rad * refs[i], i), radar_pt(cx, cy, rad * refs[(i + 1u64) % 5u64], (i + 1u64) % 5u64), ref_st)
+    }
+
+    // Active / hovered model pentagon
+    let vals: [f32; 5] = [
+        clamp_f32(v0, 0.12, 1.0),
+        clamp_f32(v1, 0.12, 1.0),
+        clamp_f32(v2, 0.12, 1.0),
+        clamp_f32(v3, 0.12, 1.0),
+        clamp_f32(v4, 0.12, 1.0),
+    ]
+    let acc = if is_warn { c_amber() } else { c_teal() }
+    let center = ui.canvas.Pt.new(cx, cy)
+    let c_in = acc.with_alpha(0.11)
+    let c_out = acc.with_alpha(0.24)
+    for i in 0..5u64 {
+        let p0 = radar_pt(cx, cy, rad * vals[i], i)
+        let p1 = radar_pt(cx, cy, rad * vals[(i + 1u64) % 5u64], (i + 1u64) % 5u64)
+        c.tri(center, p0, p1, c_in, c_out, c_out, 0u32)
+    }
+    let edge_st = ui.canvas.StrokeStyle { width: 1.6, ink: acc.with_alpha(0.95), caps: ui.CAP_ROUND }
+    let vtx_st = ui.canvas.StrokeStyle { width: 4.0, ink: c_ink().with_alpha(0.90), caps: ui.CAP_ROUND }
+    for i in 0..5u64 {
+        let p0 = radar_pt(cx, cy, rad * vals[i], i)
+        let p1 = radar_pt(cx, cy, rad * vals[(i + 1u64) % 5u64], (i + 1u64) % 5u64)
+        c.line(p0, p1, edge_st)
+        c.arc(p0, 0.3, 0.0, FLOW_TAU, vtx_st)
+    }
+}
+
+// Calibrated optical benchmark comparison bar with reference tick (~3 strokes, 0 tris).
+pub fn paint_bench_bar(
+    mut c: ui.canvas.Ctx,
+    val_frac_raw: f32,
+    ref_frac_raw: f32,
+    is_selected: bool,
+    accent: ui.Color,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 24.0 { return }
+    let y = h * 0.5
+    let val = clamp_f32(val_frac_raw, 0.03, 1.0)
+    let rf = clamp_f32(ref_frac_raw, 0.0, 1.0)
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet(), caps: ui.CAP_ROUND })
+    let fx = w * val
+    let bar_col = accent.with_alpha(if is_selected { 0.95 } else { 0.45 })
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(fx, y), ui.canvas.StrokeStyle { width: 2.0, ink: bar_col, caps: ui.CAP_ROUND })
+    if !is_selected && rf > 0.03 {
+        let rx = w * rf
+        c.line(ui.canvas.Pt.new(rx, y - 3.5), ui.canvas.Pt.new(rx, y + 3.5), ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.55) })
+    }
+}

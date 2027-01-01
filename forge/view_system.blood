@@ -1,0 +1,482 @@
+// Apsis Forge — Screen 1: Computer (living swaying proportional flow, centered model selector, zero clutter).
+namespace apsis_forge
+
+priv fn ledger_row(mut v: ui.View<Msg>, key: str, k_lbl: str, val: str, val_col: ui.Color, alpha: f32) {
+    let k_st = st_text(mut v, c_mute().with_alpha(alpha), 12.0, F_SANS)
+    let v_st = st_text(mut v, val_col.with_alpha(alpha), 12.0, F_SANS)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Baseline, gap: 10.0 }) { mut v =>
+        v.text_box("k", k_lbl, .Fixed { pt: 92.0 }, .Hug, k_st)
+        v.text_box("v", val, .Fill, .Hug, v_st)
+    }
+}
+
+priv fn rule_line_a(mut v: ui.View<Msg>, key: str, alpha: f32) {
+    let st = v.style(ui.Style { bg: .Some(c_ink().with_alpha(0.085 * alpha)) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn tier_readout(
+    mut v: ui.View<Msg>,
+    key: str,
+    y_center: f32,
+    big: str,
+    big_col: ui.Color,
+    note: str,
+    note_col: ui.Color,
+    right_w: f32,
+    alpha: f32,
+) {
+    let a = clamp_f32(alpha, 0.0, 1.0)
+    let top_off = clamp_f32(y_center - 24.0, 0.0, 1200.0)
+    let big_st = st_light(mut v, big_col.with_alpha(a), 28.0)
+    let note_st = st_text(mut v, note_col.with_alpha(a), 11.5, F_SANS)
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        pad: ui.Insets { left: 0.0, top: top_off, right: GRID_M, bottom: 0.0 }
+        gap: 0.0
+    }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed { pt: right_w }, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("b", big, big_st)
+            v.text("n", note, note_st)
+        }
+    }
+}
+
+pub fn draw_system(s: State, total_w: f32, total_h: f32, mut v: ui.View<Msg>) {
+    draw_system_layer(s, total_w, total_h, 1.0, true, 0.0, mut v)
+}
+
+pub fn draw_system_layer(
+    s: State,
+    total_w: f32,
+    total_h: f32,
+    content_a_raw: f32,
+    draw_flow: bool,
+    rail_dx: f32,
+    mut v: ui.View<Msg>,
+) {
+    let ca = clamp_f32(content_a_raw, 0.0, 1.0)
+    let snap = system_snapshot(s)
+    let side_w = system_rail_w(total_w)
+    let stage_w = clamp_f32(total_w - side_w - 1.0, 480.0, 1800.0)
+    let datum_h = clamp_f32((total_h * INV_PHI3).floor(), 152.0, 192.0)
+    let flow_h = clamp_f32(total_h - datum_h, 300.0, 1000.0)
+    let compact = total_h < 680.0
+
+    let target_dgpu: f32 = if snap.dgpu_on { 1.0 } else { 0.0 }
+    let target_weak: f32 = if snap.weak_on { 1.0 } else { 0.0 }
+    let target_err: f32 = if snap.is_err { 1.0 } else { 0.0 }
+    let target_warn: f32 = if snap.is_warn { 1.0 } else { 0.0 }
+    let target_delta_a: f32 = if s.cable_cascade_ticks > 0u64 { 1.0 } else { 0.0 }
+
+    let wire_t = v.spring("cable.wire", target_dgpu, motion.SWIFT)
+    let dgpu_t = v.spring("flow.dgpu", target_dgpu, motion.REFLOW)
+    let weak_t = v.spring("flow.weak", target_weak, motion.REFLOW)
+    let err_t = v.spring("flow.err", target_err, motion.REFLOW)
+    let scan_t = v.spring("flow.scan", s.scan_progress, motion.CAMERA)
+    let fv_t = v.spring("flow.fv", snap.frac_vram, motion.REFLOW)
+    let fr_t = v.spring("flow.fr", snap.frac_ram, motion.REFLOW)
+    let rating_t = v.spring("sys.rating", snap.rating.to_f32(), motion.SETTLE)
+    let warn_t = v.spring("sys.warn", target_warn, motion.SETTLE)
+    let anim_slots = v.spring("flow.slots", snap.slots.to_f32(), motion.DRIFT)
+    let anim_tok = v.spring("flow.tok", snap.tok_s, motion.DRIFT)
+    let delta_a = v.spring("flow.delta_a", target_delta_a, motion.SETTLE)
+
+    let speed_norm = if snap.is_err {
+        0.20
+    } else if snap.is_scanning {
+        0.65
+    } else {
+        clamp_f32(snap.tok_s / 55.2, 0.25, 1.35)
+    }
+
+    let op_vram = ca * (if snap.is_scanning { clamp_f32(0.18 + (scan_t - 0.10) * 1.40, 0.18, 0.85) } else { clamp_f32(0.25 + scan_t * 0.75, 0.25, 1.0) })
+    let op_ram = ca * (if snap.is_scanning { clamp_f32(0.15 + (scan_t - 0.26) * 1.40, 0.15, 0.75) } else { clamp_f32(0.20 + (scan_t - 0.12) * 0.90, 0.20, 1.0) })
+    let op_disk = ca * (if snap.is_scanning { clamp_f32(0.12 + (scan_t - 0.42) * 1.40, 0.12, 0.65) } else { clamp_f32(0.16 + (scan_t - 0.22) * 1.08, 0.16, 1.0) })
+    let op_datum = ca * (if snap.is_scanning { 0.38 } else { clamp_f32(0.32 + (scan_t - 0.30) * 0.98, 0.32, 1.0) })
+
+    let divider_st = v.style(ui.Style { bg: .Some(c_ink().with_alpha(0.085 * ca)) })
+    let right_label_w: f32 = 192.0
+    let rail_inner_w = side_w - GRID_M * 2.0
+    let pad_top: f32 = if compact { 26.0 } else { 38.0 }
+    let pad_bot: f32 = if compact { 22.0 } else { 32.0 }
+    let rail_left = clamp_f32(GRID_M + rail_dx, 0.0, GRID_M + 20.0)
+
+    v.row("sys_root", ui.Box { w: .Fill, h: .Fixed { pt: total_h }, gap: 0.0 }) { mut v =>
+        // ═══ LEFT EDITORIAL RAIL ═══
+        v.col("rail", ui.Box {
+            w: .Fixed { pt: side_w }
+            h: .Fill
+            pad: ui.Insets { left: rail_left, top: pad_top, right: GRID_M, bottom: pad_bot }
+            gap: 0.0
+        }) { mut v =>
+            let verdict_sz: f32 = if snap.verdict.len() > 26u64 { 26.0 } else if snap.is_err { 28.0 } else { 34.0 }
+            v.text("verdict", snap.verdict, st_light(mut v, c_ink().with_alpha(ca), verdict_sz))
+            v.spacer("sp_v", .Fixed { pt: 1.0 }, .Fixed { pt: if compact { 9.0 } else { 12.0 } })
+            if ca > 0.15 {
+                v.canvas("scale", ui.Size { w: rail_inner_w, h: 10.0 }) { mut c, _ =>
+                    c.alpha = ca
+                    paint_readiness_scale(mut c, rating_t, warn_t, err_t, snap.is_scanning)
+                }
+            } else {
+                v.spacer("scale_sp", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
+            }
+            v.spacer("sp_s", .Fixed { pt: 1.0 }, .Fixed { pt: if compact { 12.0 } else { 16.0 } })
+            v.text("summary", snap.summary, st_text(mut v, c_mute().with_alpha(ca), 12.5, F_SANS))
+            v.spacer("sp_l", .Fixed { pt: 1.0 }, .Fixed { pt: if compact { 16.0 } else { 24.0 } })
+
+            rule_line_a(mut v, "hl_hw", ca)
+            v.col("ledger", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 0.0, top: if compact { 13.0 } else { 17.0 }, right: 0.0, bottom: if compact { 14.0 } else { 18.0 } }
+                gap: if compact { 6.5 } else { 8.5 }
+            }) { mut v =>
+                let gpu_col = if snap.is_err { c_err() } else if snap.is_scanning { c_mute() } else { c_ink() }
+                let acc_col = if snap.is_err || snap.is_scanning { c_mute() } else if snap.weak_on { c_sec() } else { c_teal() }
+                let prof_col = if snap.is_err { c_err() } else if snap.is_scanning { c_mute() } else if snap.weak_on { c_amber() } else { c_sec() }
+                ledger_row(mut v, "lgpu", "Graphics", snap.gpu_line, gpu_col, ca)
+                ledger_row(mut v, "lcpu", "CPU", snap.cpu_line, if snap.is_scanning { c_mute() } else { c_ink() }, ca)
+                ledger_row(mut v, "lacc", "Acceleration", snap.accel_line, acc_col, ca)
+                if snap.show_igpu_row {
+                    ledger_row(mut v, "ligpu", "Integrated GPU", snap.igpu_line, c_sec(), ca)
+                }
+                ledger_row(mut v, "lprof", "Profile", snap.profile_line, prof_col, ca)
+                ledger_row(mut v, "los", "System", snap.os_line, c_sec(), ca)
+            }
+
+            if snap.show_cable {
+                rule_line_a(mut v, "hl_cb", ca)
+                let total_v = clamp_f32(s.hw.gpu_usable_gb, 2.0, 48.0)
+                let model_v = clamp_f32(total_v - 0.7 * wire_t, 0.5, total_v)
+                let res_v = 0.7 * wire_t
+
+                let cb_pad = v.style(ui.Style {
+                    pad: ui.Insets { left: 0.0, top: if compact { 14.0 } else { 19.0 }, right: 0.0, bottom: if compact { 12.0 } else { 16.0 } }
+                })
+                v.col("cable", ui.Box { style: cb_pad, w: .Fill, h: .Hug, gap: if compact { 9.0 } else { 11.0 } }) { mut v =>
+                    // Factual display output readout (non-interactive)
+                    v.row("cb_hd", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "Display output", st_text(mut v, c_mute().with_alpha(ca), 11.5, F_SANS))
+                        let st_txt = if snap.dgpu_on { "discrete GPU" } else { "integrated graphics" }
+                        let st_col = (if snap.dgpu_on { c_amber() } else { c_teal() }).with_alpha(ca * 0.95)
+                        v.text("d", st_txt, st_text(mut v, st_col, 11.5, F_SANS_SEMI))
+                    }
+
+                    // Calibrated VRAM allocation ruler + factual captions
+                    v.col("vram_blk", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        if ca > 0.15 {
+                            v.canvas("vg_cv", ui.Size { w: rail_inner_w, h: 22.0 }) { mut c, _ =>
+                                c.alpha = ca
+                                paint_vram_output_gauge(mut c, wire_t, total_v, 0.0)
+                            }
+                        }
+                        v.row("vg_lbls", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween }) { mut v =>
+                            v.text("ml", "${fmt1(model_v)} GB of model", st_light(mut v, c_sec().with_alpha(ca), 11.2))
+                            let r_txt = if res_v < 0.05 { "0 GB used" } else { "${fmt1(res_v)} GB desktop" }
+                            let r_col = (if snap.dgpu_on { c_amber() } else { c_muted() }).with_alpha(ca)
+                            v.text("rl", r_txt, st_light(mut v, r_col, 11.2))
+                        }
+                    }
+
+                    if snap.dgpu_on {
+                        let rec_font = ui.Font { line_height: 16.5, ..ui.Font.sized(11.0, F_SANS) }
+                        v.text_box(
+                            "rec",
+                            "If possible, switch the desktop to integrated graphics — it frees 0.7 GB of VRAM (+540 slots).",
+                            .Fill,
+                            .Hug,
+                            v.style(ui.Style { color: .Some(c_sec().with_alpha(ca)), font: rec_font }),
+                        )
+                        v.text("bios", "BIOS: iGPU Multi-Monitor → Enabled", st_text(mut v, c_mute().with_alpha(ca), 10.2, F_SANS))
+                    } else {
+                        v.text("ok", "All video memory is free for the model.", st_text(mut v, c_mute().with_alpha(ca), 11.0, F_SANS))
+                    }
+                }
+            } else if !snap.tip_1.is_empty() {
+                rule_line_a(mut v, "hl_tip", ca)
+                v.col("tips", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    pad: ui.Insets { left: 0.0, top: if compact { 14.0 } else { 18.0 }, right: 0.0, bottom: 12.0 }
+                    gap: 8.0
+                }) { mut v =>
+                    let t_col = (if snap.is_err { c_err() } else { c_amber() }).with_alpha(ca)
+                    v.text("tt", snap.tip_title, st_text(mut v, t_col, 12.5, F_SANS_SEMI))
+                    v.text("t1", "·  ${snap.tip_1}", st_text(mut v, c_sec().with_alpha(ca), 11.5, F_SANS))
+                    if !snap.tip_2.is_empty() {
+                        v.text("t2", "·  ${snap.tip_2}", st_text(mut v, c_mute().with_alpha(ca), 11.5, F_SANS))
+                    }
+                }
+            }
+
+            v.space()
+
+            let go_border = if snap.cta_retry { c_amber() } else if snap.cta_muted { c_rule_frame() } else { c_teal() }
+            let go_hover_bg = if snap.cta_retry { c_amber() } else if snap.cta_muted { c_rule_quiet() } else { c_teal() }
+            let go_text_col = if snap.cta_muted { c_mute() } else { c_ink() }
+            let go_hover_tx = if snap.cta_muted { c_ink() } else { c_void() }
+            let go_h = if snap.is_scanning || ca < 0.5 { 0.0 } else { hover_spring(mut v, "go") }
+            let go_st = v.style(ui.Style {
+                radius: R_CTRL
+                bg: .Some(mix_color(ui.Color.clear(), go_hover_bg, go_h).with_alpha(go_h * ca))
+                border: .Some(mix_color(go_border, go_hover_bg, go_h).with_alpha(ca))
+                border_w: 1.0
+            })
+            let go_tx = v.style(ui.Style {
+                color: .Some(mix_color(go_text_col, go_hover_tx, go_h).with_alpha(ca))
+                font: ui.Font.sized(13.0, F_SANS)
+            })
+            v.row("go", ui.Box { style: go_st, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+                if ca > 0.5 {
+                    if snap.cta_retry {
+                        v.on_click(.RetryProbe)
+                    } else if !snap.is_scanning {
+                        v.on_click(.GoModel)
+                    }
+                }
+                v.text("t", snap.cta_label, go_tx)
+            }
+            if snap.cta_retry {
+                v.spacer("sp_sk", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
+                let sk_h = if ca > 0.5 { hover_spring(mut v, "skip_err") } else { 0.0 }
+                let sk_st = v.style(ui.Style {
+                    color: .Some(mix_color(c_whisper(), c_sec(), sk_h).with_alpha(ca))
+                    font: ui.Font.sized(11.0, F_SANS)
+                })
+                v.row("skip_err", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                    if ca > 0.5 { v.on_click(.GoModel) }
+                    v.text("t", "continue without scanning", sk_st)
+                }
+            }
+        }
+
+        v.rect("rail_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: divider_st })
+
+        // ═══ RIGHT OPEN OPTICAL STAGE ═══
+        v.stack("stage", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill }) { mut v =>
+            if draw_flow {
+                v.col("flow_box", ui.Box { w: .Fill, h: .Fixed { pt: flow_h } }) { mut v =>
+                    v.stack("flow_stack", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: flow_h } }) { mut v =>
+                        v.canvas("fl0", ui.Size { w: stage_w, h: flow_h }) { mut c, _ =>
+                            paint_flow_layer(mut c, 0u64, dgpu_t, weak_t, err_t, scan_t, speed_norm, fv_t, fr_t)
+                        }
+                        v.canvas("fl1", ui.Size { w: stage_w, h: flow_h }) { mut c, _ =>
+                            paint_flow_layer(mut c, 1u64, dgpu_t, weak_t, err_t, scan_t, speed_norm, fv_t, fr_t)
+                        }
+                    }
+                }
+            }
+
+            // Centered left source block — explicitly marks recommended model & opens floating dropdown
+            let src_top = clamp_f32(flow_source_y(flow_h) - (if snap.model_recommended { 34.0 } else { 24.0 }), 0.0, 1200.0)
+            let dd_t = v.spring("sys.dd", if s.sys_dropdown_open { 1.0 } else { 0.0 }, motion.SWIFT)
+            let sm_h = if ca > 0.5 { hover_spring(mut v, "src_mod") } else { 0.0 }
+            let sm_col = if s.sys_dropdown_open { c_teal() } else { mix_color(c_sec(), c_teal(), sm_h) }
+            let chev = if s.sys_dropdown_open { "▴" } else { "▾" }
+            v.col("src_lbl", ui.Box {
+                w: .Fixed { pt: 170.0 }
+                h: .Hug
+                pad: ui.Insets { left: GRID_M, top: src_top, right: 0.0, bottom: 0.0 }
+                gap: 2.0
+            }) { mut v =>
+                if snap.model_recommended {
+                    v.text("rec", "recommended", st_text(mut v, c_teal().with_alpha(ca * 0.90), 10.5, F_SANS))
+                }
+                v.text("b", "${fmt1(snap.model_gb)} GB", st_light(mut v, c_ink().with_alpha(ca), 28.0))
+                v.col("src_mod", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                    if ca > 0.5 { v.on_click(.ToggleSysDropdown) }
+                    v.text("n", "${snap.model_title}  ${chev}", st_text(mut v, sm_col.with_alpha(ca), 12.0, F_SANS))
+                    let ul_col = if s.sys_dropdown_open {
+                        c_teal().with_alpha(0.75 * ca)
+                    } else {
+                        c_ink().with_alpha(0.32 * sm_h * ca)
+                    }
+                    v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ul_col) }) })
+                }
+            }
+
+            let vram_big = if snap.is_scanning || snap.kind is .ProbeError { "—" } else { "${fmt1(snap.vram_display_gb)} GB" }
+            let ram_big = if snap.is_scanning || snap.kind is .ProbeError { "—" } else { "${fmt1(snap.ram_display_gb)} GB" }
+            let disk_big = if snap.is_scanning { "—" } else { "${fmt0(snap.disk_free_gb)} GB" }
+            let vram_bad = (snap.kind is .ProbeError) || (snap.kind is .Unsupported && snap.vram_display_gb < 2.5)
+            let ram_bad = (snap.kind is .ProbeError) || (snap.kind is .Unsupported && snap.ram_display_gb < 16.0)
+            let disk_bad = snap.disk_free_gb < 25.0 && !snap.is_scanning
+            let vram_big_col = if vram_bad { c_err() } else { c_ink() }
+            let ram_big_col = if ram_bad { c_err() } else { c_ink() }
+            let disk_big_col = if disk_bad { c_err() } else { c_ink() }
+            let vram_note_col = if vram_bad { c_err() } else if snap.dgpu_on { c_amber() } else { c_mute() }
+            let ram_note_col = if ram_bad { c_err() } else if snap.weak_on { c_amber() } else { c_mute() }
+            let disk_note_col = if disk_bad { c_err() } else if snap.disk_data_gb > 0.2 { c_amber() } else { c_mute() }
+
+            tier_readout(mut v, "t_vram", flow_vram_y(flow_h), vram_big, vram_big_col, snap.vram_note, vram_note_col, right_label_w, op_vram)
+            tier_readout(mut v, "t_ram", flow_ram_y(flow_h), ram_big, ram_big_col, snap.ram_note, ram_note_col, right_label_w, op_ram)
+            tier_readout(mut v, "t_disk", flow_disk_y(flow_h), disk_big, disk_big_col, snap.disk_note, disk_note_col, right_label_w, op_disk)
+
+            // Bottom naked 3-metric datum bar — full-bleed edge-to-edge hairline
+            v.col("datum_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.col("datum", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: datum_h }
+                    gap: 0.0
+                }) { mut v =>
+                    rule_line_a(mut v, "hl_dat", ca)
+                    v.col("datum_inner", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        justify: .Center
+                        pad: ui.Insets { left: GRID_M, top: 0.0, right: GRID_M, bottom: 10.0 }
+                        gap: 0.0
+                    }) { mut v =>
+                        v.row("metrics", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+                            let num_none = snap.is_scanning || snap.is_err
+                            let m_ink = (if snap.is_err { c_mute() } else { c_ink() }).with_alpha(op_datum)
+                            let m_lbl = c_mute().with_alpha(op_datum)
+                            let t_col = (if snap.is_err { c_mute() } else if snap.weak_on { c_amber() } else { c_ink() }).with_alpha(op_datum)
+
+                            let slots_txt = if num_none { "—" } else { "≈${fmt_spaced_u64((anim_slots + 0.5).to_u64())}" }
+                            let tok_txt = if num_none { "—" } else { "≈${fmt1_ru(anim_tok)}" }
+
+                            v.col("m0", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                v.row("vr", ui.Box { w: .Hug, h: .Hug, align: .Baseline, gap: 8.0 }) { mut v =>
+                                    v.text("v", slots_txt, st_light(mut v, m_ink, 42.0))
+                                    if delta_a > 0.03 && s.cable_delta_slots != 0i64 && !num_none {
+                                        let pos = s.cable_delta_slots > 0i64
+                                        let abs_s = if pos { s.cable_delta_slots.to_u64() } else { (-s.cable_delta_slots).to_u64() }
+                                        let ds_txt = if pos { "+${abs_s}" } else { "−${abs_s}" }
+                                        let ds_col = (if pos { c_teal() } else { c_amber() }).with_alpha(delta_a * ca)
+                                        v.text("d", ds_txt, st_text(mut v, ds_col, 13.0, F_SANS_SEMI))
+                                    }
+                                }
+                                v.text("l", "experts in video memory", st_text(mut v, m_lbl, 12.0, F_SANS))
+                            }
+
+                            v.col("m1", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                v.row("vr", ui.Box { w: .Hug, h: .Hug, align: .Baseline, gap: 8.0 }) { mut v =>
+                                    v.text("v", tok_txt, st_light(mut v, t_col, 42.0))
+                                    if delta_a > 0.03 && (s.cable_delta_tok > 0.05 || s.cable_delta_tok < -0.05) && !num_none {
+                                        let pos = s.cable_delta_tok > 0.0
+                                        let abs_t = if pos { s.cable_delta_tok } else { -s.cable_delta_tok }
+                                        let dt_txt = if pos { "+${fmt1_ru(abs_t)}" } else { "−${fmt1_ru(abs_t)}" }
+                                        let dt_col = (if pos { c_teal() } else { c_amber() }).with_alpha(delta_a * ca)
+                                        v.text("d", dt_txt, st_text(mut v, dt_col, 13.0, F_SANS_SEMI))
+                                    }
+                                }
+                                v.text("l", "tokens per second", st_text(mut v, m_lbl, 12.0, F_SANS))
+                                if ca > 0.15 {
+                                    v.canvas("mv", ui.Size { w: 148.0, h: 10.0 }) { mut c, _ =>
+                                        c.alpha = ca
+                                        let tgt_r: f32 = if snap.is_scanning { 0.0 } else { 50.0 / 75.0 }
+                                        paint_micro_vernier(mut c, if num_none { 0.0 } else { anim_tok / 75.0 }, tgt_r, snap.is_warn, err_t)
+                                    }
+                                }
+                            }
+
+                            v.col("m2", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                v.text("v", snap.ctx_label, st_light(mut v, m_ink, 42.0))
+                                let ctx_sub = if snap.kind is .ProbeError {
+                                    "no data"
+                                } else if snap.is_err {
+                                    "requirements not met"
+                                } else if snap.is_scanning {
+                                    "choosing profile"
+                                } else if snap.weak_on {
+                                    "context with disk spill"
+                                } else {
+                                    "context without swap"
+                                }
+                                v.text("l", ctx_sub, st_text(mut v, m_lbl, 12.0, F_SANS))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Frameless Swiss-editorial drop-sheet aligned flush to GRID_M beneath src_mod (zero dots, zero overlap)
+            if dd_t > 0.02 && ca > 0.5 {
+                let dis_st = v.style(ui.Style { overlay: true, blocks_input: true })
+                v.row("dd_dismiss", ui.Box { w: .Fill, h: .Fill, style: dis_st }) { mut v =>
+                    v.on_click(.CloseSysDropdown)
+                }
+
+                let dd_anchor_off: f32 = if snap.model_recommended { 72.0 } else { 56.0 }
+                let dd_top = clamp_f32(src_top + dd_anchor_off - (1.0 - dd_t) * 6.0, 40.0, flow_h - 150.0)
+                let dd_natural_h: f32 = 241.0
+                let dd_max_h = clamp_f32(flow_h - dd_top - 10.0, 140.0, dd_natural_h)
+                let dd_w = clamp_f32(stage_w - 420.0, 256.0, 286.0)
+                let dd_left = GRID_M
+                let dd_a = clamp_f32(dd_t * ca, 0.0, 1.0)
+                let card_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    clip_children: true
+                    radius: 4.0
+                    bg: .Some(ui.Color.srgb(18u8, 18u8, 17u8, 0.96 * dd_a))
+                    border: .Some(c_ink().with_alpha(0.065 * dd_a))
+                    border_w: 0.75
+                    shadow_blur: 28.0
+                    shadow_dy: 12.0
+                    shadow_alpha: 0.55 * dd_a
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 }
+                })
+                let bar_st = v.style(ui.Style { bg: .Some(c_teal().with_alpha(dd_a)) })
+
+                v.col("dd_pos", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets { left: dd_left, top: dd_top, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.col("dd_card", ui.Box { style: card_st, w: .Fixed { pt: dd_w }, h: .Hug, gap: 0.0 }) { mut v =>
+                        v.rect("dd_top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_teal().with_alpha(0.55 * dd_a)) }) })
+                        v.spacer("dd_top_sp", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+                        v.scroll("sdd_scroll", ui.Box { w: .Fill, h: .Fixed { pt: dd_max_h - 9.0 } }) { mut v =>
+                            v.col("sdd_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                                for ix in 0..s.variants.len() {
+                                    let sp = s.variants[ix]
+                                    let selected = ix == s.selected_variant
+                                    let eff_d = if !variant_supports_turbo(sp) && !(s.drafter is .Mtp) && !(s.drafter is .Off) { DrafterKind.Mtp } else { s.drafter }
+                                    let sp_est = estimate(s.hw, sp, s.profile, eff_d)
+                                    let tight = !sp_est.fits || s.hw.ram_total_gb + 0.5 < sp.ram_need_gb
+                                    let rh = hover_spring(mut v, "sdd${ix}")
+                                    let row_st = v.style(ui.Style { bg: .Some(c_ink().with_alpha(0.038 * rh * dd_a)), radius: 3.0 })
+
+                                    v.stack("sdd${ix}", ui.Box { w: .Fill, h: .Fixed { pt: 33.0 }, style: row_st }) { mut v =>
+                                        if selected {
+                                            v.row("sel", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, align: .Center }) { mut v =>
+                                                v.rect("b", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 14.0 }, style: bar_st })
+                                            }
+                                        }
+                                        v.row("hit", ui.Box {
+                                            w: .Fill
+                                            h: .Fill
+                                            align: .Center
+                                            justify: .SpaceBetween
+                                            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+                                        }) { mut v =>
+                                            v.on_click(.PickSysVariant(ix))
+                                            v.row("l", ui.Box { w: .Hug, h: .Hug, align: .Baseline, gap: 7.0 }) { mut v =>
+                                                let tc = mix_color(if selected { c_ink() } else if sp.installed { c_sec() } else { c_mute() }, c_ink(), rh).with_alpha(dd_a)
+                                                v.text("nm", sp.title, st_text(mut v, tc, 12.0, if selected { F_SANS_SEMI } else { F_SANS }))
+                                                if sp.recommended {
+                                                    v.text("tg", "rec.", st_text(mut v, c_teal().with_alpha(0.92 * dd_a), 10.5, F_SANS))
+                                                } else if tight {
+                                                    v.text("tg", "low RAM", st_text(mut v, c_amber().with_alpha(0.88 * dd_a), 10.5, F_SANS))
+                                                } else if sp.model_id == "qwen4-35b-a3b" {
+                                                    v.text("tg", sp.human_tag, st_text(mut v, c_muted().with_alpha(dd_a), 10.5, F_SANS))
+                                                }
+                                            }
+                                            let sz_c = (if tight { c_amber() } else if selected { c_teal_hi() } else if sp.installed { c_sec() } else { c_muted() }).with_alpha(dd_a)
+                                            v.text("sz", "${fmt1(sp.size_gb)} GB", st_light(mut v, sz_c, 11.5))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

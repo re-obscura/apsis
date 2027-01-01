@@ -1,0 +1,1065 @@
+// Apsis Shell UI — loopback HTTP/1.1 + SSE client and JSON parsers for apsis-shelld (127.0.0.1:8790).
+namespace apsis_shell
+
+// ---------- Small text helpers ----------
+pub fn preview_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = max_bytes
+    let i = cut
+    while i > 0u64 && !std.text.is_char_boundary(s, i) { i -= 1u64 }
+    "${s[0u64..i]}…"
+}
+
+priv fn pick(en: bool, ru: str, en_s: str) -> str {
+    if en { en_s.clone() } else { ru.clone() }
+}
+
+pub fn tool_label_for(name: str, en: bool) -> str {
+    match name {
+        "read" | "read_file" => pick(en, "Чтение", "Read")
+        "view_image" | "read_image" => pick(en, "Изображение", "Image")
+        "lsp" => "LSP"
+        "workflow" | "workflows" => pick(en, "Workflow", "Workflow")
+        "search" | "glob" | "grep" | "find" | "list_files" => pick(en, "Поиск", "Search")
+        "bash" | "shell" | "job" | "exec" | "command" | "run" => "Shell"
+        "run_code" | "code" | "ptc" => pick(en, "Код", "Code")
+        "edit" | "edit_file" | "patch" | "apply_patch" | "write" | "write_file" => pick(en, "Правка", "Edit")
+        "agent" | "subagent" | "task" | "spawn" | "fork" | "delegate" => pick(en, "Агент", "Agent")
+        "mcp" => "MCP"
+        "skill" => pick(en, "Скилл", "Skill")
+        "todo" => pick(en, "План", "Plan")
+        "question" => pick(en, "Вопрос", "Question")
+        "web_fetch" | "web_search" => pick(en, "Сеть", "Web")
+        _ => name.clone()
+    }
+}
+
+pub fn tool_label(name: str) -> str needs { UiPrefs } {
+    tool_label_for(name, is_en())
+}
+
+pub fn tool_args_preview(name: str, args: str) -> str {
+    if name == "question" {
+        let cur = std.json.Cursor.new(args)
+        if (cur.opt_field("questions") catch { _ => .None }) is .Some(qs) {
+            for k in 0..1u64 {
+                let .Some(q0) = (try { .Some(qs.index(k)?) } catch { _ => .None }) else { break }
+                let qt = q0.str_or("question", "") catch { _ => "" }
+                if !qt.is_empty() { return preview_str(qt, 72u64) }
+            }
+        }
+    }
+    let cur = std.json.Cursor.new(args)
+    if name == "run_code" {
+        if (cur.opt_str("code") catch { _ => .None }) is .Some(v) { return preview_str(v.trim(), 72u64) }
+    }
+    if (cur.opt_str("command") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    if (cur.opt_str("path") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    if (cur.opt_str("file_path") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    if (cur.opt_str("pattern") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    if (cur.opt_str("query") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    if (cur.opt_str("prompt") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    if (cur.opt_str("task") catch { _ => .None }) is .Some(v) { return preview_str(v, 72u64) }
+    let _ = name
+    preview_str(args.trim(), 72u64)
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+// ---------- JSON field helpers ----------
+priv fn parse_todo_item(it: std.json.Cursor) -> TodoRow {
+    let c = it.str_or("content", "") catch { _ => "" }
+    let st_s = it.str_or("status", "pending") catch { _ => "pending" }
+    let st = match st_s {
+        "completed" => TodoStatusKind.Completed
+        "in_progress" => TodoStatusKind.InProgress
+        _ => TodoStatusKind.Pending
+    }
+    let af = it.str_or("active_form", "") catch { _ => "" }
+    let blocked = ""
+    if (it.opt_field("blocked_by") catch { _ => .None }) is .Some(arr) {
+        for k in 0..8u64 {
+            let .Some(v) = (try { .Some(arr.index(k)?) } catch { _ => .None }) else { break }
+            let s = (try { v.as_str()? } catch { _ => "" })
+            if !s.is_empty() {
+                if !blocked.is_empty() { blocked.push(", ") }
+                blocked.push(s)
+            }
+        }
+    }
+    TodoRow { content: c, status: st, active_form: af, blocked: blocked }
+}
+
+priv fn parse_step_item(it: std.json.Cursor) -> StepRow {
+    let si_raw = it.u64_or("step_index", 0u64) catch { _ => 0u64 }
+    let ttft = (it.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+    let dms = (it.f64_or("decode_ms", 0.0) catch { _ => 0.0 }).to_f32()
+    let ts = (it.f64_or("tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+    let pt = it.u64_or("prompt_tokens", 0u64) catch { _ => 0u64 }
+    let rt = it.u64_or("reused_tokens", 0u64) catch { _ => 0u64 }
+    let hp = (it.f64_or("hit_pct", 0.0) catch { _ => 0.0 }).to_f32()
+    let hit = if hp > 0.0 { hp } else if pt > 0u64 { rt.to_f32() / pt.to_f32() * 100.0 } else { 0.0 }
+    StepRow {
+        step_index: si_raw + 1u64
+        prompt_tokens: pt
+        reused_tokens: rt
+        hit_pct: hit
+        ttft_ms: ttft
+        decode_ms: dms
+        tok_s: ts
+    }
+}
+
+priv fn parse_context_obj(cb: std.json.Cursor) -> ContextData {
+    ContextData {
+        system: cb.u64_or("system", 0u64) catch { _ => 0u64 }
+        tools: cb.u64_or("tools", 0u64) catch { _ => 0u64 }
+        messages: cb.u64_or("messages", 0u64) catch { _ => 0u64 }
+        reasoning: cb.u64_or("reasoning", 0u64) catch { _ => 0u64 }
+        files: cb.u64_or("files", 0u64) catch { _ => 0u64 }
+        shell: cb.u64_or("shell", 0u64) catch { _ => 0u64 }
+        subagents: cb.u64_or("subagents", 0u64) catch { _ => 0u64 }
+    }
+}
+
+priv fn parse_subagent_item(it: std.json.Cursor, en: bool) -> SubagentRow {
+    let nm = it.str_or("name", "agent") catch { _ => "agent" }
+    let st_s = it.str_or("status", "idle") catch { _ => "idle" }
+    let el = it.u64_or("elapsed_ms", 0u64) catch { _ => 0u64 }
+    if st_s == "running" {
+        return SubagentRow { name: nm, state: .Run, meta: "${el / 1000u64} s" }
+    }
+    if st_s == "completed" {
+        return SubagentRow { name: nm, state: .Done, meta: pick(en, "готово", "done") }
+    }
+    if st_s == "failed" {
+        return SubagentRow { name: nm, state: .Failed, meta: pick(en, "ошибка", "error") }
+    }
+    SubagentRow { name: nm, state: .Queue, meta: pick(en, "ожидает", "waiting") }
+}
+
+// ---------- Endpoint JSON parsers ----------
+pub fn parse_telemetry_json(raw: str, en: bool) -> TelemetryState {
+    let t = TelemetryState {}
+    let cur = std.json.Cursor.new(raw)
+    let ok = cur.bool_or("ok", false) catch { _ => false }
+    if !ok { return t }
+    t.connected = true
+    t.loaded = cur.bool_or("loaded", false) catch { _ => false }
+    t.engine_running = cur.bool_or("engine_running", t.loaded) catch { _ => t.loaded }
+    t.model = cur.str_or("model", "qwen4-35b-a3b") catch { _ => "qwen4-35b-a3b" }
+    t.variant = cur.str_or("variant", "") catch { _ => "" }
+    t.effort = cur.str_or("effort", "high") catch { _ => "high" }
+    t.engine_state = cur.str_or("state", "idle") catch { _ => "idle" }
+    t.context_max = cur.u64_or("context", 262144u64) catch { _ => 262144u64 }
+    let cw = cur.u64_or("context_window", 0u64) catch { _ => 0u64 }
+    if t.context_max == 0u64 && cw > 0u64 { t.context_max = cw }
+    t.prefix_tokens = cur.u64_or("prefix_tokens", 925u64) catch { _ => 925u64 }
+    t.active_session_id = cur.str_or("active_session_id", "") catch { _ => "" }
+    t.mode = cur.str_or("mode", "build") catch { _ => "build" }
+    t.phase = cur.str_or("phase", "idle") catch { _ => "idle" }
+    let ap_s = cur.str_or("approval", "auto") catch { _ => "auto" }
+    t.autonomy = ap_s == "unattended"
+    t.queue_len = cur.u64_or("queue_len", 0u64) catch { _ => 0u64 }
+    t.context_used = cur.u64_or("context_tokens_est", 0u64) catch { _ => 0u64 }
+
+    if (cur.opt_field("context_breakdown") catch { _ => .None }) is .Some(cb) {
+        t.context = parse_context_obj(cb)
+    }
+    if (cur.opt_field("request") catch { _ => .None }) is .Some(req) {
+        t.prompt_tokens = req.u64_or("prompt_tokens", 0u64) catch { _ => 0u64 }
+        t.reused_tokens = req.u64_or("reused_tokens", 0u64) catch { _ => 0u64 }
+        t.prefill_pct = (req.f64_or("prefill_percent", 0.0) catch { _ => 0.0 }).to_f32()
+        t.ttft_ms = (req.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+        t.decode_tok_s = (req.f64_or("tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+        if t.prompt_tokens > 0u64 {
+            t.kv_hit_pct = clamp_f32(t.reused_tokens.to_f32() / t.prompt_tokens.to_f32() * 100.0, 0.0, 100.0)
+        }
+    }
+    if (cur.opt_field("last") catch { _ => .None }) is .Some(last) {
+        if t.decode_tok_s <= 0.0 { t.decode_tok_s = (last.f64_or("tok_s", 0.0) catch { _ => 0.0 }).to_f32() }
+        if t.ttft_ms <= 0.0 { t.ttft_ms = (last.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32() }
+        if t.prompt_tokens == 0u64 {
+            t.prompt_tokens = last.u64_or("prompt_tokens", 0u64) catch { _ => 0u64 }
+            t.reused_tokens = last.u64_or("reused_tokens", 0u64) catch { _ => 0u64 }
+            if t.prompt_tokens > 0u64 {
+                t.kv_hit_pct = clamp_f32(t.reused_tokens.to_f32() / t.prompt_tokens.to_f32() * 100.0, 0.0, 100.0)
+            }
+        } else if t.kv_hit_pct <= 0.0 && t.prompt_tokens > 0u64 {
+            t.kv_hit_pct = clamp_f32(t.reused_tokens.to_f32() / t.prompt_tokens.to_f32() * 100.0, 0.0, 100.0)
+        }
+    }
+    if (cur.opt_field("engine") catch { _ => .None }) is .Some(eng) {
+        let vu = eng.u64_or("vram_used", 0u64) catch { _ => 0u64 }
+        let vb = eng.u64_or("vram_budget", 0u64) catch { _ => 0u64 }
+        t.vram_used_gb = vu.to_f32() / 1073741824.0
+        t.vram_budget_gb = vb.to_f32() / 1073741824.0
+        t.slots_total = eng.u64_or("slots_total", 0u64) catch { _ => 0u64 }
+        t.cache_swaps = eng.u64_or("cache_swaps", 0u64) catch { _ => 0u64 }
+        t.expert_hit_rate = (eng.f64_or("cache_hit_rate", 0.0) catch { _ => 0.0 }).to_f32()
+        let cm = eng.u64_or("context_max", 0u64) catch { _ => 0u64 }
+        if cm > 0u64 { t.context_max = cm }
+    }
+    if (cur.opt_field("gpu") catch { _ => .None }) is .Some(g) {
+        let gn = g.str_or("name", "") catch { _ => "" }
+        if !gn.is_empty() { t.gpu_name = gn }
+        t.gpu_temp_c = (g.f64_or("temp_c", 0.0) catch { _ => 0.0 }).to_f32()
+        t.gpu_power_w = (g.f64_or("power_w", 0.0) catch { _ => 0.0 }).to_f32()
+    }
+    if (cur.opt_field("host") catch { _ => .None }) is .Some(h) {
+        let ru = h.f64_or("ram_used_mb", 0.0) catch { _ => 0.0 }
+        let rt = h.f64_or("ram_total_mb", 0.0) catch { _ => 0.0 }
+        t.ram_used_gb = (ru / 1024.0).to_f32()
+        t.ram_total_gb = (rt / 1024.0).to_f32()
+    }
+    if (cur.opt_field("todos") catch { _ => .None }) is .Some(arr) {
+        for i in 0..64u64 {
+            let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            let row = parse_todo_item(it)
+            if !row.content.is_empty() { t.todos.push(row) }
+        }
+    }
+    if (cur.opt_field("subagents") catch { _ => .None }) is .Some(arr) {
+        for i in 0..64u64 {
+            let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            t.subagents.push(parse_subagent_item(it, en))
+        }
+    }
+    if (cur.opt_field("step_metrics") catch { _ => .None }) is .Some(arr) {
+        for i in 0..128u64 {
+            let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            t.step_metrics.push(parse_step_item(it))
+        }
+    }
+    t
+}
+
+pub fn parse_sessions_json(raw: str) -> Vec<SessionItem> {
+    let out: Vec<SessionItem> = []
+    let cur = std.json.Cursor.new(raw)
+    let arr = (cur.opt_field("sessions") catch { _ => .None }) ?? cur
+    for i in 0..64u64 {
+        let .Some(item) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+        let id = item.str_or("id", "") catch { _ => "" }
+        if id.is_empty() { continue }
+        let mut_tv = item.u64_or("turns", 0u64) catch { _ => 0u64 }
+        let turns_v = if mut_tv > 0u64 { mut_tv } else { item.u64_or("events", 0u64) catch { _ => 0u64 } }
+        out.push(SessionItem {
+            id: id.clone()
+            title: item.str_or("title", id.clone()) catch { _ => id.clone() }
+            model: item.str_or("model", "qwen4-35b-a3b") catch { _ => "qwen4-35b-a3b" }
+            turns: turns_v
+        })
+    }
+    out
+}
+
+pub fn parse_files_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(raw)
+    if (cur.opt_field("files") catch { _ => .None }) is .Some(arr) {
+        for i in 0..400u64 {
+            let .Some(item) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            let f = (try { item.as_str()? } catch { _ => "" })
+            if !f.is_empty() { out.push(f) }
+        }
+    }
+    out
+}
+
+pub fn parse_queue_cursor(arr: std.json.Cursor) -> Vec<QueuedRow> {
+    let out: Vec<QueuedRow> = []
+    for i in 0..64u64 {
+        let .Some(item) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+        let id = item.str_or("id", "") catch { _ => "" }
+        let text = item.str_or("text", "") catch { _ => "" }
+        if !text.is_empty() { out.push(QueuedRow { id: id, text: text }) }
+    }
+    out
+}
+
+pub fn parse_queue_json(raw: str) -> Vec<QueuedRow> {
+    let cur = std.json.Cursor.new(raw)
+    if (cur.opt_field("items") catch { _ => .None }) is .Some(arr) {
+        return parse_queue_cursor(arr)
+    }
+    let empty: Vec<QueuedRow> = []
+    empty
+}
+
+pub fn parse_commands_json(raw: str) -> Vec<CommandRow> {
+    let out: Vec<CommandRow> = []
+    let cur = std.json.Cursor.new(raw)
+    if (cur.opt_field("commands") catch { _ => .None }) is .Some(arr) {
+        for i in 0..128u64 {
+            let .Some(item) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            let name = item.str_or("name", "") catch { _ => "" }
+            if name.is_empty() { continue }
+            let hint = item.str_or("argument_hint", "") catch { _ => "" }
+            out.push(CommandRow {
+                name: name
+                description: item.str_or("description", "") catch { _ => "" }
+                hint: hint
+                source: item.str_or("source", "builtin") catch { _ => "builtin" }
+                kind: item.str_or("kind", "local") catch { _ => "local" }
+            })
+        }
+    }
+    out
+}
+
+pub fn parse_mcp_json(raw: str) -> Vec<McpServerRow> {
+    let out: Vec<McpServerRow> = []
+    let cur = std.json.Cursor.new(raw)
+    let arr = (cur.opt_field("servers") catch { _ => .None }) ?? cur
+    for i in 0..64u64 {
+        let .Some(item) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+        let name = item.str_or("name", "") catch { _ => "" }
+        if name.is_empty() { continue }
+        let transport = item.str_or("transport", "stdio") catch { _ => "stdio" }
+        let mut_tc = item.u64_or("tools_count", 0u64) catch { _ => 0u64 }
+        if mut_tc == 0u64 { mut_tc = item.u64_or("tool_count", 0u64) catch { _ => 0u64 } }
+        let mut_rc = item.u64_or("resources_count", 0u64) catch { _ => 0u64 }
+        if mut_rc == 0u64 { mut_rc = item.u64_or("resource_count", 0u64) catch { _ => 0u64 } }
+        let err_s = item.str_or("error", "") catch { _ => "" }
+        out.push(McpServerRow {
+            name: name
+            transport: transport.clone()
+            endpoint: item.str_or("endpoint", transport) catch { _ => "stdio" }
+            connected: item.bool_or("connected", false) catch { _ => false }
+            tools_count: mut_tc
+            resources_count: mut_rc
+            error: err_s
+            note: item.str_or("note", "") catch { _ => "" }
+        })
+    }
+    out
+}
+
+pub fn parse_skills_json(raw: str) -> Vec<SkillRow> {
+    let out: Vec<SkillRow> = []
+    let cur = std.json.Cursor.new(raw)
+    let arr = (cur.opt_field("skills") catch { _ => .None }) ?? cur
+    for i in 0..128u64 {
+        let .Some(item) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+        let name = item.str_or("name", "") catch { _ => "" }
+        if name.is_empty() { continue }
+        out.push(SkillRow {
+            name: name
+            root: item.str_or("root_label", ".apsis") catch { _ => ".apsis" }
+            description: item.str_or("description", "") catch { _ => "" }
+            path: item.str_or("path", "") catch { _ => "" }
+        })
+    }
+    out
+}
+
+// ---------- Session history projection parser ----------
+priv fn parse_diff_lines_into(it: std.json.Cursor, mut out: Vec<DiffLine>) {
+    let new_start = it.u64_or("new_start", 1u64) catch { _ => 1u64 }
+    let old_start = it.u64_or("old_start", 1u64) catch { _ => 1u64 }
+    if (it.opt_field("lines") catch { _ => .None }) is .Some(lines) {
+        for j in 0..128u64 {
+            let .Some(ln) = (try { .Some(lines.index(j)?) } catch { _ => .None }) else { break }
+            let k = ln.str_or("kind", "context") catch { _ => "context" }
+            let txt = ln.str_or("text", "") catch { _ => "" }
+            let kind = if k == "add" { DiffKind.Add } else if k == "remove" { DiffKind.Remove } else { DiffKind.Context }
+            let line_no = if kind is .Add { new_start + j } else { old_start + j }
+            out.push(DiffLine { kind: kind, line_no: line_no, text: txt })
+        }
+    }
+}
+
+pub fn parse_diff_json(raw: str, en: bool) -> BgEvent {
+    let cur = std.json.Cursor.new(raw)
+    let ok = cur.bool_or("ok", false) catch { _ => false }
+    if !ok {
+        let err = cur.str_or("error", "Не удалось получить изменения").clone() catch { _ => "Не удалось получить изменения" }
+        if en && err == "Не удалось получить изменения" { return .DiffErr { msg: "Failed to load changes".clone() } }
+        return .DiffErr { msg: err }
+    }
+    let turn_id = cur.u64_or("turn_id", 0u64) catch { _ => 0u64 }
+    let added = cur.u64_or("total_added", 0u64) catch { _ => 0u64 }
+    let removed = cur.u64_or("total_removed", 0u64) catch { _ => 0u64 }
+    let can_rewind = cur.bool_or("can_rewind", false) catch { _ => false }
+    let files: Vec<DiffFileRow> = []
+    if (cur.opt_field("files") catch { _ => .None }) is .Some(arr) {
+        for i in 0..64u64 {
+            let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            let path = it.str_or("path", "") catch { _ => "" }
+            if path.is_empty() { continue }
+            let status = it.str_or("status", "modified") catch { _ => "modified" }
+            let fa = it.u64_or("added", 0u64) catch { _ => 0u64 }
+            let fr = it.u64_or("removed", 0u64) catch { _ => 0u64 }
+            let lines: Vec<DiffLine> = []
+            if (it.opt_field("hunks") catch { _ => .None }) is .Some(hunks) {
+                for hi in 0..16u64 {
+                    let .Some(h) = (try { .Some(hunks.index(hi)?) } catch { _ => .None }) else { break }
+                    let old_start = h.u64_or("old_start", 1u64) catch { _ => 1u64 }
+                    let new_start = h.u64_or("new_start", 1u64) catch { _ => 1u64 }
+                    lines.push(DiffLine { kind: .Context, line_no: 0u64, text: "@@ -${old_start} +${new_start} @@" })
+                    if (h.opt_field("lines") catch { _ => .None }) is .Some(ls) {
+                        for li in 0..300u64 {
+                            let .Some(ln) = (try { .Some(ls.index(li)?) } catch { _ => .None }) else { break }
+                            let k = ln.str_or("kind", "context") catch { _ => "context" }
+                            let tx = ln.str_or("text", "") catch { _ => "" }
+                            let kind = if k == "add" { DiffKind.Add } else if k == "remove" { DiffKind.Remove } else { DiffKind.Context }
+                            lines.push(DiffLine { kind: kind, line_no: 0u64, text: tx })
+                        }
+                    }
+                }
+            }
+            files.push(DiffFileRow {
+                path: path.clone()
+                status: status
+                added: fa
+                removed: fr
+                lines: move lines
+            })
+        }
+    }
+    .DiffOk { turn_id: turn_id, files: move files, added: added, removed: removed, can_rewind: can_rewind }
+}
+
+pub fn parse_history_json(raw: str, en: bool) -> BgEvent {
+    let cur = std.json.Cursor.new(raw)
+    let ok = cur.bool_or("ok", false) catch { _ => false }
+    if !ok { return .HistoryOk { session_id: "", turns: [], todos: [], steps: [], context: ContextData {}, mode: "build" } }
+    let sid = cur.str_or("session_id", "") catch { _ => "" }
+    let turns: Vec<Turn> = []
+    let mut_bid: u64 = 500000u64
+    let mut_tid: u64 = 400000u64
+
+    if (cur.opt_field("messages") catch { _ => .None }) is .Some(msgs) {
+        for i in 0..500u64 {
+            let .Some(it) = (try { .Some(msgs.index(i)?) } catch { _ => .None }) else { break }
+            let role = it.str_or("role", "") catch { _ => "" }
+            let text = it.str_or("text", "") catch { _ => "" }
+            if role == "user" {
+                mut_tid += 1u64
+                turns.push(Turn { id: mut_tid, question: text, blocks: [], streaming: false })
+                continue
+            }
+            if role == "assistant" {
+                let reasoning = it.str_or("reasoning", "") catch { _ => "" }
+                if text.is_empty() && reasoning.is_empty() { continue }
+                if turns.is_empty() {
+                    mut_tid += 1u64
+                    turns.push(Turn { id: mut_tid, question: "", blocks: [], streaming: false })
+                }
+                let ti = turns.len() - 1u64
+                if !reasoning.is_empty() {
+                    mut_bid += 1u64
+                    let ttft = (it.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+                    turns[ti].blocks.push(Block {
+                        id: mut_bid, kind: .Reasoning, status: .Ok, title: pick(en, "Размышление", "Reasoning"),
+                        detail: preview_str(reasoning, 60u64), meta: if ttft > 0.0 { fmt_ms_or_s(ttft) } else { "" },
+                        body: reasoning, open: false
+                    })
+                }
+                if !text.is_empty() {
+                    mut_bid += 1u64
+                    turns[ti].blocks.push(Block { id: mut_bid, kind: .Paragraph, body: text })
+                }
+                continue
+            }
+            if role == "tool" {
+                if turns.is_empty() {
+                    mut_tid += 1u64
+                    turns.push(Turn { id: mut_tid, question: "", blocks: [], streaming: false })
+                }
+                let ti = turns.len() - 1u64
+                let tname = it.str_or("name", "tool") catch { _ => "tool" }
+                let args = it.str_or("arguments", "") catch { _ => "" }
+                let out_txt = it.str_or("output", "") catch { _ => "" }
+                let is_err = it.bool_or("is_error", false) catch { _ => false }
+                let cancelled_top = it.bool_or("cancelled", false) catch { _ => false }
+                let mut_cancelled = cancelled_top
+                let dur = (it.f64_or("duration_ms", 0.0) catch { _ => 0.0 }).to_f32()
+                let tokens = it.u64_or("tokens", 0u64) catch { _ => 0u64 }
+                let added = it.u64_or("added_lines", 0u64) catch { _ => 0u64 }
+                let removed = it.u64_or("removed_lines", 0u64) catch { _ => 0u64 }
+                let exit_code = it.i64_or("exit_code", 0i64) catch { _ => 0i64 }
+                let diffs: Vec<DiffLine> = []
+                let diff_file = ""
+                let meta_tokens = tokens
+                let meta_added = added
+                let meta_removed = removed
+                let meta_exit = exit_code
+                if (it.opt_field("meta") catch { _ => .None }) is .Some(meta) {
+                    if !mut_cancelled { mut_cancelled = meta.bool_or("cancelled", false) catch { _ => false } }
+                    if meta_tokens == 0u64 { meta_tokens = meta.u64_or("tokens", 0u64) catch { _ => 0u64 } }
+                    if meta_added == 0u64 { meta_added = meta.u64_or("added_lines", 0u64) catch { _ => 0u64 } }
+                    if meta_removed == 0u64 { meta_removed = meta.u64_or("removed_lines", 0u64) catch { _ => 0u64 } }
+                    if meta_exit == 0i64 { meta_exit = meta.i64_or("exit_code", 0i64) catch { _ => 0i64 } }
+                    if (meta.opt_field("diffs") catch { _ => .None }) is .Some(darr) {
+                        for j in 0..8u64 {
+                            let .Some(h) = (try { .Some(darr.index(j)?) } catch { _ => .None }) else { break }
+                            if diff_file.is_empty() { diff_file = h.str_or("file", "") catch { _ => "" } }
+                            parse_diff_lines_into(h, mut diffs)
+                        }
+                    }
+                }
+                mut_bid += 1u64
+                let status = if mut_cancelled { BlockStatus.Stop } else if is_err { BlockStatus.Err } else { BlockStatus.Ok }
+                if !diffs.is_empty() {
+                    let meta_s = "+${meta_added} −${meta_removed}"
+                    turns[ti].blocks.push(Block {
+                        id: mut_bid, kind: .Diff, status: status, title: pick(en, "Правка", "Edit"),
+                        detail: if diff_file.is_empty() { preview_str(out_txt, 60u64) } else { diff_file.clone() },
+                        meta: meta_s, diff_lines: move diffs, open: true, tool: tname, tokens: meta_tokens
+                    })
+                } else {
+                    let meta_s = if mut_cancelled { pick(en, "отменено", "cancelled") }
+                        else if status is .Err && meta_exit != 0i64 { "exit ${meta_exit}" }
+                        else if meta_tokens > 0u64 { fmt_tok(meta_tokens) }
+                        else { fmt_ms_or_s(dur) }
+                    turns[ti].blocks.push(Block {
+                        id: mut_bid, kind: .Tool, status: status, title: tool_label_for(tname, en),
+                        detail: tool_args_preview(tname, args), meta: meta_s, body: out_txt,
+                        open: is_err, tool: tname, tokens: meta_tokens
+                    })
+                }
+                continue
+            }
+            if role == "notice" {
+                if text.is_empty() { continue }
+                if turns.is_empty() {
+                    mut_tid += 1u64
+                    turns.push(Turn { id: mut_tid, question: "", blocks: [], streaming: false })
+                }
+                let ti = turns.len() - 1u64
+                mut_bid += 1u64
+                let lv = it.str_or("level", "info") catch { _ => "info" }
+                turns[ti].blocks.push(Block { id: mut_bid, kind: .Notice, body: text, level: lv })
+            }
+        }
+    }
+    let todos: Vec<TodoRow> = []
+    if (cur.opt_field("todos") catch { _ => .None }) is .Some(arr) {
+        for i in 0..64u64 {
+            let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            let row = parse_todo_item(it)
+            if !row.content.is_empty() { todos.push(row) }
+        }
+    }
+    let steps: Vec<StepRow> = []
+    if (cur.opt_field("step_metrics") catch { _ => .None }) is .Some(arr) {
+        for i in 0..128u64 {
+            let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+            steps.push(parse_step_item(it))
+        }
+    }
+    let ctx = ContextData {}
+    if (cur.opt_field("context_breakdown") catch { _ => .None }) is .Some(cb) {
+        ctx = parse_context_obj(cb)
+    }
+    let mode = cur.str_or("mode", "build") catch { _ => "build" }
+    .HistoryOk { session_id: sid, turns: move turns, todos: move todos, steps: move steps, context: ctx, mode: mode }
+}
+
+// ---------- SSH-free SSE line parser ----------
+pub fn parse_agent_sse_line(line: str, tx: view std.sync.Sink<BgEvent>) -> bool {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with(":") { return false }
+    if !t.starts_with("data:") { return false }
+    let payload = t[5u64..t.len()].trim()
+    if payload.is_empty() { return false }
+    if payload == "[DONE]" {
+        let _ = tx.send(.SseDone { error: "", cancelled: false })
+        return true
+    }
+    let cur = std.json.Cursor.new(payload)
+    let ev_type = cur.str_or("type", "") catch { _ => "" }
+    match ev_type {
+        "reasoning_delta" => {
+            let txt = cur.str_or("text", "") catch { _ => "" }
+            if !txt.is_empty() { let _ = tx.send(.SseReasoning { text: txt }) }
+        }
+        "content_delta" => {
+            let txt = cur.str_or("text", "") catch { _ => "" }
+            if !txt.is_empty() { let _ = tx.send(.SseContent { text: txt }) }
+        }
+        "tool_call_started" => {
+            if (cur.opt_field("call") catch { _ => .None }) is .Some(call) {
+                let cid = call.str_or("id", "") catch { _ => "" }
+                let nm = call.str_or("name", "tool") catch { _ => "tool" }
+                let args = call.str_or("arguments", "") catch { _ => "" }
+                let _ = tx.send(.SseToolStart { call_id: cid, name: nm, args: args })
+            }
+        }
+        "tool_call_finished" => {
+            let cid = cur.str_or("call_id", "") catch { _ => "" }
+            let nm = cur.str_or("name", "tool") catch { _ => "tool" }
+            let out = cur.str_or("output", "") catch { _ => "" }
+            let is_err = cur.bool_or("is_error", false) catch { _ => false }
+            let dur = (cur.f64_or("duration_ms", 0.0) catch { _ => 0.0 }).to_f32()
+            let cancelled = cur.bool_or("cancelled", false) catch { _ => false }
+            let tokens = cur.u64_or("tokens", 0u64) catch { _ => 0u64 }
+            let exit_code: i64 = 0i64
+            let added: u64 = 0u64
+            let removed: u64 = 0u64
+            let diff_file = ""
+            let diffs: Vec<DiffLine> = []
+            if (cur.opt_field("meta") catch { _ => .None }) is .Some(meta) {
+                let c2 = meta.bool_or("cancelled", cancelled) catch { _ => cancelled }
+                cancelled = c2
+                if tokens == 0u64 { tokens = meta.u64_or("tokens", 0u64) catch { _ => 0u64 } }
+                exit_code = meta.i64_or("exit_code", 0i64) catch { _ => 0i64 }
+                added = meta.u64_or("added_lines", 0u64) catch { _ => 0u64 }
+                removed = meta.u64_or("removed_lines", 0u64) catch { _ => 0u64 }
+                if (meta.opt_field("diffs") catch { _ => .None }) is .Some(darr) {
+                    for j in 0..8u64 {
+                        let .Some(h) = (try { .Some(darr.index(j)?) } catch { _ => .None }) else { break }
+                        if diff_file.is_empty() { diff_file = h.str_or("file", "") catch { _ => "" } }
+                        parse_diff_lines_into(h, mut diffs)
+                    }
+                }
+            }
+            let _ = tx.send(.SseToolFinish {
+                call_id: cid, name: nm, output: out, is_error: is_err, cancelled: cancelled,
+                duration_ms: dur, exit_code: exit_code.to_i32(), tokens: tokens, added: added,
+                removed: removed, diff_file: diff_file, diffs: move diffs
+            })
+        }
+        "approval_required" => {
+            let rid = cur.str_or("request_id", "") catch { _ => "" }
+            let tl = cur.str_or("tool", "bash") catch { _ => "bash" }
+            let sum = cur.str_or("summary", "") catch { _ => "" }
+            let det = cur.str_or("details", "") catch { _ => "" }
+            let _ = tx.send(.SseApproval { request_id: rid, tool: tl, summary: sum, details: det })
+        }
+        "approval_resolved" => {
+            let rid = cur.str_or("request_id", "") catch { _ => "" }
+            let ap = cur.bool_or("approved", false) catch { _ => false }
+            let _ = tx.send(.SseApprovalResolved { request_id: rid, approved: ap })
+        }
+        "step_finished" => {
+            let si = cur.u64_or("step_index", 0u64) catch { _ => 0u64 }
+            let ttft = (cur.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+            let dms = (cur.f64_or("decode_ms", 0.0) catch { _ => 0.0 }).to_f32()
+            let ts = (cur.f64_or("decode_tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+            let pt: u64 = 0u64
+            let rt: u64 = 0u64
+            let hp: f32 = 0.0
+            let tier = "cold"
+            if (cur.opt_field("cache_audit") catch { _ => .None }) is .Some(ca) {
+                pt = ca.u64_or("prompt_tokens", 0u64) catch { _ => 0u64 }
+                rt = ca.u64_or("reused_tokens", 0u64) catch { _ => 0u64 }
+                hp = (ca.f64_or("hit_pct", 0.0) catch { _ => 0.0 }).to_f32()
+                tier = ca.str_or("tier", "cold") catch { _ => "cold" }
+            }
+            let ctx = ContextData {}
+            if (cur.opt_field("context_breakdown") catch { _ => .None }) is .Some(cb) {
+                ctx = parse_context_obj(cb)
+            }
+            let row = StepRow {
+                step_index: si + 1u64
+                prompt_tokens: pt
+                reused_tokens: rt
+                hit_pct: hp
+                ttft_ms: ttft
+                decode_ms: dms
+                tok_s: ts
+            }
+            let _ = tx.send(.SseStepFinish { step: row, ttft_ms: ttft, tok_s: ts, hit_pct: hp, tier: tier, context: ctx })
+        }
+        "todo_updated" => {
+            let todos: Vec<TodoRow> = []
+            if (cur.opt_field("todos") catch { _ => .None }) is .Some(arr) {
+                for i in 0..64u64 {
+                    let .Some(it) = (try { .Some(arr.index(i)?) } catch { _ => .None }) else { break }
+                    let row = parse_todo_item(it)
+                    if !row.content.is_empty() { todos.push(row) }
+                }
+            }
+            let _ = tx.send(.SseTodos { todos: move todos })
+        }
+        "mode_updated" => {
+            let m = cur.str_or("mode", "build") catch { _ => "build" }
+            let g = cur.str_or("goal", "") catch { _ => "" }
+            let _ = tx.send(.SseMode { mode: m, goal: g })
+        }
+        "compacted" => {
+            let tb = cur.u64_or("tokens_before", 0u64) catch { _ => 0u64 }
+            let ta = cur.u64_or("tokens_after", 0u64) catch { _ => 0u64 }
+            let _ = tx.send(.SseCompacted { tokens_before: tb, tokens_after: ta })
+        }
+        "notice" => {
+            let lv = cur.str_or("level", "info") catch { _ => "info" }
+            let tx_s = cur.str_or("text", "") catch { _ => "" }
+            let _ = tx.send(.SseNotice { level: lv, text: tx_s })
+        }
+        "question_required" => {
+            let rid = cur.str_or("request_id", "") catch { _ => "" }
+            let question = ""
+            let header = ""
+            let multi = false
+            let options: Vec<QuestionOption> = []
+            if (cur.opt_field("questions") catch { _ => .None }) is .Some(qs_arr) {
+                for k in 0..12u64 {
+                    let .Some(qk) = (try { .Some(qs_arr.index(k)?) } catch { _ => .None }) else { break }
+                    if k == 0u64 {
+                        question = qk.str_or("question", "") catch { _ => "" }
+                        header = qk.str_or("header", "") catch { _ => "" }
+                        multi = qk.bool_or("multi_select", false) catch { _ => false }
+                        if (qk.opt_field("options") catch { _ => .None }) is .Some(opts) {
+                            for j in 0..12u64 {
+                                let .Some(op) = (try { .Some(opts.index(j)?) } catch { _ => .None }) else { break }
+                                let lb = op.str_or("label", "") catch { _ => "" }
+                                if lb.is_empty() { continue }
+                                let ds = op.str_or("description", "") catch { _ => "" }
+                                options.push(QuestionOption { label: lb, desc: ds })
+                            }
+                        }
+                    } else {
+                        let qt = qk.str_or("question", "") catch { _ => "" }
+                        if !qt.is_empty() { question = "${question}\n• ${qt}" }
+                    }
+                }
+            }
+            let _ = tx.send(.SseQuestion { request_id: rid, question: question, header: header, options: move options, multi: multi })
+        }
+        "question_resolved" => {
+            let rid = cur.str_or("request_id", "") catch { _ => "" }
+            let cancelled = cur.bool_or("cancelled", false) catch { _ => false }
+            let _ = tx.send(.SseQuestionResolved { request_id: rid, cancelled: cancelled })
+        }
+        "queue_updated" => {
+            let items: Vec<QueuedRow> = []
+            if (cur.opt_field("items") catch { _ => .None }) is .Some(arr) {
+                items = parse_queue_cursor(arr)
+            }
+            let _ = tx.send(.QueueOk { items: move items })
+        }
+        "turn_finished" => {
+            let err = cur.opt_str("error") catch { _ => .None }
+            let cancelled = cur.bool_or("cancelled", false) catch { _ => false }
+            let e = match err { .Some(v) => v, .None => "" }
+            let _ = tx.send(.SseDone { error: e, cancelled: cancelled })
+            return true
+        }
+        _ => ()
+    }
+    false
+}
+
+// ---------- Thread management ----------
+pub fn reap_threads(mut list: Vec<std.sys.Thread<()>>) {
+    let keep = Vec.new_linear<std.sys.Thread<()>>()
+    loop {
+        let t = list.pop_linear() catch { _ => break }
+        if t.is_finished() { t.join() } else { keep.push_linear(move t) }
+    }
+    loop {
+        let t = keep.pop_linear() catch { _ => break }
+        list.push_linear(move t)
+    }
+    Vec.drain_with<std.sys.Thread<()>>(move keep, |move th: std.sys.Thread<()>| { th.join() })
+}
+
+pub fn join_all_threads(move list: Vec<std.sys.Thread<()>>) {
+    list.drain_with { move th => th.join() }
+}
+
+// ---------- Loopback HTTP/1.1 ----------
+priv fn split_http_body(resp: str) -> str {
+    let idx = resp.find("\r\n\r\n") catch { _ => return "" }
+    let start = idx + 4u64
+    if start >= resp.len() { return "" }
+    resp[start..resp.len()]
+}
+
+priv fn http_exchange(port: u16, req_str: str) -> Result<str, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 600_000_000i64 })) catch {
+        _ => return .Err("offline")
+    }
+    defer { std.sys.Net.close(move fd) catch { _ => () } }
+    std.sys.Net.send(fd, req_str) catch { _ => return .Err("send failed") }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64) catch { _ => break }
+        if got == 0u64 { break }
+        if buf.len() > 524288u64 { break }
+    }
+    let text = buf.to_str() catch { _ => return .Err("bad utf8") }
+    .Ok(text)
+}
+
+priv struct GetArg { pub port: u16, pub path: str, pub kind: u8, pub tx: std.sync.Sink<BgEvent>, pub en: bool }
+
+priv fn get_worker(move arg: GetArg) needs { std.sys.Net } {
+    let req = "GET ${arg.path} HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nConnection: close\r\n\r\n"
+    match http_exchange(arg.port, req) {
+        .Ok(raw) => {
+            let body = split_http_body(raw)
+            if arg.kind == 0u8 {
+                let st = parse_telemetry_json(body, arg.en)
+                if st.connected { let _ = arg.tx.send(.TelemetryOk { stats: st }) }
+                else { let _ = arg.tx.send(.TelemetryDown) }
+            } else if arg.kind == 1u8 {
+                let list = parse_sessions_json(body)
+                let _ = arg.tx.send(.SessionsOk { sessions: list })
+            } else if arg.kind == 2u8 {
+                let list = parse_mcp_json(body)
+                let _ = arg.tx.send(.McpOk { servers: list })
+            } else if arg.kind == 3u8 {
+                let list = parse_skills_json(body)
+                let _ = arg.tx.send(.SkillsOk { skills: list })
+            } else if arg.kind == 4u8 {
+                let ev = parse_history_json(body, arg.en)
+                let _ = arg.tx.send(move ev)
+            } else if arg.kind == 5u8 {
+                let list = parse_commands_json(body)
+                let _ = arg.tx.send(.CommandsOk { commands: list })
+            } else if arg.kind == 22u8 {
+                let ev = parse_diff_json(body, arg.en)
+                let _ = arg.tx.send(move ev)
+            } else if arg.kind == 24u8 {
+                let list = parse_files_json(body)
+                let _ = arg.tx.send(.FilesOk { files: list })
+            } else if arg.kind == 25u8 {
+                let items = parse_queue_json(body)
+                let _ = arg.tx.send(.QueueOk { items: items })
+            }
+        }
+        .Err(_) => {
+            if arg.kind == 0u8 { let _ = arg.tx.send(.TelemetryDown) }
+            if arg.kind == 22u8 { let _ = arg.tx.send(.DiffErr { msg: pick(arg.en, "Нет соединения с apsis-shelld", "No connection to apsis-shelld") }) }
+        }
+    }
+    arg.tx.release()
+}
+
+pub fn spawn_get(port: u16, path: str, kind: u8, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let arg = GetArg { port: port, path: path.clone(), kind: kind, tx: tx.share(), en: is_en() }
+    match std.sys.Thread.spawn(move arg, get_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+priv struct PostArg { pub port: u16, pub path: str, pub body: str, pub kind: u8, pub tx: std.sync.Sink<BgEvent>, pub en: bool }
+
+priv fn post_worker(move arg: PostArg) needs { std.sys.Net } {
+    let req = "POST ${arg.path} HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nContent-Type: application/json\r\nContent-Length: ${arg.body.len()}\r\nConnection: close\r\n\r\n${arg.body}"
+    match http_exchange(arg.port, req) {
+        .Ok(raw) => {
+            let body = split_http_body(raw).clone()
+            if raw.contains(" 200 ") || raw.contains(" 201 ") || raw.contains(" 202 ") || raw.contains(" 204 ") {
+                if arg.kind == 7u8 {
+                    let jc = std.json.Cursor.new(body.clone())
+                    let id = (jc.str_or("id", "") catch { _ => "" }).clone()
+                    let mut_title = "".clone()
+                    if (jc.opt_field("meta") catch { _ => .None }) is .Some(meta) {
+                        mut_title = (meta.str_or("title", "Новая сессия") catch { _ => "Новая сессия" }).clone()
+                    }
+                    if mut_title.is_empty() { mut_title = "Новая сессия".clone() }
+                    if arg.en && mut_title == "Новая сессия" { mut_title = "New session".clone() }
+                    let _ = arg.tx.send(.SessionCreated { id: id, title: mut_title })
+                } else {
+                    let jc = std.json.Cursor.new(body.clone())
+                    let msg = (jc.str_or("output", "") catch { _ => "" }).clone()
+                    let _ = arg.tx.send(.ActionDone { kind: arg.kind, msg: msg })
+                }
+            } else {
+                let jc = std.json.Cursor.new(body.clone())
+                let em = (jc.str_or("error", "") catch { _ => "" }).clone()
+                let final = if em.is_empty() { body.clone() } else { em.clone() }
+                let _ = arg.tx.send(.ActionErr { kind: arg.kind, msg: final })
+            }
+        }
+        .Err(e) => {
+            let _ = arg.tx.send(.ActionErr { kind: arg.kind, msg: "${arg.path}: ${e}" })
+        }
+    }
+    arg.tx.release()
+}
+
+pub fn spawn_post_kind(port: u16, path: str, body: str, kind: u8, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let arg = PostArg { port: port, path: path.clone(), body: body.clone(), kind: kind, tx: tx.share(), en: is_en() }
+    match std.sys.Thread.spawn(move arg, post_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+pub fn spawn_post(port: u16, path: str, body: str, kind: u8, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    spawn_post_kind(port, path, body, kind, tx, mut threads)
+}
+
+priv struct DeleteArg { pub port: u16, pub path: str, pub kind: u8, pub tx: std.sync.Sink<BgEvent>, pub en: bool }
+
+priv fn delete_worker(move arg: DeleteArg) needs { std.sys.Net } {
+    let req = "DELETE ${arg.path} HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nConnection: close\r\n\r\n"
+    match http_exchange(arg.port, req) {
+        .Ok(raw) => {
+            let body = split_http_body(raw).clone()
+            if raw.contains(" 200 ") || raw.contains(" 202 ") || raw.contains(" 204 ") {
+                let jc = std.json.Cursor.new(body.clone())
+                let msg = (jc.str_or("output", "") catch { _ => "" }).clone()
+                let _ = arg.tx.send(.ActionDone { kind: arg.kind, msg: msg })
+            } else {
+                let jc = std.json.Cursor.new(body.clone())
+                let em = (jc.str_or("error", "") catch { _ => "" }).clone()
+                let final = if em.is_empty() { body.clone() } else { em.clone() }
+                let _ = arg.tx.send(.ActionErr { kind: arg.kind, msg: final })
+            }
+        }
+        .Err(e) => {
+            let _ = arg.tx.send(.ActionErr { kind: arg.kind, msg: "${arg.path}: ${e}" })
+        }
+    }
+    arg.tx.release()
+}
+
+pub fn spawn_delete(port: u16, path: str, kind: u8, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let arg = DeleteArg { port: port, path: path.clone(), kind: kind, tx: tx.share(), en: is_en() }
+    match std.sys.Thread.spawn(move arg, delete_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+// ---------- SSE prompt stream worker (UTF-8 safe line assembly) ----------
+priv struct StreamArg {
+    pub port: u16
+    pub path: str
+    pub body: str
+    pub cancel: std.sync.Shared<std.sync.Mutex<bool>>
+    pub tx: std.sync.Sink<BgEvent>
+    pub en: bool
+}
+
+priv fn is_cancelled(c: view std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(c, { flag => flag })
+}
+
+priv fn prompt_stream_worker(move arg: StreamArg) needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(arg.port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })) catch {
+        _ => {
+            let _ = arg.tx.send(.SseDone { error: if arg.en { "No connection to apsis-shelld (127.0.0.1:${arg.port})" } else { "Нет соединения с apsis-shelld (127.0.0.1:${arg.port})" }, cancelled: false })
+            arg.cancel.release_mutex()
+            arg.tx.release()
+            return
+        }
+    }
+    let req = "POST ${arg.path} HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nContent-Type: application/json\r\nContent-Length: ${arg.body.len()}\r\nConnection: close\r\n\r\n${arg.body}"
+    std.sys.Net.send(fd, req) catch {
+        _ => {
+            std.sys.Net.close(move fd) catch { _ => () }
+            let _ = arg.tx.send(.SseDone { error: pick(arg.en, "Ошибка отправки запроса", "Failed to send request"), cancelled: false })
+            arg.cancel.release_mutex()
+            arg.tx.release()
+            return
+        }
+    }
+
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let lines = std.bytes.Bytes.with_capacity(16384u64)
+    let headers_done = false
+    let finished = false
+    let was_cancelled = false
+    let closed_early = false
+
+    loop {
+        if is_cancelled(arg.cancel) { was_cancelled = true; break }
+        chunk.clear()
+        let got = std.sys.Net.recv_upto(fd, mut chunk, 8192u64) catch { _ => 0u64 }
+        if got == 0u64 { closed_early = true; break }
+        for bi in 0..chunk.len() { lines.push_byte(chunk.byte(bi)) }
+
+        let consumed: u64 = 0u64
+        let scan: u64 = 0u64
+        loop {
+            // find next \n
+            let nl: i64 = -1i64
+            let j = scan
+            while j < lines.len() {
+                if lines.byte(j) == 10u8 { nl = j.to_i64(); break }
+                j += 1u64
+            }
+            if nl < 0i64 { break }
+            let nl_u = nl.to_u64()
+            let endl = if nl_u > consumed && lines.byte(nl_u - 1u64) == 13u8 { nl_u - 1u64 } else { nl_u }
+            let ln = lines.to_str_range(consumed, endl) catch { _ => "" }
+            scan = nl_u + 1u64
+            consumed = scan
+            if !headers_done {
+                if ln.starts_with("HTTP/") && !ln.contains(" 200 ") {
+                    let eb = pick(arg.en, "HTTP ошибка: ", "HTTP error: ")
+                    let _ = arg.tx.send(.SseDone { error: "${eb}${ln}", cancelled: false })
+                    finished = true
+                    break
+                }
+                if ln.trim().is_empty() { headers_done = true }
+                continue
+            }
+            if parse_agent_sse_line(ln, arg.tx) {
+                finished = true
+                break
+            }
+        }
+        // keep tail after consumed
+        if consumed > 0u64 {
+            let tail = std.bytes.Bytes.with_capacity(lines.len() - consumed + 64u64)
+            for k in consumed..lines.len() { tail.push_byte(lines.byte(k)) }
+            lines.clear()
+            for k in 0..tail.len() { lines.push_byte(tail.byte(k)) }
+        }
+        if finished { break }
+    }
+
+    std.sys.Net.close(move fd) catch { _ => () }
+    if !finished {
+        if was_cancelled {
+            let _ = arg.tx.send(.SseDone { error: "", cancelled: true })
+        } else {
+            let _ = arg.tx.send(.SseDone { error: pick(arg.en, "Соединение с apsis-shelld прервано", "Connection to apsis-shelld closed"), cancelled: false })
+        }
+    }
+    let _ = closed_early
+    arg.cancel.release_mutex()
+    arg.tx.release()
+}
+
+pub fn spawn_prompt_stream(
+    port: u16,
+    session_id: str,
+    prompt_text: str,
+    cancel: view std.sync.Shared<std.sync.Mutex<bool>>,
+    tx: std.sync.Sink<BgEvent>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    let sid = if session_id.is_empty() { "active" } else { session_id }
+    let body = "{\"prompt\":\"${json_escape(prompt_text)}\"}"
+    let arg = StreamArg {
+        port: port
+        path: "/api/sessions/${sid}/prompt"
+        body: body
+        cancel: cancel.share()
+        tx: tx.share()
+        en: is_en()
+    }
+    match std.sys.Thread.spawn(move arg, prompt_stream_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => {
+            e.arg.cancel.release_mutex()
+            e.arg.tx.release()
+        }
+    }
+}

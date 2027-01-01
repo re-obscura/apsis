@@ -1,0 +1,317 @@
+// Apsis Forge — Screen 3: Launch (OpenAI-compatible server settings + Apsis Shell launcher + telemetry).
+namespace apsis_forge
+
+priv fn tele_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    primary: str,
+    unit: str,
+    ratio: f32,
+    sub: str,
+    is_teal: bool,
+    card_w: f32,
+    card_h: f32,
+) {
+    let st = st_mod(mut v, ui.Insets.xy(18.0, 13.0))
+    let bar_w = clamp_f32(card_w - 36.0, 80.0, 420.0)
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: card_w }, h: .Fixed { pt: card_h }, gap: 5.0 }) { mut v =>
+        v.text("h", title, st_mono_track(mut v, c_muted(), 9.5, 1.1))
+        v.row("num", ui.Box { align: .Baseline, gap: 5.0 }) { mut v =>
+            v.text("v", primary, st_tab_num(mut v, c_ink(), 23.0))
+            v.text("u", unit, st_text(mut v, c_muted(), 10.5, F_MONO))
+        }
+        v.canvas("bar", ui.Size { w: bar_w, h: 16.0 }) { mut c, _ =>
+            paint_vernier_bar(mut c, ratio, 0.0, is_teal, false, false)
+        }
+        v.text("sub", sub, st_mono_track(mut v, c_sec(), 9.0, 0.5))
+    }
+}
+
+priv fn port_btn(mut v: ui.View<Msg>, key: str, port: u16, active: bool) {
+    let st = v.style(ui.Style {
+        radius: R_WELL
+        bg: .Some(if active { c_ink().with_alpha(0.14) } else { c_well() })
+        hover_bg: .Some(c_teal_deep().with_alpha(0.30))
+        border: .Some(if active { c_ink().with_alpha(0.55) } else { c_rule_frame() })
+        border_w: 1.0
+        pad: ui.Insets.xy(9.0, 0.0)
+        animate: true
+    })
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 30.0 }, w: .Hug, align: .Center }) { mut v =>
+        v.on_click(.SelectPort(port))
+        v.text("t", "${port}", st_tab_num(mut v, if active { c_ink() } else { c_muted() }, 10.5))
+    }
+}
+
+priv fn action_btn(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, col: ui.Color, move msg: Msg) {
+    v.row(key, ui.Box { style: style, h: .Fixed { pt: 32.0 }, w: .Hug, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, st_text(mut v, col, 11.0, F_SANS))
+    }
+}
+
+priv fn setting_cell(mut v: ui.View<Msg>, key: str, label: str, value: str, value_col: ui.Color) {
+    v.col(key, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        v.text("l", label, st_mono_track(mut v, c_whisper(), 8.5, 0.9))
+        v.text("v", value, st_text(mut v, value_col, 12.0, F_SANS))
+    }
+}
+
+pub fn draw_launch(s: State, content_w: f32, content_h: f32, mut v: ui.View<Msg>) {
+    let st_whisper = st_mono_track(mut v, c_whisper(), 8.5, 0.8)
+    let card_st = st_mod(mut v, ui.Insets.xy(18.0, 14.0))
+    let well_st = st_well(mut v, ui.Insets.xy(12.0, 8.0))
+    let compact = content_h < 650.0
+
+    let cur_v = s.variants[s.selected_variant]
+    let (phase_lbl, phase_col, breathe) = match s.stats.phase {
+        .Decode => ("DECODE", c_ink(), true)
+        .Prefill => ("PREFILL", c_amber(), true)
+        .Loading => ("LOADING", c_amber(), true)
+        .Idle => if s.stats.connected { ("LISTENING", c_ink(), true) } else { ("STOPPED", c_whisper(), false) }
+        .Starting => ("STARTING…", c_amber(), true)
+        .Error => ("ERROR", c_err(), false)
+        .Stopped => ("STOPPED", c_whisper(), false)
+    }
+
+    let endpoint = "http://127.0.0.1:${s.port}/v1"
+    let live_tok = if s.stats.tok_s > 0.0 { s.stats.tok_s } else { s.stats.last_tok_s }
+    let anim_tok = v.spring("lch.tok", live_tok, motion.SWIFT)
+    let drawer_target: f32 = if s.logs_open { if compact { 108.0 } else { 128.0 } } else { 0.0 }
+    let drawer_h = v.spring("lch.logh", drawer_target, motion.REFLOW)
+
+    let top_h: f32 = if compact { 238.0 } else { 270.0 }
+    let grid_h: f32 = if compact { 104.0 } else { 118.0 }
+    let card_w = ((content_w - GAP_MOD * 3.0) / 4.0).floor()
+    let left_w = (((content_w - GAP_MOD) * 0.60).floor())
+    let right_w = content_w - left_w - GAP_MOD
+    let spark_w = content_w - 36.0
+    let extra_gap = if drawer_h > 1.0 { GAP_MOD } else { 0.0 }
+    let spark_h = clamp_f32(content_h - top_h - grid_h - GAP_MOD * 2.0 - drawer_h - extra_gap, 84.0, 360.0)
+
+    let vram_ratio = if s.stats.vram_budget_gb > 0.0 { s.stats.vram_used_gb / s.stats.vram_budget_gb } else { 0.0 }
+    let hit_ratio = s.stats.cache_hit_rate / 100.0
+    let gpu_ratio = s.stats.gpu_util / 100.0
+    let ram_ratio = if s.stats.ram_total_gb > 0.0 { s.stats.ram_used_gb / s.stats.ram_total_gb } else { 0.0 }
+
+    let qparts = cur_v.quant.split(" · ")
+    let model_short = "${cur_v.title} · ${qparts[0]}"
+
+    v.col("launch", ui.Box { w: .Fill, h: .Fixed { pt: content_h }, gap: GAP_MOD }) { mut v =>
+        // ═══ TOP: SERVER SETTINGS + SHELL LAUNCHER ═══
+        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, gap: GAP_MOD }) { mut v =>
+            // ── OpenAI server card ──
+            v.col("srv_card", ui.Box { style: card_st, w: .Fixed { pt: left_w }, h: .Fill, gap: 9.0 }) { mut v =>
+                v.row("srv_hd", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.row("srv_st", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                        v.canvas("dot", ui.Size { w: 14.0, h: 14.0 }) { mut c, _ =>
+                            paint_status_dot(mut c, phase_col, breathe)
+                        }
+                        v.text("ph", phase_lbl, st_mono_track(mut v, phase_col, 10.0, 1.3))
+                        hairline_v(mut v, "hd_rule", 16.0)
+                        v.text("ttl", "OPENAI-COMPATIBLE API", st_mono_track(mut v, c_sec(), 9.5, 1.2))
+                    }
+                    let pwr_st = if s.engine_running { st_btn_danger(mut v) } else { st_btn_primary(mut v) }
+                    let pwr_col = if s.engine_running { c_err() } else { c_void() }
+                    v.row("pwr", ui.Box { style: pwr_st, h: .Fixed { pt: 30.0 }, w: .Fixed { pt: 112.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(if s.engine_running { .StopEngine } else { .StartEngine })
+                        v.text("t", if s.engine_running { "STOP SERVER" } else { "START SERVER" }, st_text(mut v, pwr_col, 10.5, F_SANS_BOLD))
+                    }
+                }
+
+                // Endpoint base URL well
+                v.row("endpoint", ui.Box { style: well_st, w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, justify: .SpaceBetween }) { mut v =>
+                    v.row("url_row", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("lbl", "BASE URL", st_whisper)
+                        v.text("url", endpoint, st_text(mut v, c_ink(), 12.5, F_MONO))
+                    }
+                    let copy_st = st_btn_ghost(mut v)
+                    v.row("copy_url", ui.Box { style: copy_st, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                        v.on_click(.CopyUrl)
+                        v.text("t", if s.copy_flash_url { "Copied" } else { "Copy" }, st_text(mut v, if s.copy_flash_url { c_amber() } else { c_sec() }, 10.0, F_MONO))
+                    }
+                }
+
+                // Server settings grid
+                v.row("settings1", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 18.0 }) { mut v =>
+                    v.col("port_col", ui.Box { w: .Fixed { pt: 190.0 }, gap: 4.0 }) { mut v =>
+                        v.text("l", "PORT", st_mono_track(mut v, c_whisper(), 8.5, 0.9))
+                        v.row("ports", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            port_btn(mut v, "p0", 8789u16, s.port == 8789u16)
+                            port_btn(mut v, "p1", 8787u16, s.port == 8787u16)
+                            port_btn(mut v, "p2", 8080u16, s.port == 8080u16)
+                        }
+                    }
+                    v.col("model_col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.row("model_lbl", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("l", "MODEL", st_mono_track(mut v, c_whisper(), 8.5, 0.9))
+                            let ch_st = st_btn_quiet(mut v)
+                            v.row("change_model", ui.Box { style: ch_st, h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+                                v.on_click(.SelectTab(.Model))
+                                v.text("t", "Change", st_text(mut v, c_muted(), 9.5, F_SANS))
+                            }
+                        }
+                        v.text("v", model_short, st_text(mut v, c_ink(), 12.0, F_SANS))
+                    }
+                }
+                v.row("settings2", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 18.0 }) { mut v =>
+                    v.col("prof_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("l", "PROFILE", st_mono_track(mut v, c_whisper(), 8.5, 0.9))
+                        v.text("v", "${profile_label(s.profile)} · ${drafter_label(s.drafter)}", st_text(mut v, c_sec(), 11.5, F_SANS))
+                    }
+                    v.col("ctx_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("l", "CONTEXT / AUTH", st_mono_track(mut v, c_whisper(), 8.5, 0.9))
+                        v.text("v", "${fmt_ctx(profile_ctx(s.profile))} tokens · loopback only", st_text(mut v, c_sec(), 11.5, F_SANS))
+                    }
+                }
+
+                v.space()
+                v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    if s.stats.connected {
+                        let ml_st = st_btn_ghost(mut v)
+                        action_btn(mut v, "mload", if s.stats.loaded { "Unload model" } else { "Load model" }, ml_st, c_sec(), .ToggleModelLoad)
+                    }
+                    let curl_st = st_btn_ghost(mut v)
+                    action_btn(mut v, "copy_curl", if s.copy_flash_curl { "curl copied" } else { "Copy curl" }, curl_st, if s.copy_flash_curl { c_amber() } else { c_sec() }, .CopyCurl)
+                    let log_st = st_btn_ghost(mut v)
+                    action_btn(mut v, "logs_btn", if s.logs_open { "Hide log" } else { "Engine log" }, log_st, c_sec(), .ToggleLogs)
+                    v.space()
+                    v.text("prof_tr", "${profile_cli(s.profile)}", st_mono_track(mut v, c_whisper(), 8.5, 0.8))
+                }
+            }
+
+            // ── Apsis Shell launcher card ──
+            v.col("shell_card", ui.Box { style: card_st, w: .Fixed { pt: right_w }, h: .Fill, gap: 10.0 }) { mut v =>
+                v.text("lbl", "APSIS SHELL", st_mono_track(mut v, c_ink(), 9.5, 1.5))
+                v.col("shell_title", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("t", "Agent console", st_light(mut v, c_ink(), if compact { 24.0 } else { 28.0 }))
+                    v.text("s", "Connect the desktop console to this local server.", st_text(mut v, c_mute(), 12.0, F_SANS))
+                }
+                v.col("shell_well", ui.Box { style: well_st, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    v.row("sw1", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        v.text("k", "ENGINE", st_whisper)
+                        v.text("v", endpoint, st_text(mut v, c_sec(), 10.5, F_MONO))
+                    }
+                    v.row("sw2", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        v.text("k", "DAEMON", st_whisper)
+                        v.text("v", "127.0.0.1:8790", st_text(mut v, c_sec(), 10.5, F_MONO))
+                    }
+                }
+                v.space()
+                if !s.shell_note.is_empty() {
+                    let note_col = if s.shell_launched { c_sec() } else { c_amber() }
+                    let note_font = ui.Font { line_height: 16.0, ..ui.Font.sized(11.0, F_SANS) }
+                    v.text_box("shell_note", s.shell_note, .Fill, .Hug, v.style(ui.Style { color: .Some(note_col), font: note_font }))
+                } else {
+                    let hint = if !cur_v.installed {
+                        "Install the selected model first, then launch Apsis Shell."
+                    } else if s.engine_running {
+                        "Ready. The shell connects to the running OpenAI server."
+                    } else {
+                        "Launching starts the server if needed, then opens Apsis Shell."
+                    }
+                    let hint_font = ui.Font { line_height: 16.0, ..ui.Font.sized(11.0, F_SANS) }
+                    v.text_box("shell_hint", hint, .Fill, .Hug, v.style(ui.Style { color: .Some(c_mute()), font: hint_font }))
+                }
+                let can_launch = cur_v.installed
+                let lh = if can_launch { hover_spring(mut v, "launch_shell_btn") } else { 0.0 }
+                let l_st = if can_launch {
+                    v.style(ui.Style {
+                        radius: R_CTRL
+                        bg: .Some(mix_color(c_ink(), c_amber(), lh * 0.30))
+                        hover_bg: .Some(c_ink())
+                        border: .Some(c_ink())
+                        border_w: 1.0
+                        pad: ui.Insets.xy(14.0, 0.0)
+                        animate: true
+                    })
+                } else {
+                    v.style(ui.Style {
+                        radius: R_CTRL
+                        bg: .Some(c_well())
+                        border: .Some(c_rule_frame())
+                        border_w: 1.0
+                        pad: ui.Insets.xy(14.0, 0.0)
+                    })
+                }
+                let l_col = if can_launch { mix_color(c_void(), c_void(), lh) } else { c_muted() }
+                v.row("launch_shell_btn", ui.Box { style: l_st, w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    if can_launch { v.on_click(.LaunchShell) }
+                    v.canvas("sh_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
+                        paint_status_dot(mut c, if can_launch { c_void() } else { c_muted() }, false)
+                    }
+                    v.text("t", if s.shell_launched { "Launch Apsis Shell again" } else { "Launch Apsis Shell" }, st_text(mut v, l_col, 12.5, F_SANS_SEMI))
+                }
+                v.text("foot", "Runs `apsis-shell gui` in the background.", st_mono_track(mut v, c_whisper(), 8.5, 0.5))
+            }
+        }
+
+        // ═══ TELEMETRY GRID ═══
+        v.row("grid", ui.Box { w: .Fill, h: .Fixed { pt: grid_h }, gap: GAP_MOD }) { mut v =>
+            tele_card(mut v, "c_vram", "VRAM", fmt2(s.stats.vram_used_gb), "/ ${fmt2(s.stats.vram_budget_gb)} GB", vram_ratio, "${fmt_spaced_u64(s.stats.slots_used)} / ${fmt_spaced_u64(s.stats.slots_total)} slots", true, card_w, grid_h)
+            tele_card(mut v, "c_cache", "EXPERT CACHE", fmt1(s.stats.cache_hit_rate), "%", hit_ratio, "hits ${fmt_spaced_u64(s.stats.cache_hits)} · swaps ${fmt_spaced_u64(s.stats.cache_swaps)}", true, card_w, grid_h)
+            tele_card(mut v, "c_gpu", "GPU", fmt0(s.stats.gpu_temp_c), "°C · ${fmt0(s.stats.gpu_util)}%", gpu_ratio, "${fmt0(s.stats.gpu_power_w)} W · fan ${fmt0(s.stats.gpu_fan_pct)}%", false, card_w, grid_h)
+            tele_card(mut v, "c_ram", "HOST RAM", fmt1(s.stats.ram_used_gb), "/ ${fmt1(s.stats.ram_total_gb)} GB", ram_ratio, "OOM guard armed", true, card_w, grid_h)
+        }
+
+        // ═══ LIVE THROUGHPUT ═══
+        v.col("scope", ui.Box { style: card_st, w: .Fill, h: .Fixed { pt: spark_h }, gap: 6.0 }) { mut v =>
+            v.row("sh", ui.Box { align: .End, justify: .SpaceBetween }) { mut v =>
+                v.row("hero", ui.Box { align: .Baseline, gap: 10.0 }) { mut v =>
+                    v.text("n", fmt1(anim_tok), st_tab_num(mut v, c_ink(), 34.0))
+                    v.text("u", "tok/s", st_text(mut v, c_muted(), 11.5, F_MONO))
+                }
+                v.row("meta", ui.Box { w: .Hug, align: .Center, gap: 20.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+                    v.col("m0", ui.Box { align: .End, gap: 1.0 }) { mut v =>
+                        v.text("l", "TTFT", st_whisper)
+                        v.text("v", fmt_ms(s.stats.ttft_ms), st_tab_num(mut v, c_sec(), 12.5))
+                    }
+                    v.col("m1", ui.Box { align: .End, gap: 1.0 }) { mut v =>
+                        v.text("l", "MTP / VERIFY", st_whisper)
+                        v.text("v", if s.stats.tok_per_ver > 0.0 { fmt2(s.stats.tok_per_ver) } else { "—" }, st_tab_num(mut v, c_amber(), 12.5))
+                    }
+                    v.col("m2", ui.Box { align: .End, gap: 1.0 }) { mut v =>
+                        v.text("l", "CONTEXT", st_whisper)
+                        v.text("v", fmt_ctx(s.stats.context_max), st_tab_num(mut v, c_teal(), 12.5))
+                    }
+                }
+            }
+            let draw_h = clamp_f32(spark_h - 100.0, 24.0, 220.0)
+            v.canvas("spark", ui.Size { w: spark_w, h: draw_h }) { mut c, _ =>
+                paint_sparkline(mut c, s.spark.view_of(), 75.0, 50.0)
+            }
+            v.row("sf", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "LAST ${s.spark.len()} SAMPLES · GET /V1/STATS", st_whisper)
+                v.text("r", "50 TOK/S TARGET LINE", st_mono_track(mut v, c_amber(), 8.5, 0.8))
+            }
+        }
+
+        // ═══ OPT-IN LOG DRAWER ═══
+        if drawer_h >= 2.0 {
+            let dr_st = v.style(ui.Style {
+                bg: .Some(c_surface())
+                border: .Some(c_rule_frame())
+                border_w: 1.0
+                radius: R_WELL
+                pad: ui.Insets.xy(14.0, 9.0)
+                clip_children: true
+            })
+            v.col("log_drawer", ui.Box { style: dr_st, w: .Fill, h: .Fixed { pt: drawer_h }, gap: 4.0 }) { mut v =>
+                v.text("lh", "ENGINE LOG", st_whisper)
+                v.scroll("log_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    if s.engine_logs.is_empty() {
+                        v.text("empty", "Log is empty — start the server.", st_whisper)
+                    } else {
+                        v.col("llist", ui.Box { gap: 2.0 }) { mut v =>
+                            let start = if s.engine_logs.len() > 16u64 { s.engine_logs.len() - 16u64 } else { 0u64 }
+                            for i in start..s.engine_logs.len() {
+                                v.text("l${i}", s.engine_logs[i], st_text(mut v, c_sec(), 10.0, F_MONO))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

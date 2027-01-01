@@ -1,0 +1,344 @@
+// Apsis Forge — Design tokens, typography, surfaces, and numeric formatters.
+// Matched to the Apsis Shell visual language × Dieter Rams' 10 principles.
+namespace apsis_forge
+
+pub const DEFAULT_W: f32 = 1320.0
+pub const DEFAULT_H: f32 = 820.0
+pub const MIN_W: f32 = 1040.0
+pub const MIN_H: f32 = 680.0
+pub const NAV_H: f32 = 52.0
+pub const PAD_X: f32 = 28.0
+pub const GAP_MOD: f32 = 16.0
+pub const R_MOD: f32 = 4.0
+pub const R_CTRL: f32 = 3.0
+pub const R_WELL: f32 = 2.0
+
+// ---------- Registered IBM Plex face slots (Window.font), shared with Apsis Shell ----------
+pub const F_SANS: u8 = 16u8
+pub const F_SANS_SEMI: u8 = 17u8
+pub const F_SANS_BOLD: u8 = 18u8
+pub const F_MONO_LIGHT: u8 = 19u8
+pub const F_MONO: u8 = 20u8
+pub const F_MONO_MED: u8 = 21u8
+pub const F_MONO_SEMI: u8 = 22u8
+pub const F_SYM: u8 = 23u8
+pub const F_SYM_DJV: u8 = 24u8
+pub const F_SANS_ITALIC: u8 = 25u8
+pub const F_SANS_SEMI_ITALIC: u8 = 26u8
+pub const F_SANS_BOLD_ITALIC: u8 = 27u8
+
+pub fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = reg_one(mut sh, F_SANS, "IBMPlexSans-Regular", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-Regular.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SANS_SEMI, "IBMPlexSans-SemiBold", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-SemiBold.ttf", 2u8)
+    let _ = reg_one(mut sh, F_SANS_BOLD, "IBMPlexSans-Bold", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-Bold.ttf", 3u8)
+    let _ = reg_one(mut sh, F_MONO_LIGHT, "IBMPlexMono-Light", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-Light.ttf", 0u8)
+    let _ = reg_one(mut sh, F_MONO, "IBMPlexMono-Regular", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-Regular.ttf", 0u8)
+    let _ = reg_one(mut sh, F_MONO_MED, "IBMPlexMono-Medium", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-Medium.ttf", 1u8)
+    let _ = reg_one(mut sh, F_MONO_SEMI, "IBMPlexMono-SemiBold", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexMono-SemiBold.ttf", 2u8)
+    let _ = reg_one(mut sh, F_SYM, "Noto Sans Mono", "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SYM_DJV, "DejaVu Sans", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SANS_ITALIC, "IBMPlexSans-Italic", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-Italic.ttf", 0u8)
+    let _ = reg_one(mut sh, F_SANS_SEMI_ITALIC, "IBMPlexSans-SemiBoldItalic", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-SemiBoldItalic.ttf", 2u8)
+    let _ = reg_one(mut sh, F_SANS_BOLD_ITALIC, "IBMPlexSans-BoldItalic", "/home/reobscura/apsis/shell/gui/fonts/IBMPlexSans-BoldItalic.ttf", 3u8)
+}
+
+priv fn reg_one(mut sh: ui.Window, slot: u8, name: str, path: str, weight: u8) -> bool needs { ui.WindowHost } {
+    if sh.font(slot, name, weight) { return true }
+    sh.font(slot, path, weight)
+}
+
+// ---------- Golden Ratio (phi = 1.6180339887) & Swiss grid ----------
+pub const PHI: f32 = 1.618034
+pub const INV_PHI: f32 = 0.618034
+pub const INV_PHI2: f32 = 0.381966
+pub const INV_PHI3: f32 = 0.236068
+pub const GRID_M: f32 = 42.0
+pub const TOP_H: f32 = 68.0
+
+pub fn system_rail_w(total_w: f32) -> f32 {
+    clamp_f32((total_w * 0.2764).floor(), 316.0, 392.0)
+}
+
+// ---------- Apsis Shell palette tokens ----------
+pub fn c_void() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }            // #000000
+pub fn c_surface() -> ui.Color { ui.Color.srgb(10u8, 10u8, 9u8, 1.0) }       // #0A0A09
+pub fn c_well() -> ui.Color { ui.Color.srgb(18u8, 18u8, 17u8, 1.0) }         // #121211
+pub fn c_teal_deep() -> ui.Color { ui.Color.srgb(58u8, 58u8, 55u8, 1.0) }    // #3A3A37
+pub fn c_rule_quiet() -> ui.Color { ui.Color.srgb(18u8, 18u8, 17u8, 1.0) }   // #121211
+pub fn c_rule_frame() -> ui.Color { ui.Color.srgb(34u8, 34u8, 32u8, 1.0) }   // #222220
+pub fn c_rule_teal() -> ui.Color { ui.Color.srgb(34u8, 34u8, 32u8, 1.0) }    // #222220
+pub fn c_teal() -> ui.Color { ui.Color.srgb(244u8, 242u8, 236u8, 1.0) }      // #F4F2EC
+pub fn c_teal_hi() -> ui.Color { ui.Color.srgb(207u8, 205u8, 199u8, 1.0) }   // #CFCDC7 hover
+pub fn c_amber() -> ui.Color { ui.Color.srgb(238u8, 123u8, 99u8, 1.0) }      // #EE7B63 coral
+pub fn c_err() -> ui.Color { ui.Color.srgb(238u8, 123u8, 99u8, 1.0) }        // #EE7B63
+pub fn c_ink() -> ui.Color { ui.Color.srgb(244u8, 242u8, 236u8, 1.0) }       // #F4F2EC
+pub fn c_sec() -> ui.Color { ui.Color.srgb(207u8, 205u8, 199u8, 1.0) }       // #CFCDC7
+pub fn c_mute() -> ui.Color { ui.Color.srgb(151u8, 150u8, 143u8, 1.0) }      // #97968F
+pub fn c_muted() -> ui.Color { ui.Color.srgb(119u8, 118u8, 111u8, 1.0) }     // #77766F
+pub fn c_whisper() -> ui.Color { ui.Color.srgb(85u8, 85u8, 79u8, 1.0) }      // #55554F
+pub fn c_hairline() -> ui.Color { ui.Color.srgb(244u8, 242u8, 236u8, 0.085) }
+
+pub fn mix_color(a: ui.Color, b: ui.Color, t_raw: f32) -> ui.Color {
+    let t = clamp_f32(t_raw, 0.0, 1.0)
+    ui.Color {
+        r: a.r + (b.r - a.r) * t
+        g: a.g + (b.g - a.g) * t
+        b: a.b + (b.b - a.b) * t
+        a: a.a + (b.a - a.a) * t
+    }
+}
+
+pub fn hover_spring<M>(mut v: ui.View<M>, key: str) -> f32 {
+    let hov = v.hover_within(v.scope_id().child(key))
+    v.spring("hov.${key}", if hov { 1.0 } else { 0.0 }, motion.SWIFT)
+}
+
+// ---------- typography style helpers ----------
+pub fn st_text<M>(mut v: ui.View<M>, col: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: ui.Font.sized(size, face) })
+}
+
+pub fn st_text_align<M>(mut v: ui.View<M>, col: ui.Color, size: f32, face: u8, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: ui.Font.sized(size, face), text_align: .Some(align) })
+}
+
+pub fn st_mono_track<M>(mut v: ui.View<M>, col: ui.Color, size: f32, tracking: f32) -> ui.StyleId {
+    let f = ui.Font { letter_spacing: tracking, ..ui.Font.sized(size, F_MONO) }
+    v.style(ui.Style { color: .Some(col), font: f })
+}
+
+pub fn st_tab_num<M>(mut v: ui.View<M>, col: ui.Color, size: f32) -> ui.StyleId {
+    let f = ui.Font { tabular_digits: true, ..ui.Font.sized(size, F_MONO_MED) }
+    v.style(ui.Style { color: .Some(col), font: f })
+}
+
+pub fn st_tab_num_align<M>(mut v: ui.View<M>, col: ui.Color, size: f32, align: ui.TextAlign) -> ui.StyleId {
+    let f = ui.Font { tabular_digits: true, ..ui.Font.sized(size, F_MONO_MED) }
+    v.style(ui.Style { color: .Some(col), font: f, text_align: .Some(align) })
+}
+
+pub fn st_light<M>(mut v: ui.View<M>, col: ui.Color, size: f32) -> ui.StyleId {
+    let f = ui.Font { tabular_digits: true, ..ui.Font.sized(size, F_SANS) }
+    v.style(ui.Style { color: .Some(col), font: f })
+}
+
+pub fn st_light_track<M>(mut v: ui.View<M>, col: ui.Color, size: f32, tracking: f32) -> ui.StyleId {
+    let f = ui.Font { letter_spacing: tracking, ..ui.Font.sized(size, F_SANS) }
+    v.style(ui.Style { color: .Some(col), font: f })
+}
+
+// ---------- surface constructors ----------
+pub fn st_mod<M>(mut v: ui.View<M>, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_MOD
+        bg: .Some(c_surface())
+        border: .Some(c_rule_frame())
+        border_w: 1.0
+        pad: pad
+    })
+}
+
+pub fn st_mod_active<M>(mut v: ui.View<M>, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_MOD
+        bg: .Some(c_teal_deep().with_alpha(0.11))
+        border: .Some(c_rule_teal().with_alpha(0.82))
+        border_w: 1.0
+        pad: pad
+    })
+}
+
+pub fn st_well<M>(mut v: ui.View<M>, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_CTRL
+        bg: .Some(c_well())
+        border: .Some(c_rule_frame())
+        border_w: 1.0
+        pad: pad
+    })
+}
+
+pub fn st_btn_primary<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_CTRL
+        bg: .Some(c_teal())
+        hover_bg: .Some(c_teal_hi())
+        pressed_bg: .Some(c_rule_teal())
+        border: .Some(c_teal().with_alpha(0.95))
+        border_w: 1.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        animate: true
+    })
+}
+
+pub fn st_btn_amber<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_CTRL
+        bg: .Some(c_amber().with_alpha(0.14))
+        hover_bg: .Some(c_amber().with_alpha(0.24))
+        pressed_bg: .Some(c_amber().with_alpha(0.32))
+        border: .Some(c_amber().with_alpha(0.80))
+        border_w: 1.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        animate: true
+    })
+}
+
+pub fn st_btn_danger<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_CTRL
+        bg: .Some(c_err().with_alpha(0.14))
+        hover_bg: .Some(c_err().with_alpha(0.24))
+        pressed_bg: .Some(c_err().with_alpha(0.34))
+        border: .Some(c_err().with_alpha(0.78))
+        border_w: 1.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        animate: true
+    })
+}
+
+pub fn st_btn_ghost<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_CTRL
+        bg: .Some(c_well())
+        hover_bg: .Some(c_teal_deep().with_alpha(0.22))
+        pressed_bg: .Some(c_teal_deep().with_alpha(0.36))
+        border: .Some(c_rule_frame())
+        hover_border: .Some(c_rule_teal().with_alpha(0.85))
+        pressed_border: .Some(c_teal())
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        animate: true
+    })
+}
+
+pub fn st_btn_quiet<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: R_CTRL
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(c_rule_quiet().with_alpha(0.9))
+        pressed_bg: .Some(c_rule_frame())
+        border: .Some(c_rule_frame())
+        hover_border: .Some(c_whisper())
+        border_w: 1.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        animate: true
+    })
+}
+
+pub fn hairline_h<M>(mut v: ui.View<M>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_rule_quiet()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+pub fn hairline_v<M>(mut v: ui.View<M>, key: str, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(c_rule_quiet()) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h }, style: st })
+}
+
+pub fn small_tag<M>(mut v: ui.View<M>, key: str, label: str, col: ui.Color, bg_a: f32) {
+    let st = v.style(ui.Style {
+        radius: R_WELL
+        bg: .Some(col.with_alpha(bg_a))
+        border: .Some(col.with_alpha(0.45))
+        border_w: 1.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let tx = st_mono_track(mut v, col, 9.5, 0.7)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("t", label, tx)
+    }
+}
+
+// ---------- numeric formatters (tabular-safe) ----------
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn fmt1(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0.0" }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn fmt1_ru(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0,0" }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg { "-${whole},${frac}" } else { "${whole},${frac}" }
+}
+
+pub fn fmt2(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0.00" }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let fstr = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${fstr}" } else { "${whole}.${fstr}" }
+}
+
+pub fn fmt2_ru(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0,00" }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let fstr = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole},${fstr}" } else { "${whole},${fstr}" }
+}
+
+pub fn fmt0(v: f32) -> str {
+    if !std.f32.is_finite(v) || v <= 0.0 { return "0" }
+    let n = (v + 0.5).to_u64()
+    "${n}"
+}
+
+pub fn fmt_spaced_u64(n: u64) -> str {
+    if n < 1000u64 { return "${n}" }
+    if n < 1000000u64 {
+        let hi = n / 1000u64
+        let lo = n % 1000u64
+        let pad = if lo < 10u64 { "00" } else if lo < 100u64 { "0" } else { "" }
+        return "${hi} ${pad}${lo}"
+    }
+    let m = n / 1000000u64
+    let mid = (n / 1000u64) % 1000u64
+    let lo = n % 1000u64
+    let p1 = if mid < 10u64 { "00" } else if mid < 100u64 { "0" } else { "" }
+    let p2 = if lo < 10u64 { "00" } else if lo < 100u64 { "0" } else { "" }
+    "${m} ${p1}${mid} ${p2}${lo}"
+}
+
+pub fn fmt_ctx(tokens: u64) -> str {
+    if tokens >= 1048576u64 { return "1M" }
+    if tokens >= 1024u64 {
+        let k = tokens / 1024u64
+        return "${k}K"
+    }
+    "${tokens}"
+}
+
+pub fn fmt_ms(ms: f32) -> str {
+    if !std.f32.is_finite(ms) || ms <= 0.0 { return "—" }
+    if ms >= 1000.0 {
+        let s = fmt2(ms / 1000.0)
+        return "${s} s"
+    }
+    let n = (ms + 0.5).to_u64()
+    "${n} ms"
+}
+
+pub fn fmt_gb(bytes: f32) -> str {
+    fmt1(bytes / 1073741824.0)
+}

@@ -1,0 +1,828 @@
+// Apsis Forge — Native backend: probe, loopback HTTP/1.1, SSE chat streaming, engine process lifecycle.
+namespace apsis_forge
+
+// ---------- JSON parsing helpers (tested directly in console_tests.blood) ----------
+
+pub fn parse_probe_json(raw: str) -> HardwareInfo {
+    let hw = HardwareInfo {}
+    let cur = std.json.Cursor.new(raw)
+    let .Some(hw_obj) = (cur.opt_field("hw") catch { _ => .None }) else {
+        hw.probe_err = "invalid probe JSON"
+        return hw
+    }
+    if (hw_obj.opt_field("cpu") catch { _ => .None }) is .Some(cpu) {
+        let brand = cpu.str_or("brand", "Unknown CPU") catch { _ => "Unknown CPU" }
+        hw.cpu_brand = clean_cpu_brand(brand)
+        hw.cpu_cores = cpu.u64_or("physical_cores", 0u64) catch { _ => 0u64 }
+        hw.cpu_threads = cpu.u64_or("logical_processors", 0u64) catch { _ => 0u64 }
+        if (cpu.opt_field("isa") catch { _ => .None }) is .Some(isa) {
+            hw.avx2 = isa.bool_or("avx2", false) catch { _ => false }
+            let fma = isa.bool_or("fma", false) catch { _ => false }
+            let f16c = isa.bool_or("f16c", false) catch { _ => false }
+            hw.avx512 = isa.bool_or("avx512f", false) catch { _ => false }
+            let vnni512 = isa.bool_or("avx512_vnni", false) catch { _ => false }
+            let vnni_avx = isa.bool_or("avx_vnni", false) catch { _ => false }
+            hw.vnni = vnni512 || vnni_avx
+            let lbl = ""
+            if hw.avx512 { lbl.push("AVX-512") }
+            else if hw.avx2 { lbl.push("AVX2") }
+            if fma { if !lbl.is_empty() { lbl.push(" · ") }; lbl.push("FMA") }
+            if f16c { if !lbl.is_empty() { lbl.push(" · ") }; lbl.push("F16C") }
+            if hw.vnni { if !lbl.is_empty() { lbl.push(" · ") }; lbl.push("VNNI") }
+            if lbl.is_empty() { lbl = "Scalar" }
+            hw.isa_label = lbl
+        }
+    }
+    if (hw_obj.opt_field("ram") catch { _ => .None }) is .Some(ram) {
+        let tot = ram.f64_or("total_gb", 0.0) catch { _ => 0.0 }
+        let av = ram.f64_or("available_gb", 0.0) catch { _ => 0.0 }
+        hw.ram_total_gb = tot.to_f32()
+        hw.ram_avail_gb = av.to_f32()
+    }
+    hw.has_igpu = false
+    hw.igpu_name = ""
+    let found_dgpu = false
+    if (hw_obj.opt_field("gpus") catch { _ => .None }) is .Some(gpus) {
+        for i in 0..8u64 {
+            let .Some(g) = (try { .Some(gpus.index(i)?) } catch { _ => .None }) else { break }
+            let name = g.str_or("name", "GPU") catch { _ => "GPU" }
+            let disc = g.bool_or("discrete", false) catch { _ => false }
+            let igpu = g.bool_or("integrated", false) catch { _ => false }
+            if igpu {
+                hw.has_igpu = true
+                hw.igpu_name = clean_gpu_name(name)
+            }
+            if disc && !found_dgpu {
+                found_dgpu = true
+                hw.gpu_name = clean_gpu_name(name)
+                hw.gpu_vram_gb = (g.f64_or("vram_gb", 0.0) catch { _ => 0.0 }).to_f32()
+                hw.gpu_usable_gb = (g.f64_or("usable_vram_gb", 0.0) catch { _ => 0.0 }).to_f32()
+                hw.gpu_used_idle_gb = (g.f64_or("vram_used_gb", 0.0) catch { _ => 0.0 }).to_f32()
+                hw.gpu_dot8 = g.bool_or("int8_dot_accel", false) catch { _ => false }
+                hw.gpu_coopmat = g.bool_or("coop_matrix_usable", false) catch { _ => false }
+                hw.gpu_vulkan = g.str_or("vulkan", "") catch { _ => "" }
+            }
+        }
+    }
+    if !found_dgpu {
+        if hw.has_igpu {
+            hw.gpu_name = hw.igpu_name.clone()
+        } else {
+            hw.gpu_name = "No Vulkan GPU"
+        }
+        hw.gpu_vram_gb = 0.0
+        hw.gpu_usable_gb = 0.0
+        hw.gpu_used_idle_gb = 0.0
+        hw.gpu_dot8 = false
+        hw.gpu_coopmat = false
+        hw.gpu_vulkan = ""
+    }
+    // Heuristic: if an iGPU exists and discrete GPU has <0.25 GB used at probe time, display is on iGPU.
+    hw.display_on_igpu = found_dgpu && hw.has_igpu && hw.gpu_used_idle_gb < 0.25
+    hw.probed = true
+    hw
+}
+
+priv fn clean_cpu_brand(raw: str) -> str {
+    let s = raw.replace("AMD ", "")
+    let s2 = s.replace(" with Radeon Graphics", "")
+    let s3 = s2.replace("12th Gen ", "")
+    let s4 = s3.replace("13th Gen ", "")
+    let s5 = s4.replace("14th Gen ", "")
+    let s6 = s5.replace("Intel(R) Core(TM) ", "Core ")
+    s6.trim()
+}
+
+priv fn clean_gpu_name(raw: str) -> str {
+    let s = raw.replace("NVIDIA GeForce ", "")
+    let s2 = s.replace("AMD Radeon Graphics ", "Radeon ")
+    let s3 = s2.replace("(RADV RENOIR)", "(RADV)")
+    s3.trim()
+}
+
+pub fn parse_stats_json(raw: str) -> EngineStats {
+    let st = EngineStats {}
+    let cur = std.json.Cursor.new(raw)
+    let ok = cur.bool_or("ok", false) catch { _ => false }
+    if !ok { return st }
+    st.connected = true
+    st.loaded = cur.bool_or("loaded", false) catch { _ => false }
+    st.model = cur.str_or("model", "") catch { _ => "" }
+    st.variant = cur.str_or("variant", "") catch { _ => "" }
+    st.context_max = cur.u64_or("context", 262144u64) catch { _ => 262144u64 }
+    st.turbo = cur.bool_or("turbo", false) catch { _ => false }
+    let phase_s = cur.str_or("state", "idle") catch { _ => "idle" }
+    st.phase = match phase_s {
+        "loading" => .Loading
+        "prefill" => .Prefill
+        "decode" => .Decode
+        _ => .Idle
+    }
+    st.error = cur.str_or("error", "") catch { _ => "" }
+    if (cur.opt_field("request") catch { _ => .None }) is .Some(req) {
+        st.tok_s = (req.f64_or("tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+        st.ttft_ms = (req.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+        st.prefill_pct = (req.f64_or("prefill_percent", 0.0) catch { _ => 0.0 }).to_f32()
+        st.prefill_read = req.u64_or("prefill_read", 0u64) catch { _ => 0u64 }
+        st.prefill_total = req.u64_or("prefill_total", 0u64) catch { _ => 0u64 }
+        st.decode_tokens = req.u64_or("decode_tokens", 0u64) catch { _ => 0u64 }
+        st.spec_verifies = req.u64_or("spec_verifies", 0u64) catch { _ => 0u64 }
+        st.spec_tokens = req.u64_or("spec_tokens", 0u64) catch { _ => 0u64 }
+        st.tok_per_ver = (req.f64_or("tokens_per_verify", 0.0) catch { _ => 0.0 }).to_f32()
+    }
+    if (cur.opt_field("last") catch { _ => .None }) is .Some(last) {
+        st.last_tok_s = (last.f64_or("tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+        if st.ttft_ms <= 0.0 {
+            st.ttft_ms = (last.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+        }
+        st.cache_hit_rate = (last.f64_or("hit_rate", 0.0) catch { _ => 0.0 }).to_f32()
+    }
+    if (cur.opt_field("engine") catch { _ => .None }) is .Some(eng) {
+        let vu = eng.u64_or("vram_used", 0u64) catch { _ => 0u64 }
+        let vb = eng.u64_or("vram_budget", 0u64) catch { _ => 0u64 }
+        st.vram_used_gb = vu.to_f32() / 1073741824.0
+        if vb > 0u64 { st.vram_budget_gb = vb.to_f32() / 1073741824.0 }
+        st.slots_used = eng.u64_or("slots_used", 0u64) catch { _ => 0u64 }
+        st.slots_total = eng.u64_or("slots_total", 0u64) catch { _ => 0u64 }
+        st.cache_hits = eng.u64_or("cache_hits", 0u64) catch { _ => 0u64 }
+        st.cache_misses = eng.u64_or("cache_misses", 0u64) catch { _ => 0u64 }
+        st.cache_swaps = eng.u64_or("cache_swaps", 0u64) catch { _ => 0u64 }
+        let hr = eng.f64_or("cache_hit_rate", 0.0) catch { _ => 0.0 }
+        if hr > 0.0 { st.cache_hit_rate = hr.to_f32() }
+        let cm = eng.u64_or("context_max", 0u64) catch { _ => 0u64 }
+        if cm > 0u64 { st.context_max = cm }
+    }
+    if (cur.opt_field("gpu") catch { _ => .None }) is .Some(g) {
+        st.gpu_temp_c = (g.f64_or("temp_c", 0.0) catch { _ => 0.0 }).to_f32()
+        st.gpu_util = (g.f64_or("util", 0.0) catch { _ => 0.0 }).to_f32()
+        st.gpu_power_w = (g.f64_or("power_w", 0.0) catch { _ => 0.0 }).to_f32()
+        st.gpu_fan_pct = (g.f64_or("fan_pct", 0.0) catch { _ => 0.0 }).to_f32()
+    }
+    if (cur.opt_field("host") catch { _ => .None }) is .Some(h) {
+        let ru = h.f64_or("ram_used_mb", 0.0) catch { _ => 0.0 }
+        let rt = h.f64_or("ram_total_mb", 0.0) catch { _ => 0.0 }
+        st.ram_used_gb = (ru / 1024.0).to_f32()
+        if rt > 0.0 { st.ram_total_gb = (rt / 1024.0).to_f32() }
+    }
+    st
+}
+
+// Parse one SSE `data: ...` payload line into (content_delta, reasoning_delta, done).
+pub fn parse_sse_line(line: str) -> (str, str, bool) {
+    let t = line.trim()
+    if !t.starts_with("data:") { return ("", "", false) }
+    let payload = t[5..t.len()].trim()
+    if payload == "[DONE]" { return ("", "", true) }
+    if payload.is_empty() { return ("", "", false) }
+    let cur = std.json.Cursor.new(payload)
+    let .Some(choices) = (cur.opt_field("choices") catch { _ => .None }) else {
+        return ("", "", false)
+    }
+    let .Some(c0) = (try { .Some(choices.index(0u64)?) } catch { _ => .None }) else {
+        return ("", "", false)
+    }
+    let .Some(delta) = (c0.opt_field("delta") catch { _ => .None }) else {
+        return ("", "", false)
+    }
+    let content = delta.str_or("content", "") catch { _ => "" }
+    let reasoning = delta.str_or("reasoning_content", "") catch { _ => "" }
+    (content, reasoning, false)
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn build_chat_body(model: str, turns: [ChatTurn], effort: EffortKind) -> str {
+    let s = "{\"model\":\""
+    s.push(json_escape(model))
+    s.push("\",\"stream\":true,\"reasoning_effort\":\"")
+    s.push(effort_str(effort))
+    s.push("\",\"messages\":[")
+    let first = true
+    for i in 0..turns.len() {
+        let m = turns[i]
+        if m.text.is_empty() && !m.user { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("{\"role\":\"")
+        s.push(if m.user { "user" } else { "assistant" })
+        s.push("\",\"content\":\"")
+        s.push(json_escape(m.text))
+        s.push("\"}")
+    }
+    s.push("]}")
+    s
+}
+
+// ---------- Disk + model scanner ----------
+priv fn read_disk_gb() -> (f32, f32) needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-B1")
+    std.sys.arg(mut cmd, "/home/reobscura/apsis")
+    let out = std.sys.Process.run(cmd) catch { _ => return (475.0, 157.0) }
+    let lines = out.stdout.lines()
+    if lines.len() < 2u64 { return (475.0, 157.0) }
+    let parts = lines[1u64].split(" ")
+    let nums: Vec<u64> = []
+    for p in parts {
+        let pt = p.trim()
+        if pt.is_empty() { continue }
+        let v = std.num.parse_u64(pt) catch { _ => continue }
+        nums.push(v)
+    }
+    if nums.len() >= 3u64 {
+        let total = nums[0u64].to_f32() / 1073741824.0
+        let avail = nums[2u64].to_f32() / 1073741824.0
+        return (total, avail)
+    }
+    (475.0, 157.0)
+}
+
+// ---------- Model download manifests (verified against local SG/HF artifacts) ----------
+pub struct DlFile {
+    pub url: str
+    pub name: str
+    pub bytes: u64
+    pub sha256: str
+}
+
+pub struct DownloadStatus {
+    pub ok: bool = false
+    pub status: str = ""
+    pub done: u64 = 0u64
+    pub total: u64 = 0u64
+    pub speed_mbs: f32 = 0.0
+    pub note: str = ""
+    pub error: str = ""
+    pub beat: u64 = 0u64
+}
+
+pub fn download_files_for(variant_id: str) -> Vec<DlFile> {
+    let out: Vec<DlFile> = []
+    if variant_id == "sc117-gsq-iq3_s" {
+        out.push(DlFile {
+            url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF/resolve/6e9fe5b00021fe8b28d062e8467598b855819dc0/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated-00001-of-00002.gguf"
+            name: "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated-00001-of-00002.gguf"
+            bytes: 16613949728u64
+            sha256: "a1f258fcbb23f8e8aa598e2d42a90fb83268501a7403e4d9c245b5c8d96f8cda"
+        })
+        out.push(DlFile {
+            url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/bcecd41730a26cb047d276ed1597d60eeeff0214/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"
+            name: "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated-00002-of-00002.gguf"
+            bytes: 11520258240u64
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        })
+    } else if variant_id == "sc117-ud-iq4_xs" {
+        out.push(DlFile {
+            url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/bcecd41730a26cb047d276ed1597d60eeeff0214/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
+            name: "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
+            bytes: 20516282464u64
+            sha256: "7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f"
+        })
+        out.push(DlFile {
+            url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/bcecd41730a26cb047d276ed1597d60eeeff0214/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"
+            name: "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"
+            bytes: 11520258240u64
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        })
+    }
+    out
+}
+
+pub fn download_job_dir(variant_id: str) -> str {
+    "${QWEN4_DIR}/${variant_id}"
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    if home.is_empty() { "/tmp".clone() } else { home.clone() }
+}
+
+priv fn downloads_dir() -> str needs { std.sys.Env } {
+    "${home_dir()}/.apsis/forge/downloads"
+}
+
+pub fn download_job_path(variant_id: str) -> str needs { std.sys.Env } {
+    "${downloads_dir()}/${variant_id}.job.json"
+}
+
+pub fn download_status_path(variant_id: str) -> str needs { std.sys.Env } {
+    "${download_job_path(variant_id)}.status"
+}
+
+pub fn download_stop_path(variant_id: str) -> str needs { std.sys.Env } {
+    "${download_job_path(variant_id)}.stop"
+}
+
+pub fn download_job_json(variant_id: str) -> str {
+    let files = download_files_for(variant_id)
+    if files.is_empty() { return "" }
+    let repo = if variant_id == "sc117-gsq-iq3_s" {
+        "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF"
+    } else {
+        "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    }
+    let rev = if variant_id == "sc117-gsq-iq3_s" {
+        "6e9fe5b00021fe8b28d062e8467598b855819dc0"
+    } else {
+        "bcecd41730a26cb047d276ed1597d60eeeff0214"
+    }
+    let s = "{\"dir\":\""
+    s.push(json_escape(download_job_dir(variant_id)))
+    s.push("\",\"repo\":\"${repo}\",\"revision\":\"${rev}\",\"files\":[")
+    for i in 0..files.len() {
+        let f = files[i]
+        if i > 0u64 { s.push(",") }
+        s.push("{\"url\":\"")
+        s.push(json_escape(f.url))
+        s.push("\",\"name\":\"")
+        s.push(json_escape(f.name))
+        s.push("\",\"bytes\":")
+        std.text.push_u64(mut s, f.bytes)
+        s.push(",\"sha256\":\"${f.sha256}\"}")
+    }
+    s.push("]}")
+    s
+}
+
+pub fn write_download_job(variant_id: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let json = download_job_json(variant_id)
+    if json.is_empty() { return .Err("unknown model variant '${variant_id}'") }
+    let path = download_job_path(variant_id)
+    std.sys.Fs.make_dir_all(downloads_dir()) catch { _ => return .Err("could not create download directory") }
+    std.sys.write_text(path.clone(), json) catch { _ => return .Err("could not write download job") }
+    .Ok(path)
+}
+
+pub fn start_download(variant_id: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let job = match write_download_job(variant_id) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let stop = "${job}.stop"
+    if (std.sys.Fs.exists(stop.clone()) catch { _ => false }) {
+        std.sys.Fs.remove(stop) catch { _ => () }
+    }
+    let cmd = std.sys.command(ENGINE_BIN)
+    std.sys.arg(mut cmd, "download")
+    std.sys.arg(mut cmd, job)
+    std.sys.Process.run(cmd) catch { _ => return .Err("could not start apsis-core download") }
+    .Ok(())
+}
+
+pub fn pause_download(variant_id: str) needs { std.sys.Env, std.sys.Fs } {
+    let stop = download_stop_path(variant_id)
+    std.sys.write_text(stop, "stop") catch { _ => () }
+}
+
+pub fn parse_download_status(raw: str) -> DownloadStatus {
+    let st = DownloadStatus {}
+    let t = raw.trim()
+    if t.is_empty() { return st }
+    let cur = std.json.Cursor.new(t)
+    let status = cur.str_or("status", "") catch { _ => "" }
+    if status.is_empty() { return st }
+    st.ok = true
+    st.status = status
+    st.done = cur.u64_or("done", 0u64) catch { _ => 0u64 }
+    st.total = cur.u64_or("total", 0u64) catch { _ => 0u64 }
+    st.speed_mbs = (cur.f64_or("speed", 0.0) catch { _ => 0.0 }).to_f32() / 1048576.0
+    st.note = cur.str_or("note", "") catch { _ => "" }
+    st.error = cur.str_or("error", "") catch { _ => "" }
+    st.beat = cur.u64_or("beat", 0u64) catch { _ => 0u64 }
+    st
+}
+
+pub fn read_download_status(variant_id: str) -> DownloadStatus needs { std.sys.Env, std.sys.Fs } {
+    let path = download_status_path(variant_id)
+    if !(std.sys.Fs.exists(path.clone()) catch { _ => false }) { return DownloadStatus {} }
+    let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+    parse_download_status(raw)
+}
+
+pub fn variant_installed(variant_id: str) -> bool needs { std.sys.Fs } {
+    let files = download_files_for(variant_id)
+    if files.is_empty() { return false }
+    let dir = download_job_dir(variant_id)
+    for f in files {
+        if !(std.sys.Fs.exists("${dir}/${f.name}") catch { _ => false }) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn launch_shell(port: u16) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = "/bin/sh"
+    let script = "mkdir -p \"$$HOME/.apsis/logs\" && if [ ! -x /home/reobscura/apsis/shell/bin/apsis-shell ]; then echo 'apsis-shell binary not found' >&2; exit 1; fi && nohup /home/reobscura/apsis/shell/bin/apsis-shell --workspace /home/reobscura/apsis --engine-url http://127.0.0.1:${port} gui --bind 127.0.0.1:8790 >> \"$$HOME/.apsis/logs/shell-launch.log\" 2>&1 < /dev/null &"
+    let c = std.sys.command(cmd)
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, script)
+    std.sys.Process.run(c) catch { _ => return .Err("could not launch Apsis Shell") }
+    .Ok(())
+}
+
+priv fn scan_installed() -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let vars: Vec<str> = []
+    let drs: Vec<str> = []
+    let v_ids = ["sc117-gsq-iq3_s", "sc117-ud-iq4_xs"]
+    for vid in v_ids {
+        if variant_installed(vid) {
+            vars.push(vid.clone())
+        }
+    }
+    let d_ids = ["turbo-universal", "turbo-dari", "turbo", "turbo-inco"]
+    for did in d_ids {
+        let p = "${QWEN4_DIR}/${did}/model.safetensors"
+        if (std.sys.Fs.exists(p) catch { _ => false }) {
+            drs.push(did.clone())
+        }
+    }
+    (move vars, move drs)
+}
+
+// ---------- Background worker: hardware probe ----------
+priv struct ProbeArg { pub tx: std.sync.Sink<BgEvent> }
+
+priv fn probe_worker(move arg: ProbeArg) needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command(ENGINE_BIN)
+    std.sys.arg(mut cmd, "probe")
+    let out = std.sys.Process.run(cmd) catch {
+        _ => {
+            let _ = arg.tx.send(.ProbeErr { msg: "probe failed" })
+            arg.tx.release()
+            return
+        }
+    }
+    let hw = parse_probe_json(out.stdout)
+    let (dt, df) = read_disk_gb()
+    hw.disk_total_gb = dt
+    hw.disk_free_gb = df
+    let (vars, drs) = scan_installed()
+    let _ = arg.tx.send(.ProbeDone { hw: move hw, installed_variants: move vars, installed_drafters: move drs })
+    arg.tx.release()
+}
+
+pub fn reap_threads(mut list: Vec<std.sys.Thread<()>>) {
+    let keep = Vec.new_linear<std.sys.Thread<()>>()
+    loop {
+        let t = list.pop_linear() catch { _ => break }
+        if t.is_finished() {
+            t.join()
+        } else {
+            keep.push_linear(move t)
+        }
+    }
+    loop {
+        let t = keep.pop_linear() catch { _ => break }
+        list.push_linear(move t)
+    }
+    Vec.drain_with<std.sys.Thread<()>>(move keep, |move th: std.sys.Thread<()>| { th.join() })
+}
+
+pub fn join_all_threads(move list: Vec<std.sys.Thread<()>>) {
+    list.drain_with { move th => th.join() }
+}
+
+pub fn spawn_probe(tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Threads, std.sys.Process, std.sys.Fs } {
+    let arg = ProbeArg { tx: tx.share() }
+    match std.sys.Thread.spawn(move arg, probe_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+// ---------- Loopback HTTP/1.1 helpers (no Origin, no Sec-Fetch-Site) ----------
+priv fn split_http_body(resp: str) -> str {
+    let idx = resp.find("\r\n\r\n") catch { _ => return "" }
+    let start = idx + 4u64
+    if start >= resp.len() { return "" }
+    resp[start..resp.len()]
+}
+
+priv fn http_exchange(port: u16, req_str: str) -> Result<str, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 600_000_000i64 })) catch {
+        _ => return .Err("offline")
+    }
+    defer { std.sys.Net.close(move fd) catch { _ => () } }
+    std.sys.Net.send(fd, req_str) catch {
+        _ => return .Err("send failed")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64) catch { _ => break }
+        if got == 0u64 { break }
+        if buf.len() > 262144u64 { break }
+    }
+    let text = buf.to_str() catch { _ => return .Err("bad utf8") }
+    .Ok(text)
+}
+
+priv struct StatsArg { pub port: u16, pub tx: std.sync.Sink<BgEvent> }
+
+priv fn stats_worker(move arg: StatsArg) needs { std.sys.Net } {
+    let req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nConnection: close\r\n\r\n"
+    match http_exchange(arg.port, req) {
+        .Ok(raw) => {
+            let body = split_http_body(raw)
+            let st = parse_stats_json(body)
+            if st.connected {
+                let _ = arg.tx.send(.StatsOk { stats: move st })
+            } else {
+                let _ = arg.tx.send(.StatsDown)
+            }
+        }
+        .Err(_) => {
+            let _ = arg.tx.send(.StatsDown)
+        }
+    }
+    arg.tx.release()
+}
+
+pub fn spawn_poll_stats(port: u16, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Threads, std.sys.Net } {
+    let arg = StatsArg { port: port, tx: tx.share() }
+    match std.sys.Thread.spawn(move arg, stats_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+priv struct PostArg { pub port: u16, pub path: str, pub tx: std.sync.Sink<BgEvent> }
+
+priv fn post_action_worker(move arg: PostArg) needs { std.sys.Net } {
+    let body = "{}"
+    let req = "POST ${arg.path} HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    match http_exchange(arg.port, req) {
+        .Ok(raw) => {
+            let b = split_http_body(raw)
+            if raw.contains(" 200 ") || raw.contains(" 409 ") {
+                let _ = arg.tx.send(.EngineLog { line: "[console] ${arg.path} -> ${b}" })
+            } else {
+                let _ = arg.tx.send(.ActionErr { msg: "${arg.path}: ${b}" })
+            }
+        }
+        .Err(e) => {
+            let _ = arg.tx.send(.ActionErr { msg: "${arg.path}: ${e}" })
+        }
+    }
+    arg.tx.release()
+}
+
+pub fn spawn_model_action(port: u16, load: bool, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Threads, std.sys.Net } {
+    let path = if load { "/v1/model/load" } else { "/v1/model/unload" }
+    let arg = PostArg { port: port, path: path, tx: tx.share() }
+    match std.sys.Thread.spawn(move arg, post_action_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+// ---------- Streaming SSE chat worker ----------
+priv struct StreamArg {
+    pub port: u16
+    pub body: str
+    pub cancel: std.sync.Shared<std.sync.Mutex<bool>>
+    pub tx: std.sync.Sink<BgEvent>
+}
+
+priv fn is_cancelled(c: view std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(c, { flag => flag })
+}
+
+priv fn stream_worker(move arg: StreamArg) needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(arg.port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })) catch {
+        _ => {
+            let _ = arg.tx.send(.ChatErr { msg: "Could not connect to 127.0.0.1:${arg.port}" })
+            arg.cancel.release_mutex()
+            arg.tx.release()
+            return
+        }
+    }
+    let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nContent-Type: application/json\r\nContent-Length: ${arg.body.len()}\r\nConnection: close\r\n\r\n${arg.body}"
+    std.sys.Net.send(fd, req) catch {
+        _ => {
+            std.sys.Net.close(move fd) catch { _ => () }
+            let _ = arg.tx.send(.ChatErr { msg: "Request send failed" })
+            arg.cancel.release_mutex()
+            arg.tx.release()
+            return
+        }
+    }
+
+    let acc = std.bytes.Bytes.with_capacity(4096u64)
+    let pending = ""
+    let headers_done = false
+    let done_sent = false
+    let err_sent = false
+
+    loop {
+        if is_cancelled(arg.cancel) {
+            break
+        }
+        acc.clear()
+        let got = std.sys.Net.recv_upto(fd, mut acc, 2048u64) catch { _ => break }
+        if got == 0u64 { break }
+        let chunk = acc.to_str() catch { _ => continue }
+        pending.push(chunk)
+
+        if !headers_done {
+            let h_end = pending.find("\r\n\r\n") catch { _ => continue }
+            let head = pending[0u64..h_end].clone()
+            let rest = pending[h_end + 4u64..pending.len()].clone()
+            pending = rest
+            headers_done = true
+            if !head.contains(" 200 ") {
+                let _ = arg.tx.send(.ChatErr { msg: "HTTP error: ${head}" })
+                err_sent = true
+                break
+            }
+        }
+
+        loop {
+            let nl = pending.find("\n") catch { _ => break }
+            let line = pending[0u64..nl].clone()
+            let rest = pending[nl + 1u64..pending.len()].clone()
+            pending = rest
+            let (dt, dr, is_done) = parse_sse_line(line)
+            if !dt.is_empty() || !dr.is_empty() {
+                let _ = arg.tx.send(.ChatDelta { text: dt, reasoning: dr })
+            }
+            if is_done {
+                done_sent = true
+                break
+            }
+        }
+        if done_sent { break }
+    }
+
+    std.sys.Net.close(move fd) catch { _ => () }
+
+    if !err_sent {
+        let sreq = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:${arg.port}\r\nConnection: close\r\n\r\n"
+        let ts: f32 = 0.0
+        let ttft: f32 = 0.0
+        let toks: u64 = 0u64
+        let hr: f32 = 0.0
+        if http_exchange(arg.port, sreq) is .Ok(sraw) {
+            let sb = split_http_body(sraw)
+            let cur = std.json.Cursor.new(sb)
+            if (cur.opt_field("last") catch { _ => .None }) is .Some(last) {
+                ts = (last.f64_or("tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+                ttft = (last.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
+                toks = last.u64_or("tokens", 0u64) catch { _ => 0u64 }
+                hr = (last.f64_or("hit_rate", 0.0) catch { _ => 0.0 }).to_f32()
+            }
+        }
+        let _ = arg.tx.send(.ChatDone { tok_s: ts, ttft_ms: ttft, tokens: toks, hit_rate: hr })
+    }
+    arg.cancel.release_mutex()
+    arg.tx.release()
+}
+
+pub fn spawn_chat_stream(port: u16, move body: str, cancel: view std.sync.Shared<std.sync.Mutex<bool>>, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Threads, std.sys.Net } {
+    let arg = StreamArg {
+        port: port
+        body: body
+        cancel: cancel.share()
+        tx: tx.share()
+    }
+    match std.sys.Thread.spawn(move arg, stream_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => {
+            e.arg.cancel.release_mutex()
+            e.arg.tx.release()
+        }
+    }
+}
+
+// ---------- Engine process manager ----------
+priv struct EngineArg {
+    pub shell_cmd: str
+    pub tx: std.sync.Sink<BgEvent>
+}
+
+priv fn build_engine_shell_cmd(variant_id: str, profile: ProfileKind, drafter: DrafterKind, port: u16) -> str {
+    // Respect presence-only env vars (LMX_NOTURBO, LMX_ZS_BAR, LMX_KV_HOST): NEVER pass =0!
+    let eff_profile: ProfileKind = match drafter {
+        .Mtp => profile
+        .Off => profile
+        _ => ProfileKind.Safe512k
+    }
+    let env_prefix = "LMX_MODELS=${MODELS_DIR}"
+    match drafter {
+        .Mtp => {
+            if eff_profile is .Safe512k {
+                env_prefix.push(" LMX_MTP_API=1 LMX_NOTURBO=1")
+            }
+        }
+        .Off => {
+            env_prefix.push(" LMX_MTP_API=0 LMX_NOTURBO=1")
+        }
+        _ => {
+            let dd = drafter_dir(drafter)
+            env_prefix.push(" LMX_MTP_API=0 LMX_DRAFTER=${dd}")
+        }
+    }
+    let prof_s = profile_cli(eff_profile)
+    "${env_prefix} exec ${ENGINE_BIN} api --port ${port} --model qwen4-35b-a3b --variant ${variant_id} --profile ${prof_s} --idle-mins 0 2>&1"
+}
+
+priv fn engine_worker(move arg: EngineArg) needs { std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let b0 = std.bytes.Bytes.new(); b0.push_str("/bin/sh"); argv.push(move b0)
+    let b1 = std.bytes.Bytes.new(); b1.push_str("-c"); argv.push(move b1)
+    let b2 = std.bytes.Bytes.new(); b2.push_str(arg.shell_cmd); argv.push(move b2)
+    let raw = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: true
+        reset_sigpipe: false
+    }
+    let child = std.sys.spawn_stdout_raw(raw, opts) catch {
+        e => {
+            let _ = arg.tx.send(.ActionErr { msg: "spawn failed: ${e}" })
+            let _ = arg.tx.send(.EngineExited { code: -1i32 })
+            arg.tx.release()
+            return
+        }
+    }
+    let pid = child.pid().to_i32()
+    let _ = arg.tx.send(.EngineStarted { pid: pid })
+
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let pending = ""
+    loop {
+        buf.clear()
+        let got = child.read_some(mut buf) catch { _ => break }
+        if got == 0u64 { break }
+        let chunk = buf.to_str() catch { _ => continue }
+        pending.push(chunk)
+        loop {
+            let nl = pending.find("\n") catch { _ => break }
+            let line = pending[0u64..nl].trim().clone()
+            let rest = pending[nl + 1u64..pending.len()].clone()
+            pending = rest
+            if !line.is_empty() {
+                let _ = arg.tx.send(.EngineLog { line: line })
+            }
+        }
+    }
+    if !pending.trim().is_empty() {
+        let _ = arg.tx.send(.EngineLog { line: pending.trim() })
+    }
+    let exit_st = child.close() catch {
+        _ => {
+            let _ = arg.tx.send(.EngineExited { code: -1i32 })
+            arg.tx.release()
+            return
+        }
+    }
+    let code = match exit_st {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1i32
+    }
+    let _ = arg.tx.send(.EngineExited { code: code })
+    arg.tx.release()
+}
+
+pub fn spawn_engine(variant_id: str, profile: ProfileKind, drafter: DrafterKind, port: u16, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Threads, std.sys.Process } {
+    let sc = build_engine_shell_cmd(variant_id, profile, drafter, port)
+    let arg = EngineArg { shell_cmd: sc, tx: tx.share() }
+    match std.sys.Thread.spawn(move arg, engine_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(e) => e.arg.tx.release()
+    }
+}
+
+pub fn kill_engine_pid(pid: i32) needs { std.sys.Process } {
+    if pid <= 0i32 { return }
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-TERM")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-${pid}")
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+pub fn copy_clipboard(text: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    let escaped = text.replace("'", "'\"'\"'")
+    std.sys.arg(mut cmd, "if command -v wl-copy >/dev/null 2>&1; then printf '%s' '${escaped}' | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf '%s' '${escaped}' | xclip -selection clipboard; fi")
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}

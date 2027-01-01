@@ -1,0 +1,575 @@
+// Apsis Forge — Screen 2: Model (ultra-pure chat theater + golden-ratio benchmark picker).
+namespace apsis_forge
+
+priv fn filter_tab(mut v: ui.View<Msg>, key: str, label: str, f: ModelFilter, active: bool) {
+    let ht = hover_spring(mut v, key)
+    let tx_st = v.style(ui.Style {
+        color: .Some(mix_color(if active { c_ink() } else { c_mute() }, c_ink(), ht))
+        font: ui.Font.sized(12.0, if active { F_SANS_SEMI } else { F_SANS })
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(if active { c_teal() } else { mix_color(ui.Color.clear(), c_hairline(), ht) }) })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        v.on_click(.SetModelFilter(f))
+        v.text("t", label, tx_st)
+        v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: 1.5 }, style: bar_st })
+    }
+}
+
+priv fn tune_tab_d(mut v: ui.View<Msg>, key: str, label: str, kind: DrafterKind, active: bool) {
+    let ht = hover_spring(mut v, key)
+    let tx_st = v.style(ui.Style {
+        color: .Some(mix_color(if active { c_ink() } else { c_mute() }, c_ink(), ht))
+        font: ui.Font.sized(12.0, if active { F_SANS_SEMI } else { F_SANS })
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(if active { c_teal() } else { mix_color(ui.Color.clear(), c_hairline(), ht) }) })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        v.on_click(.SelectDrafter(kind))
+        v.text("t", label, tx_st)
+        v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: 1.5 }, style: bar_st })
+    }
+}
+
+priv fn tune_tab_p(mut v: ui.View<Msg>, key: str, label: str, p: ProfileKind, active: bool) {
+    let ht = hover_spring(mut v, key)
+    let tx_st = v.style(ui.Style {
+        color: .Some(mix_color(if active { c_ink() } else { c_mute() }, c_ink(), ht))
+        font: ui.Font.sized(12.0, if active { F_SANS_SEMI } else { F_SANS })
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(if active { c_teal() } else { mix_color(ui.Color.clear(), c_hairline(), ht) }) })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        v.on_click(.SelectProfile(p))
+        v.text("t", label, tx_st)
+        v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: 1.5 }, style: bar_st })
+    }
+}
+
+priv fn sort_label(sr: ModelSort) -> str {
+    match sr {
+        .Speed => "Speed ▾"
+        .Quality => "Quality ▾"
+        .Size => "Size ▾"
+    }
+}
+
+priv fn bench_stat_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    lbl: str,
+    val_txt: str,
+    delta: i64,
+    show_delta: bool,
+    alpha: f32,
+) {
+    let a = clamp_f32(alpha, 0.0, 1.0)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Baseline, justify: .SpaceBetween }) { mut v =>
+        v.text("l", lbl, st_text(mut v, c_mute().with_alpha(a), 13.0, F_SANS))
+        v.row("r", ui.Box { w: .Hug, align: .Baseline, gap: 10.0 }) { mut v =>
+            if show_delta && delta != 0i64 {
+                let pos = delta > 0i64
+                let abs_d = if pos { delta.to_u64() } else { (-delta).to_u64() }
+                let d_txt = if pos { "+${abs_d}" } else { "−${abs_d}" }
+                let d_col = (if pos { c_teal() } else { c_amber() }).with_alpha(a)
+                v.text("d", d_txt, st_text(mut v, d_col, 12.0, F_SANS_SEMI))
+            }
+            v.text("v", val_txt, st_light(mut v, c_ink().with_alpha(a), 22.0))
+        }
+    }
+}
+
+// Ultra-pure Screen 2 Chat Theater:
+//   Top left:  model name + sleek picker trigger badge `▾`
+//   Top right: `≈55 tok/s` only
+//   Center:    undulating silk filament (zero running dots) + open conversation
+//   Bottom:    empty left when optimal (real warning/download only) + `Continue` right
+pub fn draw_theater_layer(
+    s: State,
+    total_w: f32,
+    total_h: f32,
+    alpha: f32,
+    dy: f32,
+    draw_fil: bool,
+    mut v: ui.View<Msg>,
+) {
+    let a = clamp_f32(alpha, 0.0, 1.0)
+    let cur_v = s.variants[s.selected_variant]
+    let est = estimate(s.hw, cur_v, s.profile, s.drafter)
+    let use_spec = !(s.drafter is .Off)
+    let compact = total_h < 680.0
+
+    let hero_w = clamp_f32((total_w * INV_PHI).floor(), 680.0, 800.0)
+    let pad_x = clamp_f32(((total_w - hero_w) * 0.5).floor(), GRID_M, 420.0)
+    let pad_top: f32 = clamp_f32((if compact { 34.0 } else { 54.0 }) + dy, 8.0, 120.0)
+    let pad_bot: f32 = if compact { 28.0 } else { 42.0 }
+
+    let anim_tok = v.spring("mod.tok", est.tok_252k, motion.SETTLE)
+
+    let sample = sim_sample_text()
+    let slen = sample.len()
+    let shown_raw = if s.sim_chars > slen { slen } else { s.sim_chars }
+    let safe_shown = sample.floor_char_boundary(shown_raw)
+    let typing = shown_raw < slen && s.sim_playing
+    let shown_txt = if typing { "${sample[0u64..safe_shown]}▍" } else { sample[0u64..safe_shown].clone() }
+
+    // Only surface critical real status bottom-left (silence when optimal!)
+    let (status_txt, status_is_warn, status_is_err) = if cur_v.dl_active {
+        let sp = if cur_v.dl_speed_mbs > 0.01 { " · ${fmt1(cur_v.dl_speed_mbs)} MB/s" } else { "" }
+        ("Downloading · ${fmt0(cur_v.dl_progress * 100.0)}%${sp}", false, false)
+    } else if cur_v.dl_paused {
+        ("Download paused · ${fmt0(cur_v.dl_progress * 100.0)}%", true, false)
+    } else if !cur_v.dl_error.is_empty() {
+        ("Download failed — retry", false, true)
+    } else if !cur_v.installed && s.hw.disk_free_gb < cur_v.size_gb + 2.0 {
+        ("Not enough disk space", false, true)
+    } else if !est.fits {
+        ("Not enough memory — will be slower", true, false)
+    } else {
+        ("", false, false)
+    }
+
+    v.col("theater_root", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: total_h }
+        pad: ui.Insets { left: pad_x, top: pad_top, right: pad_x, bottom: pad_bot }
+        gap: 0.0
+    }) { mut v =>
+        v.row("th_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let mp_h = if a > 0.5 { hover_spring(mut v, "mod_pick") } else { 0.0 }
+            v.row("mod_pick", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if a > 0.5 { v.on_click(.TogglePicker) }
+                v.text("nm", cur_v.title, st_light(mut v, mix_color(c_ink(), c_teal(), mp_h * 0.25).with_alpha(a), if compact { 22.0 } else { 26.0 }))
+                let badge_st = v.style(ui.Style {
+                    radius: R_CTRL
+                    bg: .Some(c_teal().with_alpha(0.14 * mp_h * a))
+                    border: .Some(mix_color(c_ink().with_alpha(0.18 * a), c_teal().with_alpha(a), mp_h))
+                    border_w: 1.0
+                })
+                v.row("chev", ui.Box { style: badge_st, w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("c", "▾", st_text(mut v, mix_color(c_mute(), c_teal(), mp_h).with_alpha(a), 12.0, F_SANS))
+                }
+            }
+
+            let sp_col = (if !est.fits || est.tok_252k < 35.0 { c_amber() } else if est.tok_252k >= 50.0 { c_teal() } else { c_ink() }).with_alpha(a)
+            v.text("tok", "≈${fmt0(anim_tok)} tok/s", st_light(mut v, sp_col, if compact { 20.0 } else { 24.0 }))
+        }
+
+        v.spacer("sp_fil", .Fixed { pt: 1.0 }, .Fixed { pt: 12.0 })
+        if draw_fil {
+            v.canvas("fil", ui.Size { w: hero_w, h: 14.0 }) { mut c, _ =>
+                c.alpha = a
+                paint_chat_filament(mut c, est.tok_252k, use_spec, s.sim_playing && a > 0.35)
+            }
+        } else {
+            v.spacer("fil_sp", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
+        }
+
+        v.spacer("sp_q", .Fixed { pt: 1.0 }, .Fixed { pt: if compact { 28.0 } else { 48.0 } })
+        let q_font = ui.Font { line_height: 23.0, ..ui.Font.sized(14.5, F_SANS) }
+        v.text_box("prompt", sim_prompt_text(), .Fixed { pt: hero_w }, .Hug, v.style(ui.Style { color: .Some(c_mute().with_alpha(a)), font: q_font }))
+
+        v.spacer("sp_a", .Fixed { pt: 1.0 }, .Fixed { pt: if compact { 22.0 } else { 32.0 } })
+        let ans_font = ui.Font { line_height: if compact { 25.0 } else { 31.0 }, ..ui.Font.sized(if compact { 16.0 } else { 18.5 }, F_SANS) }
+        v.text_box("answer", shown_txt, .Fixed { pt: hero_w }, .Hug, v.style(ui.Style { color: .Some(c_ink().with_alpha(a)), font: ans_font }))
+
+        v.space()
+
+        v.row("bot_bar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 20.0 }) { mut v =>
+            if status_txt.is_empty() {
+                v.spacer("bot_empty", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+            } else {
+                let st_col = (if status_is_err { c_err() } else if status_is_warn { c_amber() } else { c_mute() }).with_alpha(a)
+                v.text("st", status_txt, st_text(mut v, st_col, 12.5, F_SANS))
+            }
+
+            v.row("bot_rhs", ui.Box { w: .Hug, align: .Center, gap: 18.0 }) { mut v =>
+                let is_inst = cur_v.installed
+                let is_dl = cur_v.dl_active
+                let is_pa = cur_v.dl_paused
+                if !is_inst {
+                    let sk_h = if a > 0.5 { hover_spring(mut v, "skip_dl") } else { 0.0 }
+                    v.row("skip_dl", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                        if a > 0.5 { v.on_click(.ApplyAndStart) }
+                        v.text("t", "continue anyway", st_text(mut v, mix_color(c_muted(), c_ink(), sk_h).with_alpha(a), 12.0, F_SANS))
+                    }
+                }
+
+                let cta_w: f32 = if is_inst { 164.0 } else { 196.0 }
+                let cta_border = if is_inst { c_teal() } else if is_dl { c_teal().with_alpha(0.80) } else { c_amber() }
+                let cta_hover = if is_inst || is_dl { c_teal() } else { c_amber() }
+                let cta_txt = if is_inst {
+                    "Continue"
+                } else if is_dl {
+                    "Pause · ${fmt0(cur_v.dl_progress * 100.0)}%"
+                } else if is_pa {
+                    "Resume · ${fmt0(cur_v.dl_progress * 100.0)}%"
+                } else {
+                    "Download · ${fmt0(cur_v.size_gb)} GB"
+                }
+                let go_h = if a > 0.5 { hover_spring(mut v, "cta_wrap") } else { 0.0 }
+                let go_st = v.style(ui.Style {
+                    radius: R_CTRL
+                    bg: .Some(mix_color(ui.Color.clear(), cta_hover, go_h).with_alpha(go_h * a))
+                    border: .Some(mix_color(cta_border, cta_hover, go_h).with_alpha(a))
+                    border_w: 1.0
+                })
+                let go_tx = v.style(ui.Style {
+                    color: .Some(mix_color(c_ink(), c_void(), go_h).with_alpha(a))
+                    font: ui.Font.sized(13.0, F_SANS)
+                })
+                v.stack("cta_wrap", ui.Box { w: .Fixed { pt: cta_w }, h: .Fixed { pt: 44.0 } }) { mut v =>
+                    v.row("go", ui.Box { style: go_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        if a > 0.5 {
+                            if is_inst {
+                                v.on_click(.ApplyAndStart)
+                            } else {
+                                v.on_click(.ToggleDownload(s.selected_variant))
+                            }
+                        }
+                        v.text("t", cta_txt, go_tx)
+                    }
+                    if is_dl || is_pa {
+                        v.col("cta_dl", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+                            v.canvas("cdl", ui.Size { w: cta_w - 4.0, h: 2.0 }) { mut c, _ =>
+                                paint_dl_hairline(mut c, cur_v.dl_progress, is_pa)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Completely redesigned Golden Split Optical Benchmark Picker:
+//   Left 38.2%: clean scrollable model list with hover-to-inspect
+//   Right 61.8%: 5-axis spring-morphing pentagon benchmark radar + comparison deltas
+pub fn draw_picker_layer(s: State, total_w: f32, total_h: f32, alpha: f32, dy: f32, mut v: ui.View<Msg>) {
+    let a = clamp_f32(alpha, 0.0, 1.0)
+    let compact = total_h < 680.0
+    let left_w = clamp_f32((total_w * INV_PHI2).floor(), 360.0, 456.0)
+    let right_w = clamp_f32(total_w - left_w - 1.0, 500.0, 1400.0)
+    let indices = filtered_sorted_variants(s)
+
+    let rule_st = v.style(ui.Style { bg: .Some(c_ink().with_alpha(0.085 * a)) })
+    let ind_st = v.style(ui.Style { bg: .Some(c_teal().with_alpha(a)) })
+
+    // Live hover-to-inspect: read currently hovered model row ID or default to selected_variant.
+    let insp_ix = s.selected_variant
+    let cur_hov = v.hovered()
+    // Build stable prefix ID matching pk_scroll -> pk_list -> pr{ix} -> hit
+    // Note: checking hover inside draw_picker uses per-row hover_spring below for visuals,
+    // and we track selected_variant as the inspected model (zero stale cross-scope ID mismatch).
+    let _ = cur_hov
+    let insp_v = s.variants[insp_ix]
+    let ref_ix: u64 = 0u64
+    let ref_v = s.variants[ref_ix]
+    let insp_eff_d = if !variant_supports_turbo(insp_v) && !(s.drafter is .Mtp) && !(s.drafter is .Off) { DrafterKind.Mtp } else { s.drafter }
+    let insp_est = estimate(s.hw, insp_v, s.profile, insp_eff_d)
+    let ref_est = estimate(s.hw, ref_v, s.profile, s.drafter)
+    let insp_tight = !insp_est.fits || s.hw.ram_total_gb + 0.5 < insp_v.ram_need_gb
+    let show_delta = insp_ix != ref_ix
+
+    // Spring-morphing 5-axis radar coordinates (Code, Logic, Math, Lang, Speed)
+    let t_code = clamp_f32((insp_v.bench_code.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let t_logic = clamp_f32((insp_v.bench_logic.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let t_math = clamp_f32((insp_v.bench_math.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let t_lang = clamp_f32((insp_v.bench_lang.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let t_spd = clamp_f32(insp_est.tok_252k / 90.0, 0.15, 1.0)
+
+    let rv0 = v.spring("rad.0", t_code, motion.REFLOW)
+    let rv1 = v.spring("rad.1", t_logic, motion.REFLOW)
+    let rv2 = v.spring("rad.2", t_math, motion.REFLOW)
+    let rv3 = v.spring("rad.3", t_lang, motion.REFLOW)
+    let rv4 = v.spring("rad.4", t_spd, motion.REFLOW)
+
+    let rf0 = clamp_f32((ref_v.bench_code.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let rf1 = clamp_f32((ref_v.bench_logic.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let rf2 = clamp_f32((ref_v.bench_math.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let rf3 = clamp_f32((ref_v.bench_lang.to_f32() - 55.0) / 45.0, 0.15, 1.0)
+    let rf4 = clamp_f32(ref_est.tok_252k / 90.0, 0.15, 1.0)
+
+    // Real distribution estimate for the inspected model
+    let m_gb = clamp_f32(insp_v.size_gb, 1.0, 120.0)
+    let gpu_cap = clamp_f32(s.hw.gpu_usable_gb - 0.12, 0.5, m_gb)
+    let gpu_used = if gpu_cap < m_gb { gpu_cap } else { m_gb }
+    let ram_used = clamp_f32(m_gb - gpu_used, 0.0, m_gb)
+
+    v.row("picker_root", ui.Box { w: .Fill, h: .Fixed { pt: total_h }, gap: 0.0 }) { mut v =>
+        // ═══ LEFT 38.2%: CLEAN SCROLLABLE MODEL LIST ═══
+        v.col("pk_left", ui.Box {
+            w: .Fixed { pt: left_w }
+            h: .Fill
+            pad: ui.Insets { left: GRID_M, top: clamp_f32(28.0 + dy, 8.0, 60.0), right: 24.0, bottom: 24.0 }
+            gap: 0.0
+        }) { mut v =>
+            v.row("filters_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("filters", ui.Box { w: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                    filter_tab(mut v, "f0", "All", .All, s.model_filter is .All)
+                    filter_tab(mut v, "f1", "On disk", .Installed, s.model_filter is .Installed)
+                    filter_tab(mut v, "f2", "Fits", .Fits, s.model_filter is .Fits)
+                }
+                let so_h = if a > 0.5 { hover_spring(mut v, "sort_cyc") } else { 0.0 }
+                v.row("sort_cyc", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    if a > 0.5 { v.on_click(.CycleModelSort) }
+                    v.text("t", sort_label(s.model_sort), st_text(mut v, mix_color(c_mute(), c_ink(), so_h).with_alpha(a), 11.5, F_SANS))
+                }
+            }
+
+            v.spacer("sp_l", .Fixed { pt: 1.0 }, .Fixed { pt: 18.0 })
+
+            v.scroll("pk_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("pk_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    if indices.is_empty() {
+                        v.col("empty", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, align: .Center, justify: .Center }) { mut v =>
+                            v.text("e", "No models match this filter", st_text(mut v, c_mute().with_alpha(a), 13.0, F_SANS))
+                        }
+                    } else {
+                        for k in 0..indices.len() {
+                            let ix = indices[k]
+                            let sp = s.variants[ix]
+                            let selected = ix == s.selected_variant
+                            let eff_d = if !variant_supports_turbo(sp) && !(s.drafter is .Mtp) && !(s.drafter is .Off) { DrafterKind.Mtp } else { s.drafter }
+                            let sp_est = estimate(s.hw, sp, s.profile, eff_d)
+                            let tight = !sp_est.fits || s.hw.ram_total_gb + 0.5 < sp.ram_need_gb
+                            let rh = if a > 0.5 { hover_spring(mut v, "pr${ix}") } else { 0.0 }
+                            let bg0 = if selected { c_ink().with_alpha(0.036 * a) } else { ui.Color.clear() }
+                            let bg1 = if selected { c_ink().with_alpha(0.055 * a) } else { c_ink().with_alpha(0.028 * a) }
+                            let row_st = v.style(ui.Style { bg: .Some(mix_color(bg0, bg1, rh)), radius: R_CTRL })
+
+                            v.stack("pr${ix}", ui.Box { w: .Fill, h: .Fixed { pt: if compact { 56.0 } else { 62.0 } }, style: row_st }) { mut v =>
+                                if selected {
+                                    v.row("sel_l", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, align: .Center }) { mut v =>
+                                        v.rect("sb", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 34.0 }, style: ind_st })
+                                    }
+                                }
+                                v.row("hit", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    align: .Center
+                                    justify: .SpaceBetween
+                                    pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 0.0 }
+                                }) { mut v =>
+                                    if a > 0.5 { v.on_click(.SelectVariant(ix)) }
+                                    v.col("nm_c", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                        let tc = mix_color(if selected { c_ink() } else if sp.installed { c_sec() } else { c_mute() }, c_ink(), rh).with_alpha(a)
+                                        v.text("nm", sp.title, st_text(mut v, tc, 14.5, if selected { F_SANS_SEMI } else { F_SANS }))
+                                        let sub_txt = if sp.dl_active {
+                                            "${sp.human_tag} · ${fmt0(sp.dl_progress * 100.0)}%"
+                                        } else if sp.dl_paused {
+                                            "${sp.human_tag} · paused"
+                                        } else if !sp.dl_error.is_empty() {
+                                            "${sp.human_tag} · download failed"
+                                        } else if tight {
+                                            "${sp.human_tag} · low memory"
+                                        } else if sp.recommended {
+                                            "${sp.human_tag} · recommended"
+                                        } else {
+                                            sp.human_tag.clone()
+                                        }
+                                        let sub_c = (if sp.dl_active { c_teal() } else if tight || sp.dl_paused { c_amber() } else if sp.recommended { c_teal().with_alpha(0.90) } else { c_muted() }).with_alpha(a)
+                                        v.text("sb", sub_txt, st_text(mut v, sub_c, 11.0, F_SANS))
+                                    }
+                                    v.col("rt_c", ui.Box { w: .Hug, align: .End, gap: 2.0 }) { mut v =>
+                                        let sp_c = (if tight { c_amber() } else if selected { c_teal() } else { c_sec() }).with_alpha(a)
+                                        v.text("tk", "≈${fmt0(sp_est.tok_252k)} tok/s", st_light(mut v, sp_c, 15.0))
+                                        let sz_txt = if sp.installed { "${fmt0(sp.size_gb)} GB · installed" } else { "${fmt0(sp.size_gb)} GB" }
+                                        v.text("sz", sz_txt, st_text(mut v, c_muted().with_alpha(a), 10.5, F_SANS))
+                                    }
+                                }
+                                if sp.dl_active || sp.dl_paused {
+                                    v.col("dl_r", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 1.0 } }) { mut v =>
+                                        v.canvas("dl_b", ui.Size { w: left_w - GRID_M - 50.0, h: 2.0 }) { mut c, _ =>
+                                            paint_dl_hairline(mut c, sp.dl_progress, sp.dl_paused)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        v.rect("pk_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+
+        // ═══ RIGHT 61.8%: LIVE OPTICAL BENCHMARK INSPECTOR ═══
+        v.col("pk_right", ui.Box {
+            w: .Fixed { pt: right_w }
+            h: .Fill
+            pad: ui.Insets { left: GRID_M, top: clamp_f32(34.0 + dy, 10.0, 72.0), right: GRID_M, bottom: 32.0 }
+            gap: 0.0
+        }) { mut v =>
+            // Header: inspected model title + close
+            v.row("in_hd", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween }) { mut v =>
+                v.col("t_grp", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("ti", insp_v.title, st_light(mut v, c_ink().with_alpha(a), if compact { 28.0 } else { 34.0 }))
+                    let fit_lbl = if insp_tight { "low memory" } else if insp_v.recommended { "recommended for your PC" } else if insp_v.installed { "installed on disk" } else { "fits your PC" }
+                    let fit_col = (if insp_tight { c_amber() } else if insp_v.recommended { c_teal() } else { c_mute() }).with_alpha(a)
+                    v.text("su", "${insp_v.human_tag} · ${fmt0(insp_v.size_gb)} GB · ${fit_lbl}", st_text(mut v, fit_col, 12.5, F_SANS))
+                }
+                let cl_h = if a > 0.5 { hover_spring(mut v, "close_pk") } else { 0.0 }
+                v.row("close_pk", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    if a > 0.5 { v.on_click(.ClosePicker) }
+                    v.text("t", "Close", st_text(mut v, mix_color(c_mute(), c_ink(), cl_h).with_alpha(a), 12.5, F_SANS))
+                }
+            }
+
+            v.space()
+
+            // Centerpiece: 5-axis Optical Benchmark Pentagon Radar + Crisp Score Ledger
+            let rad_sz: f32 = if compact { 210.0 } else { 268.0 }
+            v.row("center", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 36.0 }) { mut v =>
+                v.stack("rad_wrap", ui.Box { w: .Fixed { pt: rad_sz + 88.0 }, h: .Fixed { pt: rad_sz + 52.0 } }) { mut v =>
+                    v.row("rad_cv_w", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.canvas("rad", ui.Size { w: rad_sz, h: rad_sz }) { mut c, _ =>
+                            c.alpha = a
+                            paint_benchmark_radar(mut c, rv0, rv1, rv2, rv3, rv4, rf0, rf1, rf2, rf3, rf4, insp_tight)
+                        }
+                    }
+                    // 5 clean axis labels positioned around the pentagon
+                    let lbl_st = st_text(mut v, c_mute().with_alpha(a), 11.5, F_SANS)
+                    v.row("ax0", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.text("t", "Code", lbl_st)
+                    }
+                    v.row("ax1", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { left: 0.0, top: rad_sz * 0.37, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.text("t", "Logic", lbl_st)
+                    }
+                    v.row("ax4", ui.Box { w: .Fill, h: .Hug, justify: .Start, pad: ui.Insets { left: 0.0, top: rad_sz * 0.37, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.text("t", "Speed", lbl_st)
+                    }
+                    v.row("ax2", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 8.0 } }) { mut v =>
+                        v.text("t", "Math", lbl_st)
+                    }
+                    v.row("ax3", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 42.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                        v.text("t", "Language", lbl_st)
+                    }
+                }
+
+                v.col("scores", ui.Box { w: .Fill, h: .Hug, gap: if compact { 12.0 } else { 16.0 } }) { mut v =>
+                    bench_stat_row(mut v, "sc0", "Code", "${insp_v.bench_code}", insp_v.bench_code.to_i64() - ref_v.bench_code.to_i64(), show_delta, a)
+                    bench_stat_row(mut v, "sc1", "Logic", "${insp_v.bench_logic}", insp_v.bench_logic.to_i64() - ref_v.bench_logic.to_i64(), show_delta, a)
+                    bench_stat_row(mut v, "sc2", "Math", "${insp_v.bench_math}", insp_v.bench_math.to_i64() - ref_v.bench_math.to_i64(), show_delta, a)
+                    bench_stat_row(mut v, "sc3", "Language", "${insp_v.bench_lang}", insp_v.bench_lang.to_i64() - ref_v.bench_lang.to_i64(), show_delta, a)
+                    bench_stat_row(mut v, "sc4", "Speed", "≈${fmt0(insp_est.tok_252k)} tok/s", (insp_est.tok_252k + 0.5).to_i64() - (ref_est.tok_252k + 0.5).to_i64(), show_delta, a)
+                    v.spacer("sp_d", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+                    v.text("dist", "~${fmt1(gpu_used)} GB in VRAM · ~${fmt1(ram_used)} GB in RAM", st_text(mut v, c_whisper().with_alpha(a), 11.5, F_SANS))
+                    if show_delta {
+                        v.text("ref_n", "dashed — ${ref_v.title} (recommended)", st_text(mut v, c_whisper().with_alpha(a), 11.0, F_SANS))
+                    }
+                }
+            }
+
+            v.space()
+
+            // Clean bottom tuning & action bar
+            v.row("in_bot", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("tune", ui.Box { w: .Hug, align: .Center, gap: 24.0 }) { mut v =>
+                    v.row("t_dr", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("l", "Acceleration", st_text(mut v, c_whisper().with_alpha(a), 11.5, F_SANS))
+                        tune_tab_d(mut v, "td0", "Built-in", .Mtp, s.drafter is .Mtp)
+                        if variant_supports_turbo(insp_v) {
+                            tune_tab_d(mut v, "td1", "External", .TurboUniversal, !(s.drafter is .Mtp) && !(s.drafter is .Off))
+                        }
+                        tune_tab_d(mut v, "td2", "Off", .Off, s.drafter is .Off)
+                    }
+                    v.row("t_ctx", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("l", "Context", st_text(mut v, c_whisper().with_alpha(a), 11.5, F_SANS))
+                        tune_tab_p(mut v, "tp0", "256K", .Zs256k, !(s.profile is .Safe512k))
+                        tune_tab_p(mut v, "tp1", "512K", .Safe512k, s.profile is .Safe512k)
+                    }
+                }
+
+                v.row("pk_cta", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                    if !insp_v.installed {
+                        let dl_txt = if insp_v.dl_active {
+                            "Pause · ${fmt0(insp_v.dl_progress * 100.0)}%"
+                        } else if insp_v.dl_paused {
+                            "Resume · ${fmt0(insp_v.dl_progress * 100.0)}%"
+                        } else {
+                            "Download · ${fmt0(insp_v.size_gb)} GB"
+                        }
+                        let dl_h = if a > 0.5 { hover_spring(mut v, "dl_btn") } else { 0.0 }
+                        let dl_st = v.style(ui.Style {
+                            radius: R_CTRL
+                            bg: .Some(mix_color(ui.Color.clear(), c_amber(), dl_h).with_alpha(dl_h * a))
+                            border: .Some(c_amber().with_alpha(a))
+                            border_w: 1.0
+                            pad: ui.Insets.xy(16.0, 0.0)
+                        })
+                        let dl_tx = v.style(ui.Style {
+                            color: .Some(mix_color(c_ink(), c_void(), dl_h).with_alpha(a))
+                            font: ui.Font.sized(12.5, F_SANS)
+                        })
+                        v.row("dl_btn", ui.Box { style: dl_st, w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                            if a > 0.5 { v.on_click(.ToggleDownload(insp_ix)) }
+                            v.text("t", dl_txt, dl_tx)
+                        }
+                    }
+                    let ok_h = if a > 0.5 { hover_spring(mut v, "apply_btn") } else { 0.0 }
+                    let ok_st = v.style(ui.Style {
+                        radius: R_CTRL
+                        bg: .Some(mix_color(ui.Color.clear(), c_teal(), ok_h).with_alpha(ok_h * a))
+                        border: .Some(c_teal().with_alpha(a))
+                        border_w: 1.0
+                        pad: ui.Insets.xy(22.0, 0.0)
+                    })
+                    let ok_tx = v.style(ui.Style {
+                        color: .Some(mix_color(c_ink(), c_void(), ok_h).with_alpha(a))
+                        font: ui.Font.sized(13.0, F_SANS)
+                    })
+                    v.row("apply_btn", ui.Box { style: ok_st, w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                        if a > 0.5 { v.on_click(.ClosePicker) }
+                        v.text("t", "Select", ok_tx)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_model(s: State, total_w: f32, total_h: f32, mut v: ui.View<Msg>) {
+    draw_theater_layer(s, total_w, total_h, 1.0, 0.0, true, mut v)
+}
+
+priv fn smooth01(x: f32) -> f32 {
+    let t = clamp_f32(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// Seamless overlapping Screen 1 <-> Screen 2 crossfade morph (zero blank gap, continuous 96-strand glide).
+pub fn draw_sys_model_morph(s: State, total_w: f32, total_h: f32, morph_t_raw: f32, mut v: ui.View<Msg>) {
+    let morph_t = clamp_f32(morph_t_raw, 0.0, 1.0)
+    let snap = system_snapshot(s)
+    let side_w = system_rail_w(total_w)
+    let datum_h = clamp_f32((total_h * INV_PHI3).floor(), 152.0, 192.0)
+    let flow_h = clamp_f32(total_h - datum_h, 300.0, 1000.0)
+    let hero_w = clamp_f32((total_w * INV_PHI).floor(), 680.0, 800.0)
+    let hero_pad_x = clamp_f32(((total_w - hero_w) * 0.5).floor(), GRID_M, 420.0)
+    let hero_y: f32 = if total_h < 680.0 { 78.0 } else { 104.0 }
+
+    let dgpu_t: f32 = if snap.dgpu_on { 1.0 } else { 0.0 }
+    let weak_t: f32 = if snap.weak_on { 1.0 } else { 0.0 }
+    let err_t: f32 = if snap.is_err { 1.0 } else { 0.0 }
+    let spd: f32 = clamp_f32(snap.tok_s / 55.2, 0.25, 1.35)
+
+    // Smooth overlapping opacity envelopes so text NEVER vanishes leaving bare strands!
+    let sys_a = smooth01(1.0 - morph_t / 0.62)
+    let mod_a = smooth01((morph_t - 0.20) / 0.72)
+
+    v.stack("morph_root", ui.Box { w: .Fill, h: .Fixed { pt: total_h } }) { mut v =>
+        v.stack("morph_flow", ui.Box { w: .Fixed { pt: total_w }, h: .Fixed { pt: flow_h } }) { mut v =>
+            v.canvas("mf0", ui.Size { w: total_w, h: flow_h }) { mut c, _ =>
+                paint_flow_morph_layer(mut c, 0u64, dgpu_t, weak_t, err_t, s.scan_progress, spd, snap.frac_vram, snap.frac_ram, morph_t, side_w + 1.0, hero_pad_x, hero_pad_x + hero_w, hero_y)
+            }
+            v.canvas("mf1", ui.Size { w: total_w, h: flow_h }) { mut c, _ =>
+                paint_flow_morph_layer(mut c, 1u64, dgpu_t, weak_t, err_t, s.scan_progress, spd, snap.frac_vram, snap.frac_ram, morph_t, side_w + 1.0, hero_pad_x, hero_pad_x + hero_w, hero_y)
+            }
+        }
+
+        if sys_a > 0.02 {
+            draw_system_layer(s, total_w, total_h, sys_a, false, -morph_t * 28.0, mut v)
+        }
+        if mod_a > 0.02 {
+            draw_theater_layer(s, total_w, total_h, mod_a, (1.0 - mod_a) * 14.0, false, mut v)
+        }
+    }
+}

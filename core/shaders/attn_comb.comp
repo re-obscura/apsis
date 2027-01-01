@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 part;
+    F32 gate;
+    F32 o;
+    uint hd;
+    uint ns;
+    F32 sinks;
+    uint has_sink;
+    uint p_stride;
+    uint t_stride;
+} p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tk = gl_WorkGroupID.y;
+    uint t = gl_LocalInvocationID.x;
+    uint stride = p.hd + 2u;
+    uint hb = tk * p.p_stride + h * p.ns * stride;
+    uint ob = tk * p.t_stride + h * p.hd;
+    float mx = -3.0e38;
+    for (uint s = 0; s < p.ns; s++) mx = max(mx, p.part.v[hb + s * stride]);
+    float sk = p.has_sink != 0u ? p.sinks.v[h] : -3.0e38;
+    mx = max(mx, sk);
+    float l = p.has_sink != 0u ? exp(sk - mx) : 0.0;
+    for (uint s = 0; s < p.ns; s++) l += exp(p.part.v[hb + s * stride] - mx) * p.part.v[hb + s * stride + 1u];
+    for (uint d = t; d < p.hd; d += 256) {
+        float acc = 0.0;
+        for (uint s = 0; s < p.ns; s++) acc += exp(p.part.v[hb + s * stride] - mx) * p.part.v[hb + s * stride + 2u + d];
+        float g = 1.0 / (1.0 + exp(-p.gate.v[ob + d]));
+        p.o.v[ob + d] = acc / l * g;
+    }
+}

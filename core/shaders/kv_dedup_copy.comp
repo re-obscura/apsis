@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    U32 kc;
+    U32 vc;
+    U32 kg;
+    U32 vg;
+    U32 uniq;
+    uint nslots;
+    uint pt;
+    uint n_kv;
+    uint hw;
+} p;
+
+const uint INVALID = 0xFFFFFFFFu;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint rw = p.n_kv * p.hw;
+    uint total = 4u * rw;
+    for (uint s = gl_WorkGroupID.x; s < p.nslots; s += gl_NumWorkGroups.x) {
+        uint b = p.uniq.v[s];
+        if (b != INVALID) {
+            // kv_pt is a multiple of 4, so all 4 rows of block b share one page
+            // for K and one for V; hoist the page-table lookup out of the copy.
+            uint kpos = b * 4u;
+            KVP sk = kv_page(p.kc, kpos, p.pt);
+            KVP sv = kv_page(p.vc, kpos, p.pt);
+            uint src0 = (kpos % p.pt) * rw;
+            uint dst0 = s * total;
+            for (uint ix = tid; ix < total; ix += 256u) {
+                uint r = ix / rw;
+                uint w = ix - r * rw;
+                uint off = r * rw + w;
+                p.kg.v[dst0 + ix] = sk.v[src0 + off];
+                p.vg.v[dst0 + ix] = sv.v[src0 + off];
+            }
+        }
+    }
+}

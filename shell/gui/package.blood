@@ -1,0 +1,10 @@
+Package {
+    name: "apsis-shell"
+    version: "0.1.0"
+    entry: "apsis_shell.main"
+    deps: [
+        Dep { name: "motion" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+    ]
+}

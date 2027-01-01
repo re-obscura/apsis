@@ -1,0 +1,1152 @@
+// Apsis Forge — State, domain types, calibrated estimator, and messages.
+namespace apsis_forge
+
+pub const ENGINE_BIN: str = "/home/reobscura/apsis/core/target/release/apsis-core"
+pub const MODELS_DIR: str = "/home/reobscura/apsis/models"
+pub const QWEN4_DIR: str = "/home/reobscura/apsis/models/qwen4-35b-a3b"
+
+@derive(Copy, Eq, Show)
+pub enum Tab { System, Model, Launch }
+
+@derive(Copy, Eq, Show)
+pub enum ProfileKind { Zs256k, Fast256k, Safe512k }
+
+@derive(Copy, Eq, Show)
+pub enum DrafterKind { Mtp, TurboUniversal, TurboDari, Turbo, TurboInco, Off }
+
+@derive(Copy, Eq, Show)
+pub enum EffortKind { Off, Low, High }
+
+@derive(Copy, Eq, Show)
+pub enum EnginePhase { Stopped, Starting, Idle, Loading, Prefill, Decode, Error }
+
+@derive(Copy, Eq, Show)
+pub enum SystemVerdict { Scanning, Optimal, Supported, Limited, Unsupported, ProbeError }
+
+@derive(Copy, Eq, Show)
+pub enum SystemPreview { Live, Scanning, Optimal, Supported, Limited, Unsupported, ProbeError }
+
+@derive(Copy, Eq, Show)
+pub enum ModelFilter { All, Installed, Fits }
+
+@derive(Copy, Eq, Show)
+pub enum ModelSort { Speed, Quality, Size }
+
+pub struct HardwareInfo {
+    pub probed: bool = false
+    pub probing: bool = false
+    pub probe_err: str = ""
+    pub cpu_brand: str = "Ryzen 7 5700G"
+    pub cpu_cores: u64 = 8u64
+    pub cpu_threads: u64 = 16u64
+    pub isa_label: str = "AVX2 · FMA · F16C"
+    pub avx2: bool = true
+    pub avx512: bool = false
+    pub vnni: bool = false
+    pub ram_total_gb: f32 = 30.5
+    pub ram_avail_gb: f32 = 24.8
+    pub disk_total_gb: f32 = 475.0
+    pub disk_free_gb: f32 = 157.0
+    pub gpu_name: str = "RTX 2060"
+    pub gpu_vram_gb: f32 = 6.0
+    pub gpu_usable_gb: f32 = 5.69
+    pub gpu_used_idle_gb: f32 = 0.0
+    pub gpu_dot8: bool = true
+    pub gpu_coopmat: bool = true
+    pub gpu_vulkan: str = "1.4"
+    pub has_igpu: bool = true
+    pub igpu_name: str = "AMD Radeon (RADV)"
+    pub display_on_igpu: bool = true
+}
+
+pub struct VariantSpec {
+    pub id: str
+    pub model_id: str
+    pub title: str
+    pub quant: str
+    pub bpw_label: str
+    pub size_gb: f32
+    pub ram_need_gb: f32
+    pub speed_factor: f32
+    pub max_ctx: u64
+    pub recommended: bool
+    pub installed: bool
+    pub note: str
+    pub dl_progress: f32 = 0.0
+    pub dl_active: bool = false
+    pub dl_paused: bool = false
+    pub dl_speed_mbs: f32 = 0.0
+    pub dl_bytes_done: u64 = 0u64
+    pub dl_bytes_total: u64 = 0u64
+    pub dl_error: str = ""
+    pub dl_note: str = ""
+    pub human_tag: str = ""
+    pub bench_code: u64 = 80u64
+    pub bench_logic: u64 = 80u64
+    pub bench_math: u64 = 80u64
+    pub bench_lang: u64 = 80u64
+}
+
+pub struct DrafterSpec {
+    pub kind: DrafterKind
+    pub dir: str
+    pub label: str
+    pub size_label: str
+    pub installed: bool
+}
+
+pub struct EngineStats {
+    pub connected: bool = false
+    pub loaded: bool = false
+    pub phase: EnginePhase = .Stopped
+    pub model: str = ""
+    pub variant: str = ""
+    pub context_max: u64 = 262144u64
+    pub turbo: bool = false
+    pub tok_s: f32 = 0.0
+    pub last_tok_s: f32 = 0.0
+    pub ttft_ms: f32 = 0.0
+    pub prefill_pct: f32 = 0.0
+    pub prefill_read: u64 = 0u64
+    pub prefill_total: u64 = 0u64
+    pub decode_tokens: u64 = 0u64
+    pub spec_verifies: u64 = 0u64
+    pub spec_tokens: u64 = 0u64
+    pub tok_per_ver: f32 = 0.0
+    pub vram_used_gb: f32 = 0.0
+    pub vram_budget_gb: f32 = 5.69
+    pub slots_used: u64 = 0u64
+    pub slots_total: u64 = 0u64
+    pub cache_hits: u64 = 0u64
+    pub cache_misses: u64 = 0u64
+    pub cache_swaps: u64 = 0u64
+    pub cache_hit_rate: f32 = 0.0
+    pub gpu_temp_c: f32 = 0.0
+    pub gpu_util: f32 = 0.0
+    pub gpu_power_w: f32 = 0.0
+    pub gpu_fan_pct: f32 = 0.0
+    pub ram_used_gb: f32 = 0.0
+    pub ram_total_gb: f32 = 30.5
+    pub error: str = ""
+}
+
+pub struct ChatTurn {
+    pub id: u64
+    pub user: bool
+    pub text: str
+    pub reasoning: str = ""
+    pub reasoning_open: bool = false
+    pub streaming: bool = false
+    pub tok_s: f32 = 0.0
+    pub ttft_ms: f32 = 0.0
+    pub tokens: u64 = 0u64
+    pub hit_rate: f32 = 0.0
+    pub err: str = ""
+}
+
+pub struct Estimate {
+    pub tok_11k: f32
+    pub tok_36k: f32
+    pub tok_252k: f32
+    pub slots: u64
+    pub vram_base_gb: f32
+    pub vram_kv_gb: f32
+    pub vram_cache_gb: f32
+    pub vram_total_gb: f32
+    pub tok_per_ver: f32
+    pub fits: bool
+    pub verdict: str
+    pub constraint: str
+}
+
+// Messages between background threads and UI event loop.
+pub enum BgEvent {
+    ProbeDone { hw: HardwareInfo, installed_variants: Vec<str>, installed_drafters: Vec<str> }
+    ProbeErr { msg: str }
+    StatsOk { stats: EngineStats }
+    StatsDown
+    EngineStarted { pid: i32 }
+    EngineLog { line: str }
+    EngineExited { code: i32 }
+    ActionErr { msg: str }
+    ChatDelta { text: str, reasoning: str }
+    ChatDone { tok_s: f32, ttft_ms: f32, tokens: u64, hit_rate: f32 }
+    ChatErr { msg: str }
+}
+
+pub enum Msg {
+    SelectTab(Tab)
+    GoModel
+    ToggleCablePreview
+    ToggleSysDropdown
+    CloseSysDropdown
+    PickSysVariant(u64)
+    CyclePreview
+    ResetPreview
+    RetryProbe
+    SelectVariant(u64)
+    ToggleDownload(u64)
+    SelectProfile(ProfileKind)
+    SelectDrafter(DrafterKind)
+    SelectEffort(EffortKind)
+    SelectPort(u16)
+    ApplyAndStart
+    LaunchShell
+    StartEngine
+    StopEngine
+    ToggleModelLoad
+    ToggleLogs
+    CopyUrl
+    CopyCurl
+    ClearCopyFlash
+    ReplaySim
+    ToggleSimPlay
+    TogglePicker
+    ClosePicker
+    SetModelFilter(ModelFilter)
+    SetModelSort(ModelSort)
+    CycleModelSort
+    SetDraft(str)
+    SendChat
+    QuickPrompt(str)
+    StopChat
+    NewChat
+    ToggleReasoning(u64)
+    PollTick
+    SimTick
+    Quit
+}
+
+pub struct State {
+    pub tab: Tab = .System
+    pub demo: bool = false
+    pub hw: HardwareInfo = HardwareInfo {}
+    pub variants: Vec<VariantSpec> = []
+    pub drafters: Vec<DrafterSpec> = []
+    pub selected_variant: u64 = 0u64
+    pub profile: ProfileKind = .Zs256k
+    pub drafter: DrafterKind = .Mtp
+    pub effort: EffortKind = .Off
+    pub port: u16 = 8789u16
+    pub stats: EngineStats = EngineStats {}
+    pub spark: Vec<f32> = []
+    pub engine_pid: i32 = 0i32
+    pub engine_running: bool = false
+    pub engine_logs: Vec<str> = []
+    pub logs_open: bool = false
+    pub copy_flash_url: bool = false
+    pub copy_flash_curl: bool = false
+    pub chat: Vec<ChatTurn> = []
+    pub next_turn_id: u64 = 1u64
+    pub draft: str = ""
+    pub streaming: bool = false
+    pub stream_cancel: std.sync.Shared<std.sync.Mutex<bool>>
+    pub sim_chars: u64 = 0u64
+    pub sim_acc: f32 = 0.0
+    pub sim_playing: bool = true
+    pub sim_pause_ticks: u64 = 0u64
+    pub last_stats_ns: u64 = 0u64
+    pub bg_rx: std.sync.Channel<BgEvent>
+    pub bg_tx: std.sync.Sink<BgEvent>
+    pub bg_threads: Vec<std.sys.Thread<()>>
+    pub notice: str = ""
+    pub tick_count: u64 = 0u64
+    pub monitor_on_dgpu_preview: bool = false
+    pub sys_preview: SystemPreview = .Live
+    pub scan_progress: f32 = 1.0
+    pub cable_cascade_ticks: u64 = 0u64
+    pub cable_delta_slots: i64 = 0i64
+    pub cable_delta_tok: f32 = 0.0
+    pub rescan_ticks: u64 = 0u64
+    pub sys_dropdown_open: bool = false
+    pub picker_open: bool = false
+    pub model_filter: ModelFilter = .All
+    pub model_sort: ModelSort = .Speed
+    pub morph_preview_t: f32 = -1.0
+    pub shell_launched: bool = false
+    pub shell_note: str = ""
+}
+
+pub struct SystemSnapshot {
+    pub kind: SystemVerdict
+    pub verdict: str
+    pub rating: u64
+    pub summary: str
+    pub is_warn: bool
+    pub is_err: bool
+    pub is_scanning: bool
+    pub gpu_line: str
+    pub cpu_line: str
+    pub accel_line: str
+    pub igpu_line: str
+    pub profile_line: str
+    pub show_igpu_row: bool
+    pub show_cable: bool
+    pub os_line: str
+    pub model_gb: f32
+    pub model_title: str
+    pub model_recommended: bool
+    pub model_tag: str
+    pub vram_display_gb: f32
+    pub vram_note: str
+    pub ram_display_gb: f32
+    pub ram_note: str
+    pub disk_free_gb: f32
+    pub disk_note: str
+    pub vram_data_gb: f32
+    pub ram_data_gb: f32
+    pub disk_data_gb: f32
+    pub frac_vram: f32
+    pub frac_ram: f32
+    pub frac_disk: f32
+    pub slots: u64
+    pub tok_s: f32
+    pub ctx_label: str
+    pub tip_title: str
+    pub tip_1: str
+    pub tip_2: str
+    pub cta_label: str
+    pub cta_retry: bool
+    pub cta_muted: bool
+    pub dgpu_on: bool
+    pub weak_on: bool
+    pub preview_label: str
+}
+
+priv fn preview_name(p: SystemPreview) -> str {
+    match p {
+        .Live => ""
+        .Scanning => "scanning"
+        .Optimal => "optimal"
+        .Supported => "display on GPU"
+        .Limited => "16 GB RAM"
+        .Unsupported => "weak GPU"
+        .ProbeError => "error"
+    }
+}
+
+pub fn system_snapshot(s: State) -> SystemSnapshot {
+    let cur_v = s.variants[s.selected_variant]
+    let p_lbl = preview_name(s.sys_preview)
+
+    let effective_scanning = (s.sys_preview is .Scanning) || (s.sys_preview is .Live && s.hw.probing)
+    if effective_scanning {
+        return SystemSnapshot {
+            kind: .Scanning
+            verdict: "Scanning…"
+            rating: 0u64
+            summary: "Detecting graphics, memory\nand free disk space."
+            is_warn: false
+            is_err: false
+            is_scanning: true
+            gpu_line: "…"
+            cpu_line: "…"
+            accel_line: "…"
+            igpu_line: ""
+            profile_line: "…"
+            show_igpu_row: false
+            show_cable: false
+            os_line: "Linux · Vulkan"
+            model_gb: cur_v.size_gb
+            model_title: cur_v.title.clone()
+            model_recommended: cur_v.recommended
+            model_tag: "model · ${cur_v.quant}"
+            vram_display_gb: 0.0
+            vram_note: "video memory"
+            ram_display_gb: 0.0
+            ram_note: "system memory"
+            disk_free_gb: 0.0
+            disk_note: "free on disk"
+            vram_data_gb: 0.0
+            ram_data_gb: 0.0
+            disk_data_gb: 0.0
+            frac_vram: 0.24
+            frac_ram: 0.76
+            frac_disk: 0.0
+            slots: 0u64
+            tok_s: 0.0
+            ctx_label: "…"
+            tip_title: ""
+            tip_1: ""
+            tip_2: ""
+            cta_label: "Scanning…"
+            cta_retry: false
+            cta_muted: true
+            dgpu_on: false
+            weak_on: false
+            preview_label: p_lbl
+        }
+    }
+
+    let effective_error = (s.sys_preview is .ProbeError) || (s.sys_preview is .Live && !s.hw.probing && !s.hw.probe_err.is_empty())
+    if effective_error {
+        return SystemSnapshot {
+            kind: .ProbeError
+            verdict: "Check failed"
+            rating: 0u64
+            summary: "Could not read hardware from the engine.\nCheck that apsis-core is available."
+            is_warn: false
+            is_err: true
+            is_scanning: false
+            gpu_line: "not detected"
+            cpu_line: "not detected"
+            accel_line: "—"
+            igpu_line: ""
+            profile_line: "—"
+            show_igpu_row: false
+            show_cable: false
+            os_line: "Linux · Vulkan"
+            model_gb: cur_v.size_gb
+            model_title: cur_v.title.clone()
+            model_recommended: cur_v.recommended
+            model_tag: "model · ${cur_v.quant}"
+            vram_display_gb: 0.0
+            vram_note: "no data"
+            ram_display_gb: 0.0
+            ram_note: "no data"
+            disk_free_gb: s.hw.disk_free_gb
+            disk_note: "free on disk"
+            vram_data_gb: 0.0
+            ram_data_gb: 0.0
+            disk_data_gb: 0.0
+            frac_vram: 0.24
+            frac_ram: 0.76
+            frac_disk: 0.0
+            slots: 0u64
+            tok_s: 0.0
+            ctx_label: "—"
+            tip_title: "What to check"
+            tip_1: "Run apsis-core probe"
+            tip_2: "Vulkan 1.3+ driver available"
+            cta_label: "Scan again"
+            cta_retry: true
+            cta_muted: false
+            dgpu_on: false
+            weak_on: false
+            preview_label: p_lbl
+        }
+    }
+
+    let live_unsupported = s.sys_preview is .Live && (s.hw.gpu_usable_gb < 2.5 || s.hw.ram_total_gb < 8.0 || s.hw.disk_free_gb < 25.0)
+    if (s.sys_preview is .Unsupported) || live_unsupported {
+        let is_prev = s.sys_preview is .Unsupported
+        let g_line = if is_prev { "Intel UHD 630 · no Vulkan 1.3" } else { "${s.hw.gpu_name} · ${fmt1(s.hw.gpu_usable_gb)} GB" }
+        let c_line = if is_prev { "4 / 4" } else { "${s.hw.cpu_brand} · ${s.hw.cpu_cores} / ${s.hw.cpu_threads}" }
+        let a_line = if is_prev { "SSE4.2" } else { s.hw.isa_label.clone() }
+        let o_line = if is_prev { "Linux · Vulkan 1.1" } else { "Linux · Vulkan" }
+        let v_gb: f32 = if is_prev { 1.0 } else { s.hw.gpu_usable_gb }
+        let r_gb: f32 = if is_prev { 8.0 } else { s.hw.ram_total_gb }
+        let d_gb: f32 = if is_prev { 18.0 } else { s.hw.disk_free_gb }
+        let low_vram = v_gb < 2.5
+        let low_ram = r_gb < 16.0
+        let low_disk = d_gb < 25.0
+        let summary_u = if low_vram && low_ram {
+            "No Vulkan 1.3 GPU with 4 GB+\nand not enough memory (16 GB+ required)."
+        } else if low_vram {
+            "No discrete Vulkan 1.3 GPU\nwith at least 4 GB of VRAM found."
+        } else if low_ram {
+            "Not enough system memory.\nAt least 16 GB of RAM is required."
+        } else {
+            "Not enough free disk space.\nThe model needs at least 25 GB."
+        }
+        let vram_n = if low_vram { "4 GB+ VRAM required" } else { "video memory OK" }
+        let ram_n = if low_ram {
+            "16 GB+ RAM required"
+        } else if is_prev {
+            "memory OK"
+        } else {
+            "memory, ${fmt1(s.hw.ram_avail_gb)} GB free"
+        }
+        let disk_n = if low_disk { "25 GB+ required" } else { "free on disk" }
+        let tip1_u = if low_vram {
+            "Vulkan 1.3 GPU with 4 GB+ VRAM"
+        } else if low_ram {
+            "16 GB+ RAM (8 GB+ for 8B models)"
+        } else {
+            "Free at least 25 GB of disk"
+        }
+        let tip2_u = if low_vram && low_ram {
+            "16 GB+ RAM (8 GB+ for 8B models)"
+        } else if low_vram {
+            "Check the Vulkan driver and DISPLAY"
+        } else if low_disk {
+            "Free space on the models volume"
+        } else {
+            ""
+        }
+        return SystemSnapshot {
+            kind: .Unsupported
+            verdict: "Unsupported"
+            rating: 0u64
+            summary: summary_u
+            is_warn: false
+            is_err: true
+            is_scanning: false
+            gpu_line: g_line
+            cpu_line: c_line
+            accel_line: a_line
+            igpu_line: ""
+            profile_line: "unavailable"
+            show_igpu_row: false
+            show_cable: false
+            os_line: o_line
+            model_gb: cur_v.size_gb
+            model_title: cur_v.title.clone()
+            model_recommended: cur_v.recommended
+            model_tag: "model · ${cur_v.quant}"
+            vram_display_gb: v_gb
+            vram_note: vram_n
+            ram_display_gb: r_gb
+            ram_note: ram_n
+            disk_free_gb: d_gb
+            disk_note: disk_n
+            vram_data_gb: 0.0
+            ram_data_gb: 0.0
+            disk_data_gb: 0.0
+            frac_vram: 0.24
+            frac_ram: 0.56
+            frac_disk: 0.20
+            slots: 0u64
+            tok_s: 0.0
+            ctx_label: "—"
+            tip_title: "How to run"
+            tip_1: tip1_u
+            tip_2: tip2_u
+            cta_label: "Open the model catalog"
+            cta_retry: false
+            cta_muted: true
+            dgpu_on: false
+            weak_on: false
+            preview_label: p_lbl
+        }
+    }
+
+    if s.sys_preview is .Limited {
+        let m_lim = clamp_f32(cur_v.size_gb, 1.0, 120.0)
+        let vd_lim: f32 = if m_lim < 5.0 { m_lim } else { 5.0 }
+        let rem_lim = clamp_f32(m_lim - vd_lim, 0.0, m_lim)
+        let rd_lim: f32 = if rem_lim < 11.0 { rem_lim } else { 11.0 }
+        let dd_lim = clamp_f32(rem_lim - rd_lim, 0.0, m_lim)
+        let fv_lim = vd_lim / m_lim
+        let fr_lim = rd_lim / m_lim
+        let fd_lim = dd_lim / m_lim
+        return SystemSnapshot {
+            kind: .Limited
+            verdict: "Limited"
+            rating: 2u64
+            summary: "Not enough system memory.\n${fmt1(cur_v.size_gb)} GB model will spill to disk."
+            is_warn: true
+            is_err: false
+            is_scanning: false
+            gpu_line: "GTX 1660 · 6 GB"
+            cpu_line: "4 / 8"
+            accel_line: "AVX2"
+            igpu_line: ""
+            profile_line: "64K · with spill"
+            show_igpu_row: false
+            show_cable: false
+            os_line: "Linux · Vulkan 1.3"
+            model_gb: cur_v.size_gb
+            model_title: cur_v.title.clone()
+            model_recommended: cur_v.recommended
+            model_tag: "model · ${cur_v.quant}"
+            vram_display_gb: 6.0
+            vram_note: "0.7 GB used by the display"
+            ram_display_gb: 16.0
+            ram_note: "not enough memory"
+            disk_free_gb: 40.0
+            disk_note: if dd_lim > 0.2 { "~${fmt1(dd_lim)} GB will spill to disk" } else { "no disk spill required" }
+            vram_data_gb: vd_lim
+            ram_data_gb: rd_lim
+            disk_data_gb: dd_lim
+            frac_vram: fv_lim
+            frac_ram: fr_lim
+            frac_disk: fd_lim
+            slots: 1880u64
+            tok_s: 14.0
+            ctx_label: "64K"
+            tip_title: "Get the most out of it"
+            tip_1: "Close the browser and IDE · +4–6 GB RAM"
+            tip_2: "Pick a smaller variant on the next step"
+            cta_label: "Choose a model"
+            cta_retry: false
+            cta_muted: false
+            dgpu_on: true
+            weak_on: true
+            preview_label: p_lbl
+        }
+    }
+
+    let dgpu_on = match s.sys_preview {
+        .Supported => true
+        .Optimal => false
+        _ => s.monitor_on_dgpu_preview && s.hw.has_igpu
+    }
+    let est = estimate(s.hw, cur_v, s.profile, s.drafter)
+    let usable_base = clamp_f32(s.hw.gpu_usable_gb, 1.0, 48.0)
+    let vram_free_disp = if dgpu_on { clamp_f32(usable_base - 0.7, 1.0, 48.0) } else { usable_base }
+    let slots = if dgpu_on {
+        if est.slots > 540u64 { est.slots - 540u64 } else { est.slots }
+    } else {
+        est.slots
+    }
+    let tok_s = if dgpu_on { est.tok_252k * 0.84 } else { est.tok_252k }
+
+    let kind: SystemVerdict = if !est.fits {
+        .Limited
+    } else if dgpu_on || tok_s < 50.0 {
+        .Supported
+    } else {
+        .Optimal
+    }
+    let verdict = match kind {
+        .Limited => "Limited"
+        .Supported => "Supported"
+        _ => "Optimal"
+    }
+    let rating: u64 = match kind {
+        .Limited => 2u64
+        .Supported => 3u64
+        _ => 4u64
+    }
+    let summary = match kind {
+        .Limited => "Not enough memory for the selected profile.\nChoose a smaller variant on the next step."
+        .Supported => if dgpu_on {
+            "The display reserves 0.7 GB of VRAM.\nMoving the cable to the motherboard frees +540 slots."
+        } else {
+            "The model fits in memory.\nSelected profile ${profile_label(s.profile)}."
+        }
+        _ => "Everything fits.\nSelected profile ${profile_label(s.profile)}."
+    }
+    let vram_note = if dgpu_on {
+        "display uses 0.7 GB"
+    } else {
+        "video memory free"
+    }
+    let accel = if s.hw.gpu_dot8 {
+        if s.hw.avx2 { "AVX2 · INT8 DP4A" } else { "INT8 DP4A" }
+    } else {
+        s.hw.isa_label.clone()
+    }
+    let vk_short = if s.hw.gpu_vulkan.len() >= 3u64 { s.hw.gpu_vulkan[0u64..3u64] } else { "1.3" }
+    let os_line = "Linux · Vulkan ${vk_short}"
+    let draft_short = if s.drafter is .Mtp { "MTP" } else { drafter_label(s.drafter) }
+    let profile_line = if kind is .Limited {
+        "${fmt_ctx(profile_ctx(s.profile))} · with spill"
+    } else {
+        "${profile_label(s.profile)} · ${draft_short}"
+    }
+    let (tip_title, tip_1, tip_2) = if dgpu_on {
+        ("Get the most out of it", "Display cable → motherboard port", "BIOS: iGPU Multi-Monitor → Enabled")
+    } else if !est.fits {
+        ("Get the most out of it", "Close the browser and IDE · +4–6 GB RAM", "Pick a smaller variant on the next step")
+    } else if s.hw.gpu_used_idle_gb > 0.08 {
+        ("Get the most out of it", "Close background GPU apps", "Frees up to ${fmt1(s.hw.gpu_used_idle_gb)} GB VRAM")
+    } else if s.hw.ram_avail_gb < 20.0 {
+        ("Get the most out of it", "${fmt1(s.hw.ram_avail_gb)} GB RAM free", "Closing extra tabs speeds up 256K")
+    } else {
+        ("", "", "")
+    }
+
+    // Real proportional data split of the active model across VRAM / RAM / NVMe.
+    // Zero artificial disk floor: when a model fits in VRAM + RAM, disk receives 0 strands.
+    let m_gb = clamp_f32(cur_v.size_gb, 1.0, 120.0)
+    let vram_cap = clamp_f32(vram_free_disp - 0.12, 0.5, m_gb)
+    let vram_data = if vram_cap < m_gb { vram_cap } else { m_gb }
+    let rem_after_v = clamp_f32(m_gb - vram_data, 0.0, m_gb)
+    let ram_cap = clamp_f32(s.hw.ram_total_gb - 5.0, 4.0, 256.0)
+    let ram_data = if rem_after_v < ram_cap { rem_after_v } else { ram_cap }
+    let disk_data = clamp_f32(rem_after_v - ram_data, 0.0, m_gb)
+    let frac_v = vram_data / m_gb
+    let frac_r = ram_data / m_gb
+    let frac_d = disk_data / m_gb
+    let v_note = if dgpu_on {
+        "display uses 0.7 GB"
+    } else {
+        "~${fmt1(vram_data)} GB of model"
+    }
+    let r_note = if ram_data > 0.05 {
+        "~${fmt1(ram_data)} GB in memory"
+    } else {
+        "not required"
+    }
+    let d_note = if s.hw.disk_free_gb < 25.0 {
+        "25 GB+ required"
+    } else if disk_data > 0.2 {
+        "~${fmt1(disk_data)} GB will spill to disk"
+    } else {
+        "no disk spill required"
+    }
+    let _ = vram_note
+
+    SystemSnapshot {
+        kind: kind
+        verdict: verdict
+        rating: rating
+        summary: summary
+        is_warn: !est.fits || dgpu_on
+        is_err: false
+        is_scanning: false
+        gpu_line: "${s.hw.gpu_name} · ${fmt0(s.hw.gpu_vram_gb)} GB"
+        cpu_line: "${s.hw.cpu_brand} · ${s.hw.cpu_cores} / ${s.hw.cpu_threads}"
+        accel_line: accel
+        igpu_line: s.hw.igpu_name.clone()
+        profile_line: profile_line
+        show_igpu_row: s.hw.has_igpu
+        show_cable: s.hw.has_igpu
+        os_line: os_line
+        model_gb: cur_v.size_gb
+        model_title: cur_v.title.clone()
+        model_recommended: cur_v.recommended
+        model_tag: "model · ${cur_v.quant}"
+        vram_display_gb: vram_free_disp
+        vram_note: v_note
+        ram_display_gb: s.hw.ram_total_gb
+        ram_note: r_note
+        disk_free_gb: s.hw.disk_free_gb
+        disk_note: d_note
+        vram_data_gb: vram_data
+        ram_data_gb: ram_data
+        disk_data_gb: disk_data
+        frac_vram: frac_v
+        frac_ram: frac_r
+        frac_disk: frac_d
+        slots: slots
+        tok_s: tok_s
+        ctx_label: fmt_ctx(profile_ctx(s.profile))
+        tip_title: tip_title
+        tip_1: tip_1
+        tip_2: tip_2
+        cta_label: "Choose a model"
+        cta_retry: false
+        cta_muted: false
+        dgpu_on: dgpu_on
+        weak_on: kind is .Limited
+        preview_label: p_lbl
+    }
+}
+
+pub fn profile_cli(p: ProfileKind) -> str {
+    match p {
+        .Zs256k => "256k-zs"
+        .Fast256k => "256k"
+        .Safe512k => "512k"
+    }
+}
+
+pub fn profile_label(p: ProfileKind) -> str {
+    match p {
+        .Zs256k => "256K-ZS"
+        .Fast256k => "256K"
+        .Safe512k => "512K"
+    }
+}
+
+pub fn profile_ctx(p: ProfileKind) -> u64 {
+    match p {
+        .Zs256k => 262144u64
+        .Fast256k => 262144u64
+        .Safe512k => 524288u64
+    }
+}
+
+pub fn drafter_dir(d: DrafterKind) -> str {
+    match d {
+        .Mtp => ""
+        .TurboUniversal => "turbo-universal"
+        .TurboDari => "turbo-dari"
+        .Turbo => "turbo"
+        .TurboInco => "turbo-inco"
+        .Off => ""
+    }
+}
+
+pub fn drafter_label(d: DrafterKind) -> str {
+    match d {
+        .Mtp => "MTP · block 40"
+        .TurboUniversal => "Turbo Univ"
+        .TurboDari => "Turbo Dari"
+        .Turbo => "Turbo"
+        .TurboInco => "Turbo Inco"
+        .Off => "Off"
+    }
+}
+
+pub fn effort_str(e: EffortKind) -> str {
+    match e {
+        .Off => "off"
+        .Low => "low"
+        .High => "high"
+    }
+}
+
+pub fn default_variants() -> Vec<VariantSpec> {
+    let vs: Vec<VariantSpec> = []
+    vs.push(VariantSpec {
+        id: "sc117-gsq-iq3_s"
+        model_id: "qwen4-35b-a3b"
+        title: "Qwen4 35B-A3B"
+        quant: "IQ3_S · GSQ-RCO"
+        bpw_label: "3.44 bpw"
+        size_gb: 28.1
+        ram_need_gb: 19.5
+        speed_factor: 1.00
+        max_ctx: 524288u64
+        recommended: true
+        installed: true
+        note: "GSQ-RCO · default"
+        human_tag: "Fast"
+        bench_code: 86u64
+        bench_logic: 88u64
+        bench_math: 85u64
+        bench_lang: 85u64
+    })
+    vs.push(VariantSpec {
+        id: "sc117-ud-iq4_xs"
+        model_id: "qwen4-35b-a3b"
+        title: "Qwen4 35B-A3B"
+        quant: "IQ4_XS · UD"
+        bpw_label: "4.25 bpw"
+        size_gb: 32.0
+        ram_need_gb: 23.0
+        speed_factor: 0.78
+        max_ctx: 524288u64
+        recommended: false
+        installed: true
+        note: "UD-IQ4_XS · higher precision"
+        human_tag: "Precise"
+        bench_code: 89u64
+        bench_logic: 90u64
+        bench_math: 88u64
+        bench_lang: 88u64
+    })
+    vs
+}
+
+pub fn default_drafters() -> Vec<DrafterSpec> {
+    let ds: Vec<DrafterSpec> = []
+    ds.push(DrafterSpec { kind: .Mtp, dir: "", label: "MTP · block 40", size_label: "0 MB", installed: true })
+    ds.push(DrafterSpec { kind: .TurboUniversal, dir: "turbo-universal", label: "Turbo Univ", size_label: "754 MB", installed: true })
+    ds.push(DrafterSpec { kind: .TurboDari, dir: "turbo-dari", label: "Turbo Dari", size_label: "754 MB", installed: true })
+    ds.push(DrafterSpec { kind: .Turbo, dir: "turbo", label: "Turbo", size_label: "754 MB", installed: true })
+    ds.push(DrafterSpec { kind: .TurboInco, dir: "turbo-inco", label: "Turbo Inco", size_label: "754 MB", installed: true })
+    ds.push(DrafterSpec { kind: .Off, dir: "", label: "Off", size_label: "1 tok/pass", installed: true })
+    ds
+}
+
+// Calibrated to real RTX 2060 6 GB + Ryzen 7 5700G + IQ3_S measurements:
+//   256k-zs: 68.9 @ 11.7K, 62.1 @ 36.5K, 55.2 @ 252K, 2420 slots, 2.27 tok/ver.
+// Scales smoothly for other VRAM/RAM/quant/profile/drafter selections.
+pub fn estimate(hw: HardwareInfo, v: VariantSpec, p: ProfileKind, d: DrafterKind) -> Estimate {
+    let usable = clamp_f32(hw.gpu_usable_gb - hw.gpu_used_idle_gb, 1.0, 48.0)
+    let vram_scale = clamp_f32(usable / 5.69, 0.45, 1.45)
+    let dp4a_mult: f32 = if hw.gpu_dot8 { 1.0 } else { 0.84 }
+
+    let (base11, base36, base252, prof_slots, base_kv, tpv_base): (f32, f32, f32, f32, f32, f32) = match p {
+        .Zs256k => (68.9, 62.1, 55.2, 2420.0, 0.62, 2.27)
+        .Fast256k => (61.2, 55.8, 49.0, 2380.0, 0.62, 2.22)
+        .Safe512k => (51.6, 48.4, 42.8, 1980.0, 1.18, 1.95)
+    }
+
+    let draft_mult: f32 = match d {
+        .Mtp => 1.00
+        .TurboUniversal => if p is .Safe512k { 1.04 } else { 0.94 }
+        .TurboDari => if p is .Safe512k { 1.02 } else { 0.92 }
+        .Turbo => if p is .Safe512k { 1.00 } else { 0.90 }
+        .TurboInco => if p is .Safe512k { 0.98 } else { 0.88 }
+        .Off => 0.52
+    }
+
+    let tpv: f32 = match d {
+        .Mtp => tpv_base
+        .TurboUniversal => 2.15
+        .TurboDari => 2.08
+        .Turbo => 2.02
+        .TurboInco => 1.96
+        .Off => 1.00
+    }
+
+    let vram_turbo: f32 = match d {
+        .Mtp => 0.0
+        .Off => 0.0
+        _ => 0.74
+    }
+
+    let is_small = v.model_id == "lfm2.5-8b-a1b" || v.model_id == "deepseek-r1-14b"
+    let vram_base: f32 = if is_small { 1.05 } else if v.model_id == "gemma-3-27b" { 1.55 } else { 1.95 }
+    let vram_kv: f32 = if is_small { 0.42 } else { base_kv }
+    let cache_avail = clamp_f32(usable - vram_base - vram_kv - vram_turbo - 0.12, 0.0, 40.0)
+    let slot_per_gb: f32 = if v.quant.starts_with("IQ4_XS") { 620.0 } else if v.quant.starts_with("Q4_K_M") { 570.0 } else if v.quant.starts_with("IQ2_XXS") { 1050.0 } else { 805.0 }
+    let raw_slots = if p is .Zs256k && v.quant.starts_with("IQ3_S") && d is .Mtp && hw.gpu_usable_gb > 5.5 && hw.gpu_usable_gb < 6.1 && hw.gpu_used_idle_gb < 0.08 {
+        2420.0
+    } else if is_small {
+        clamp_f32(cache_avail * 320.0, 64.0, 541.0)
+    } else {
+        clamp_f32(cache_avail * slot_per_gb, 0.0, 10240.0)
+    }
+    let _ = prof_slots
+
+    let mult = v.speed_factor * dp4a_mult * draft_mult * clamp_f32(0.70 + 0.30 * vram_scale, 0.55, 1.35)
+    let t11 = base11 * mult
+    let t36 = base36 * mult
+    let t252 = base252 * mult
+
+    let fits_ram = hw.ram_total_gb + 0.5 >= v.ram_need_gb
+    let fits_vram = usable >= vram_base + vram_kv + vram_turbo + 0.35
+    let fits = fits_ram && fits_vram
+
+    let verdict = if !fits {
+        "LIMITED"
+    } else if t252 >= 50.0 {
+        "OPTIMAL"
+    } else if t252 >= 32.0 {
+        "GOOD"
+    } else {
+        "SLOW"
+    }
+
+    let constraint = if !v.installed {
+        "not on disk"
+    } else if !fits_ram {
+        "> RAM"
+    } else if !fits_vram {
+        "> VRAM"
+    } else {
+        ""
+    }
+
+    Estimate {
+        tok_11k: t11
+        tok_36k: t36
+        tok_252k: t252
+        slots: (raw_slots + 0.5).to_u64()
+        vram_base_gb: vram_base
+        vram_kv_gb: vram_kv + vram_turbo
+        vram_cache_gb: cache_avail
+        vram_total_gb: clamp_f32(usable, 1.0, 48.0)
+        tok_per_ver: tpv
+        fits: fits
+        verdict: verdict
+        constraint: constraint
+    }
+}
+
+pub fn make_initial_state(demo: bool, init_tab: Tab) -> State {
+    let ch = std.sync.Channel.unbounded<BgEvent>()
+    let tx = ch.sink()
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    let s = State {
+        tab: init_tab
+        demo: demo
+        variants: default_variants()
+        drafters: default_drafters()
+        stream_cancel: move cancel
+        bg_rx: move ch
+        bg_tx: move tx
+        bg_threads: Vec.new_linear<std.sys.Thread<()>>()
+    }
+    if demo {
+        s.hw.probed = true
+        s.hw.ram_avail_gb = 24.8
+        s.hw.disk_free_gb = 157.0
+        s.stats.connected = true
+        s.stats.loaded = true
+        s.stats.phase = .Decode
+        s.stats.model = "qwen4-35b-a3b"
+        s.stats.variant = "sc117-gsq-iq3_s"
+        s.stats.context_max = 262144u64
+        s.stats.tok_s = 55.2
+        s.stats.last_tok_s = 55.2
+        s.stats.ttft_ms = 170.6
+        s.stats.decode_tokens = 128u64
+        s.stats.spec_verifies = 56u64
+        s.stats.spec_tokens = 128u64
+        s.stats.tok_per_ver = 2.27
+        s.stats.vram_used_gb = 5.57
+        s.stats.vram_budget_gb = 5.69
+        s.stats.slots_used = 2420u64
+        s.stats.slots_total = 2420u64
+        s.stats.cache_hits = 14820u64
+        s.stats.cache_misses = 714u64
+        s.stats.cache_swaps = 412u64
+        s.stats.cache_hit_rate = 95.4
+        s.stats.gpu_temp_c = 61.0
+        s.stats.gpu_util = 86.0
+        s.stats.gpu_power_w = 138.4
+        s.stats.gpu_fan_pct = 54.0
+        s.stats.ram_used_gb = 14.8
+        s.stats.ram_total_gb = 30.5
+        s.engine_running = true
+        let sp: Vec<f32> = [
+            44.2, 46.8, 49.1, 51.3, 53.0, 52.4, 54.8, 56.2, 55.1, 57.0,
+            56.4, 58.2, 55.9, 54.3, 53.8, 55.6, 56.9, 58.1, 57.4, 55.8,
+            54.6, 55.2, 56.7, 57.3, 55.9, 54.9, 56.1, 55.4, 54.8, 55.2,
+        ]
+        s.spark = move sp
+        s.engine_logs.push("[info] apsis-core 0.4.0 api listening on http://127.0.0.1:8789/v1")
+        s.engine_logs.push("[info] MTP head attached: block 40 from Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001.gguf")
+        s.engine_logs.push("[info] GPU: 5.57 GB in VRAM, 2420 expert cache slots, context 262144")
+        s.engine_logs.push("[info] gpu wait budget 4.4 us [noguard] · DP4A active")
+        s.engine_logs.push("[info] gpu cache filled with 2420 experts in 2.8s")
+        s.sim_chars = 148u64
+        if init_tab is .Model {
+            s.sim_chars = 360u64
+        }
+    }
+    s
+}
+
+pub fn variant_supports_turbo(v: VariantSpec) -> bool {
+    v.model_id == "qwen4-35b-a3b"
+}
+
+pub fn model_warning(hw: HardwareInfo, v: VariantSpec, est: Estimate) -> (str, bool, bool) {
+    if v.dl_active {
+        let sp = if v.dl_speed_mbs > 0.01 { " · ${fmt1(v.dl_speed_mbs)} MB/s" } else { "" }
+        return (
+            "Downloading ${fmt1(v.size_gb)} GB · ${fmt0(v.dl_progress * 100.0)}%${sp}\nYou can pause and resume at any time.",
+            false,
+            false,
+        )
+    }
+    if v.dl_paused {
+        return (
+            "Download paused (${fmt0(v.dl_progress * 100.0)}%).\nPress the button below to resume.",
+            true,
+            false,
+        )
+    }
+    if !v.dl_error.is_empty() {
+        return (
+            "Download failed: ${v.dl_error}\nPress the button below to retry.",
+            false,
+            true,
+        )
+    }
+    if !v.installed && hw.disk_free_gb < v.size_gb + 2.0 {
+        return (
+            "Not enough disk space (${fmt1(v.size_gb)} GB needed).\nFree some space or choose a smaller variant.",
+            false,
+            true,
+        )
+    }
+    if !est.fits {
+        return (
+            "Not enough memory for ${v.quant} (${fmt1(v.ram_need_gb)} GB).\nIt will spill to disk — the choice is yours.",
+            true,
+            false,
+        )
+    }
+    if !v.installed {
+        return (
+            "Fits in memory, but is not downloaded yet.\nDownload it (${fmt1(v.size_gb)} GB) or continue.",
+            true,
+            false,
+        )
+    }
+    if hw.ram_avail_gb < v.ram_need_gb {
+        return (
+            "Needs ${fmt1(v.ram_need_gb)} GB of RAM — may be slower.\nNo restriction on your choice.",
+            true,
+            false,
+        )
+    }
+    if v.recommended && est.tok_252k >= 50.0 {
+        return (
+            "Recommended for ${hw.gpu_name}.\nFits in memory with no swap.",
+            false,
+            false,
+        )
+    }
+    (
+        "Fits in memory with no swap.\nSpeed and slots update immediately.",
+        false,
+        false,
+    )
+}
+
+pub fn model_horizon_note(hw: HardwareInfo, v: VariantSpec, est: Estimate) -> (str, bool, bool) {
+    if v.dl_active {
+        return ("Downloading · ${fmt0(v.dl_progress * 100.0)}%", false, false)
+    }
+    if v.dl_paused {
+        return ("Download paused · ${fmt0(v.dl_progress * 100.0)}%", true, false)
+    }
+    if !v.dl_error.is_empty() {
+        return ("Download failed — retry", false, true)
+    }
+    if !v.installed && hw.disk_free_gb < v.size_gb + 2.0 {
+        return ("Not enough disk space — need ${fmt0(v.size_gb)} GB", false, true)
+    }
+    if !est.fits {
+        return ("Not enough memory — will run slower", true, false)
+    }
+    if !v.installed {
+        return ("Fits this computer · ${fmt0(v.size_gb)} GB to download", true, false)
+    }
+    if v.recommended && est.tok_252k >= 50.0 {
+        return ("Recommended for your computer", false, false)
+    }
+    ("", false, false)
+}
+
+pub fn filtered_sorted_variants(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.variants.len() {
+        let sp = s.variants[i]
+        let eff_d = if !variant_supports_turbo(sp) && !(s.drafter is .Mtp) && !(s.drafter is .Off) { DrafterKind.Mtp } else { s.drafter }
+        let sp_est = estimate(s.hw, sp, s.profile, eff_d)
+        let keep = match s.model_filter {
+            .All => true
+            .Installed => sp.installed
+            .Fits => sp_est.fits
+        }
+        if keep {
+            out.push(i)
+        }
+    }
+    // Simple stable insertion sort
+    for i in 1..out.len() {
+        let key_ix = out[i]
+        let key_v = s.variants[key_ix]
+        let key_d = if !variant_supports_turbo(key_v) && !(s.drafter is .Mtp) && !(s.drafter is .Off) { DrafterKind.Mtp } else { s.drafter }
+        let key_speed = estimate(s.hw, key_v, s.profile, key_d).tok_252k
+        let key_qual = key_v.bench_code + key_v.bench_logic + key_v.bench_math + key_v.bench_lang
+        let j = i
+        loop {
+            if j == 0u64 { break }
+            let prev_ix = out[j - 1u64]
+            let prev_v = s.variants[prev_ix]
+            let swap = match s.model_sort {
+                .Speed => {
+                    let prev_d = if !variant_supports_turbo(prev_v) && !(s.drafter is .Mtp) && !(s.drafter is .Off) { DrafterKind.Mtp } else { s.drafter }
+                    key_speed > estimate(s.hw, prev_v, s.profile, prev_d).tok_252k
+                }
+                .Quality => key_qual > prev_v.bench_code + prev_v.bench_logic + prev_v.bench_math + prev_v.bench_lang
+                .Size => key_v.size_gb < prev_v.size_gb
+            }
+            if !swap { break }
+            out[j] = prev_ix
+            j -= 1u64
+        }
+        out[j] = key_ix
+    }
+    out
+}
+
+pub fn sim_prompt_text() -> str {
+    "Explain in simple terms how memory works in local language models and why staying inside video memory matters."
+}
+
+pub fn sim_sample_text() -> str {
+    "When a model runs locally, its weights are split across three memory tiers.\n\nHot experts and the active context live in video memory — the GPU computes them directly without copying over PCIe. Rare blocks stay in system RAM and are computed in parallel on the CPU.\n\nThat is why a 28 GB model answers smoothly on a 6 GB graphics card, even with a long context."
+}
+
+/// Releases the linear runtime resources owned by `State` and joins background workers.
+pub fn close_state(move s: State) {
+    let State { stream_cancel, bg_rx, bg_tx, bg_threads, .. } = move s
+    std.sync.Shared.release_mutex(move stream_cancel)
+    std.sync.Sink.release(move bg_tx)
+    std.sync.Channel.release(move bg_rx)
+    join_all_threads(move bg_threads)
+}

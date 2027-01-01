@@ -1,0 +1,1002 @@
+// Apsis Shell UI — markdown renderer for agent answers in the Apsis Shell palette (no external deps).
+namespace apsis_shell
+
+pub struct MdSeg {
+    pub text: str = ""
+    pub kind: u8 = 0u8
+}
+
+struct MdPiece {
+    text: str = ""
+    kind: u8 = 0u8
+    spaced: bool = false
+}
+
+struct MdItem {
+    text: str = ""
+    marker: str = ""
+    kind: u8 = 0u8
+    level: u64 = 0u64
+}
+
+struct MdTheme {
+    normal_st: ui.StyleId = ui.StyleId.none()
+    bold_st: ui.StyleId = ui.StyleId.none()
+    italic_st: ui.StyleId = ui.StyleId.none()
+    bi_st: ui.StyleId = ui.StyleId.none()
+    code_st: ui.StyleId = ui.StyleId.none()
+    link_st: ui.StyleId = ui.StyleId.none()
+    normal_f: ui.Font = ui.Font {}
+    bold_f: ui.Font = ui.Font {}
+    italic_f: ui.Font = ui.Font {}
+    bi_f: ui.Font = ui.Font {}
+    code_f: ui.Font = ui.Font {}
+    link_f: ui.Font = ui.Font {}
+    space_f: ui.Font = ui.Font {}
+}
+
+// ---------- Byte helpers ----------
+priv fn md_is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+priv fn md_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn md_is_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8) || (b >= 58u8 && b <= 64u8) || (b >= 91u8 && b <= 96u8) || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn md_is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8 || b == 95u8
+}
+
+priv fn md_char_len(b: u8) -> u64 {
+    if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+}
+
+// ---------- Inline markdown parser ----------
+priv fn md_append(mut segs: Vec<MdSeg>, text: str, kind: u8) {
+    if text.is_empty() { return }
+    let n = segs.len()
+    if n > 0u64 && segs[n - 1u64].kind == kind {
+        segs[n - 1u64].text.push(text)
+    } else {
+        segs.push(MdSeg { text: text.clone(), kind: kind })
+    }
+}
+
+priv fn md_find_close(src: str, from: u64, marker: u8, double: bool) -> u64 {
+    let n = src.len()
+    let i = from
+    while i < n {
+        if src.byte(i) == marker {
+            if double {
+                if i + 1u64 < n && src.byte(i + 1u64) == marker { return i }
+            } else {
+                let prev_same = i > 0u64 && src.byte(i - 1u64) == marker
+                let next_same = i + 1u64 < n && src.byte(i + 1u64) == marker
+                if !prev_same && !next_same { return i }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
+    let segs: Vec<MdSeg> = []
+    let n = src.len()
+    let i = 0u64
+    let kind = 0u8
+    let buf = ""
+    while i < n {
+        let b = src.byte(i)
+        // Backslash escape.
+        if b == 92u8 && i + 1u64 < n && md_is_punct(src.byte(i + 1u64)) {
+            let cl = md_char_len(src.byte(i + 1u64))
+            if i + 1u64 + cl <= n {
+                buf.push(src[i + 1u64..i + 1u64 + cl].clone())
+                i += 1u64 + cl
+                continue
+            }
+        }
+        // Inline code span.
+        if b == 96u8 {
+            let close = md_find_close(src, i + 1u64, 96u8, false)
+            if close < n && close > i + 1u64 {
+                if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                let code = src[i + 1u64..close].clone()
+                if code.len() >= 2u64 && code.byte(0u64) == 32u8 && code.byte(code.len() - 1u64) == 32u8 {
+                    let inner = code.trim().clone()
+                    if !inner.is_empty() { code = inner }
+                }
+                md_append(mut segs, code, 4u8)
+                i = close + 1u64
+                continue
+            }
+        }
+        // Link or image label: [text](url) / ![text](url).
+        let link_at = if b == 91u8 { i } else if b == 33u8 && i + 1u64 < n && src.byte(i + 1u64) == 91u8 { i + 1u64 } else { n }
+        if link_at < n {
+            let j = link_at + 1u64
+            let rb = n
+            while j < n {
+                if src.byte(j) == 93u8 { rb = j; break }
+                j += 1u64
+            }
+            if rb < n && rb + 1u64 < n && src.byte(rb + 1u64) == 40u8 {
+                let k = rb + 2u64
+                let rp = n
+                while k < n {
+                    if src.byte(k) == 41u8 { rp = k; break }
+                    k += 1u64
+                }
+                if rp < n {
+                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                    let label = src[link_at + 1u64..rb].clone()
+                    let inner = md_parse_inline(label)
+                    for si in 0..inner.len() {
+                        let sg = inner[si]
+                        let lk = if sg.kind == 4u8 { 4u8 } else { 5u8 }
+                        md_append(mut segs, sg.text.clone(), lk)
+                    }
+                    if inner.len() == 0u64 {
+                        md_append(mut segs, src[rb + 2u64..rp].clone(), 5u8)
+                    }
+                    i = rp + 1u64
+                    continue
+                }
+            }
+        }
+        // Triple *** / ___ emphasis (bold + italic).
+        if b == 42u8 || b == 95u8 {
+            if i + 2u64 < n && src.byte(i + 1u64) == b && src.byte(i + 2u64) == b {
+                if (kind & 3u8) == 3u8 {
+                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                    kind = kind ^ 3u8
+                    i += 3u64
+                    continue
+                }
+                let open3 = i + 3u64 < n && !md_is_ws(src.byte(i + 3u64))
+                if b == 95u8 && i > 0u64 && md_is_word_byte(src.byte(i - 1u64)) { open3 = false }
+                if open3 {
+                    let found3 = std.text.find_sub_in(src, i + 3u64, n, if b == 42u8 { "***" } else { "___" })
+                    if found3 is .Some(pos3) && pos3 > i + 3u64 {
+                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                        kind = kind ^ 3u8
+                        i += 3u64
+                        continue
+                    }
+                }
+            }
+        }
+        // Bold ** / __ and italic * / _.
+        if b == 42u8 || b == 95u8 {
+            if i + 1u64 < n && src.byte(i + 1u64) == b {
+                if (kind & 1u8) != 0u8 {
+                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                    kind = kind ^ 1u8
+                    i += 2u64
+                    continue
+                }
+                let open_ok = i + 2u64 < n && !md_is_ws(src.byte(i + 2u64))
+                if b == 95u8 && i > 0u64 && md_is_word_byte(src.byte(i - 1u64)) { open_ok = false }
+                if open_ok {
+                    let close = md_find_close(src, i + 2u64, b, true)
+                    if close > i + 2u64 && close < n {
+                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                        kind = kind ^ 1u8
+                        i += 2u64
+                        continue
+                    }
+                }
+            } else {
+                if (kind & 2u8) != 0u8 {
+                    let close_ok = true
+                    if b == 95u8 && i + 1u64 < n && md_is_word_byte(src.byte(i + 1u64)) { close_ok = false }
+                    if close_ok {
+                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                        kind = kind ^ 2u8
+                        i += 1u64
+                        continue
+                    }
+                } else {
+                    let italic_ok = i + 1u64 < n && !md_is_ws(src.byte(i + 1u64)) && src.byte(i + 1u64) != b
+                    if b == 95u8 && i > 0u64 && md_is_word_byte(src.byte(i - 1u64)) { italic_ok = false }
+                    if italic_ok {
+                        let close = md_find_close(src, i + 1u64, b, false)
+                        if close > i + 1u64 && close < n {
+                            let after_ok = b == 42u8 || close + 1u64 >= n || !md_is_word_byte(src.byte(close + 1u64))
+                            if after_ok {
+                                if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                                kind = kind ^ 2u8
+                                i += 1u64
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cl = md_char_len(b)
+        let end = if i + cl <= n { i + cl } else { n }
+        buf.push(src[i..end].clone())
+        i = end
+    }
+    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind) }
+    segs
+}
+
+// ---------- Inline layout (greedy word wrap with per-run styles) ----------
+priv fn md_font_of(th: MdTheme, kind: u8) -> ui.Font {
+    if kind == 1u8 { th.bold_f }
+    else if kind == 2u8 { th.italic_f }
+    else if kind == 3u8 { th.bi_f }
+    else if kind == 4u8 { th.code_f }
+    else if kind == 5u8 { th.link_f }
+    else { th.normal_f }
+}
+
+priv fn md_style_of(th: MdTheme, kind: u8) -> ui.StyleId {
+    if kind == 1u8 { th.bold_st }
+    else if kind == 2u8 { th.italic_st }
+    else if kind == 3u8 { th.bi_st }
+    else if kind == 4u8 { th.code_st }
+    else if kind == 5u8 { th.link_st }
+    else { th.normal_st }
+}
+
+priv fn md_pieces(segs: Vec<MdSeg>) -> Vec<MdPiece> {
+    let pieces: Vec<MdPiece> = []
+    let saw_space = false
+    for si in 0..segs.len() {
+        let seg = segs[si]
+        let t = seg.text
+        let m = t.len()
+        let i = 0u64
+        while i < m {
+            if md_is_ws(t.byte(i)) {
+                while i < m && md_is_ws(t.byte(i)) { i += 1u64 }
+                saw_space = true
+            } else {
+                let j = i
+                while j < m && !md_is_ws(t.byte(j)) { j += 1u64 }
+                pieces.push(MdPiece { text: t[i..j].clone(), kind: seg.kind, spaced: saw_space })
+                saw_space = false
+                i = j
+            }
+        }
+    }
+    pieces
+}
+
+priv fn md_break_word(
+    mut v: ui.View<Msg>,
+    mut lines: Vec<Vec<MdSeg>>,
+    mut cur: Vec<MdSeg>,
+    mut cur_w: f32,
+    word: Vec<MdSeg>,
+    th: MdTheme,
+    avail: f32,
+) {
+    for wi in 0..word.len() {
+        let run = word[wi]
+        let f = md_font_of(th, run.kind)
+        let t = run.text
+        let m = t.len()
+        let i = 0u64
+        while i < m {
+            let cl = md_char_len(t.byte(i))
+            let end = if i + cl <= m { i + cl } else { m }
+            let ch = t[i..end].clone()
+            let cw = v.measure_text(ch, f)
+            if cur.len() > 0u64 && cur_w + cw > avail {
+                lines.push(move cur)
+                cur = []
+                cur_w = 0.0
+            }
+            md_append(mut cur, ch, run.kind)
+            cur_w += cw
+            i = end
+        }
+    }
+}
+
+priv fn md_layout(mut v: ui.View<Msg>, segs: Vec<MdSeg>, th: MdTheme, avail: f32) -> Vec<Vec<MdSeg>> {
+    let lines: Vec<Vec<MdSeg>> = []
+    let cur: Vec<MdSeg> = []
+    let cur_w: f32 = 0.0
+    let width = if avail > 40.0 { avail } else { 40.0 }
+    let pieces = md_pieces(segs)
+    let space_w = v.measure_text(" ", th.space_f)
+    let pi = 0u64
+    while pi < pieces.len() {
+        let start = pi
+        let need_space = pieces[pi].spaced
+        let word: Vec<MdSeg> = []
+        let ww: f32 = 0.0
+        while pi < pieces.len() {
+            let p = pieces[pi]
+            if pi > start && p.spaced { break }
+            md_append(mut word, p.text.clone(), p.kind)
+            ww += v.measure_text(p.text, md_font_of(th, p.kind))
+            pi += 1u64
+        }
+        let gap = if cur.len() > 0u64 && need_space { space_w } else { 0.0 }
+        if ww > width {
+            if cur.len() > 0u64 {
+                lines.push(move cur)
+                cur = []
+                cur_w = 0.0
+            }
+            md_break_word(mut v, mut lines, mut cur, mut cur_w, word, th, width)
+        } else if cur.len() == 0u64 {
+            for k in 0..word.len() {
+                md_append(mut cur, word[k].text.clone(), word[k].kind)
+            }
+            cur_w = ww
+        } else if cur_w + gap + ww <= width {
+            if need_space { md_append(mut cur, " ", 0u8) }
+            for k in 0..word.len() {
+                md_append(mut cur, word[k].text.clone(), word[k].kind)
+            }
+            cur_w = cur_w + gap + ww
+        } else {
+            lines.push(move cur)
+            cur = []
+            for k in 0..word.len() {
+                md_append(mut cur, word[k].text.clone(), word[k].kind)
+            }
+            cur_w = ww
+        }
+    }
+    if cur.len() > 0u64 { lines.push(move cur) }
+    lines
+}
+
+priv fn md_paint_lines(mut v: ui.View<Msg>, lines: Vec<Vec<MdSeg>>, th: MdTheme) {
+    for li in 0..lines.len() {
+        let runs = lines[li]
+        v.row("l${li}", ui.Box { w: .Fill, align: .Baseline, gap: 0.0 }) { mut v =>
+            for ri in 0..runs.len() {
+                let r = runs[ri]
+                v.text_box("r${ri}", r.text, .Hug, .Hug, md_style_of(th, r.kind))
+            }
+        }
+    }
+}
+
+// Parse + wrap + paint inline content inside the current container.
+fn md_inline_paint(mut v: ui.View<Msg>, src: str, th: MdTheme, avail: f32) {
+    let segs = md_parse_inline(src)
+    let lines = md_layout(mut v, segs, th, avail)
+    if lines.len() == 0u64 {
+        v.text("empty", " ", th.normal_st)
+        return
+    }
+    md_paint_lines(mut v, lines, th)
+}
+
+// ---------- Themes ----------
+priv fn md_make(
+    mut v: ui.View<Msg>,
+    size: f32,
+    lh: f32,
+    color: ui.Color,
+    bold_color: ui.Color,
+    base_face: u8,
+    bold_face: u8,
+    italic_face: u8,
+    bi_face: u8,
+    code_face: u8,
+    code_size: f32,
+    code_color: ui.Color,
+    link_face: u8,
+    link_color: ui.Color,
+) -> MdTheme {
+    let fn_ = f_sans(size, base_face, lh)
+    let fb = f_sans(size, bold_face, lh)
+    let fi = f_sans(size, italic_face, lh)
+    let fbi = f_sans(size, bi_face, lh)
+    let fc = f_mono(code_size, code_face, lh)
+    let fl = f_sans(size, link_face, lh)
+    MdTheme {
+        normal_st: v.style(ui.Style { color: .Some(color), font: fn_ })
+        bold_st: v.style(ui.Style { color: .Some(bold_color), font: fb })
+        italic_st: v.style(ui.Style { color: .Some(color), font: fi })
+        bi_st: v.style(ui.Style { color: .Some(bold_color), font: fbi })
+        code_st: v.style(ui.Style { color: .Some(code_color), font: fc })
+        link_st: v.style(ui.Style { color: .Some(link_color), font: fl })
+        normal_f: fn_
+        bold_f: fb
+        italic_f: fi
+        bi_f: fbi
+        code_f: fc
+        link_f: fl
+        space_f: fn_
+    }
+}
+
+priv fn md_body_theme(mut v: ui.View<Msg>) -> MdTheme needs { UiPrefs } {
+    md_make(mut v, 14.0, 22.652, c_text(), c_hi(),
+        F_SANS, F_SANS_SEMI, F_SANS_ITALIC, F_SANS_SEMI_ITALIC,
+        F_MONO, 12.5, c_hi(), F_SANS_SEMI, c_add())
+}
+
+priv fn md_cell_theme(mut v: ui.View<Msg>, header: bool) -> MdTheme needs { UiPrefs } {
+    let col = if header { c_mute() } else { c_text() }
+    let base_face = if header { F_SANS_SEMI } else { F_SANS }
+    let bold_face = if header { F_SANS_SEMI } else { F_SANS_SEMI }
+    md_make(mut v, 13.0, 20.5, col, c_hi(),
+        base_face, bold_face, F_SANS_ITALIC, F_SANS_SEMI_ITALIC,
+        F_MONO, 11.6, c_hi(), F_SANS_SEMI, c_add())
+}
+
+priv fn md_head_theme(mut v: ui.View<Msg>, size: f32, lh: f32) -> MdTheme needs { UiPrefs } {
+    md_make(mut v, size, lh, c_hi(), c_hi(),
+        F_SANS_SEMI, F_SANS_BOLD, F_SANS_SEMI_ITALIC, F_SANS_BOLD_ITALIC,
+        F_MONO, size * 0.86, c_hi(), F_SANS_SEMI, c_add())
+}
+
+priv fn md_quote_theme(mut v: ui.View<Msg>) -> MdTheme needs { UiPrefs } {
+    md_make(mut v, 14.0, 22.652, c_mute(), c_text(),
+        F_SANS, F_SANS_SEMI, F_SANS_ITALIC, F_SANS_SEMI_ITALIC,
+        F_MONO, 12.5, c_text(), F_SANS_SEMI, c_add())
+}
+
+// ---------- Block helpers ----------
+priv fn md_is_fence(ts: str) -> bool {
+    ts.starts_with("```") || ts.starts_with("~~~")
+}
+
+priv fn md_heading_level(ts: str) -> u64 {
+    let n = ts.len()
+    let i = 0u64
+    while i < n && i < 6u64 && ts.byte(i) == 35u8 { i += 1u64 }
+    if i == 0u64 { return 0u64 }
+    if i == n { return i }
+    if md_is_ws(ts.byte(i)) { return i }
+    0u64
+}
+
+priv fn md_is_hr(ts: str) -> bool {
+    let n = ts.len()
+    if n < 3u64 { return false }
+    let ch = ts.byte(0u64)
+    if !(ch == 45u8 || ch == 42u8 || ch == 95u8) { return false }
+    let count = 0u64
+    for i in 0..n {
+        let b = ts.byte(i)
+        if b == ch { count += 1u64 }
+        else if !md_is_ws(b) { return false }
+    }
+    count >= 3u64
+}
+
+priv fn md_table_cells(line: str) -> Vec<str> {
+    let s = line.trim()
+    let n = s.len()
+    let lo = if n > 0u64 && s.byte(0u64) == 124u8 { 1u64 } else { 0u64 }
+    let hi = if n > lo && s.byte(n - 1u64) == 124u8 { n - 1u64 } else { n }
+    if hi <= lo { return [] }
+    let out: Vec<str> = []
+    let cur = ""
+    let in_code = false
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < hi && s.byte(i + 1u64) == 124u8 {
+            cur.push("|".clone())
+            i += 2u64
+            continue
+        }
+        if b == 96u8 { in_code = !in_code }
+        if b == 124u8 && !in_code {
+            out.push(cur.trim().clone())
+            cur = ""
+            i += 1u64
+            continue
+        }
+        let cl = md_char_len(b)
+        let end = if i + cl <= hi { i + cl } else { hi }
+        cur.push(s[i..end].clone())
+        i = end
+    }
+    out.push(cur.trim().clone())
+    out
+}
+
+priv fn md_is_table_sep(line: str) -> bool {
+    if !line.contains("|") && !line.contains("-") { return false }
+    let cells = md_table_cells(line)
+    if cells.len() == 0u64 { return false }
+    if !line.contains("|") { return false }
+    for ci in 0..cells.len() {
+        let c = cells[ci]
+        if c.is_empty() { return false }
+        let dash = false
+        for k in 0..c.len() {
+            let b = c.byte(k)
+            if b == 45u8 { dash = true }
+            else if b != 58u8 && !md_is_ws(b) { return false }
+        }
+        if !dash { return false }
+    }
+    true
+}
+
+priv fn md_is_table_start(lines: Vec<str>, i: u64) -> bool {
+    if i + 1u64 >= lines.len() { return false }
+    let head = lines[i]
+    if !head.contains("|") { return false }
+    md_is_table_sep(lines[i + 1u64])
+}
+
+priv fn md_bullet_len(ts: str) -> u64 {
+    if ts.len() >= 2u64 {
+        let b = ts.byte(0u64)
+        if (b == 45u8 || b == 42u8 || b == 43u8) && md_is_ws(ts.byte(1u64)) { return 1u64 }
+    }
+    0u64
+}
+
+priv fn md_ordered_len(ts: str) -> u64 {
+    let n = ts.len()
+    let i = 0u64
+    while i < n && md_is_digit(ts.byte(i)) { i += 1u64 }
+    if i > 0u64 && i + 1u64 < n && (ts.byte(i) == 46u8 || ts.byte(i) == 41u8) && md_is_ws(ts.byte(i + 1u64)) {
+        return i + 2u64
+    }
+    0u64
+}
+
+priv fn md_gap(mut v: ui.View<Msg>, key: str, h: f32) {
+    if h <= 0.0 { return }
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: h } })
+}
+
+// ---------- Code block ----------
+priv fn md_code_block(mut v: ui.View<Msg>, key: str, code_lines: Vec<str>, lang: str) needs { UiPrefs } {
+    let box_st = v.style(ui.Style { bg: .Some(c_up()), radius: 8.0 })
+    let tx_st = st_font(mut v, c_text(), f_mono(12.0, F_MONO, 21.85))
+    let cm_st = st_font(mut v, c_dim(), f_mono(12.0, F_MONO, 21.85))
+    let lg_st = st_font(mut v, c_dim(), f_mono(10.0, F_MONO, 14.0))
+    v.col(key, ui.Box {
+        w: .Fill
+        gap: 0.0
+        pad: ui.Insets { left: 13.0, top: 11.0, right: 13.0, bottom: 12.0 }
+        style: box_st
+    }) { mut v =>
+        if !lang.is_empty() {
+            v.row("lg", ui.Box {
+                w: .Fill
+                justify: .End
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 }
+            }) { mut v =>
+                v.text("t", lang, lg_st)
+            }
+        }
+        if code_lines.len() == 0u64 {
+            v.text("cl0", " ", tx_st)
+        }
+        for ci in 0..code_lines.len() {
+            let raw = code_lines[ci]
+            let line = if raw.is_empty() { " " } else { raw.clone() }
+            let trimmed = raw.trim_start()
+            let is_comment = trimmed.starts_with("#") || trimmed.starts_with("//")
+            let st = if is_comment { cm_st } else { tx_st }
+            v.text("cl${ci}", line, st)
+        }
+    }
+}
+
+// ---------- Table ----------
+priv fn md_table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, a_w: f32) needs { UiPrefs } {
+    if rows.len() == 0u64 { return }
+    let ncols = rows[0u64].len()
+    for r in 1..rows.len() {
+        if rows[r].len() > ncols { ncols = rows[r].len() }
+    }
+    if ncols == 0u64 { return }
+    let body_th = md_cell_theme(mut v, false)
+    let head_th = md_cell_theme(mut v, true)
+    // Natural width per column from measured inline runs.
+    let weights: Vec<f32> = []
+    for c in 0..ncols { weights.push(0.0) }
+    for r in 0..rows.len() {
+        for c in 0..ncols {
+            let cell = if c < rows[r].len() { rows[r][c] } else { "" }
+            let segs = md_parse_inline(cell)
+            let th = if r == 0u64 { head_th } else { body_th }
+            let w = 0.0
+            for si in 0..segs.len() {
+                let sg = segs[si]
+                if sg.kind == 4u8 { w += v.measure_text(sg.text, th.code_f) }
+                else if sg.kind == 5u8 { w += v.measure_text(sg.text, th.link_f) }
+                else if sg.kind == 1u8 || sg.kind == 3u8 { w += v.measure_text(sg.text, th.bold_f) }
+                else if sg.kind == 2u8 { w += v.measure_text(sg.text, th.italic_f) }
+                else { w += v.measure_text(sg.text, th.normal_f) }
+            }
+            let need = w + 22.0
+            if need > weights[c] { weights[c] = need }
+        }
+    }
+    let total: f32 = 0.0
+    for c in 0..ncols {
+        if weights[c] < 52.0 { weights[c] = 52.0 }
+        total += weights[c]
+    }
+    let widths: Vec<f32> = []
+    let fixed: Vec<bool> = []
+    for c in 0..ncols { widths.push(0.0); fixed.push(false) }
+    let min_w = if a_w / ncols.to_f32() >= 46.0 { 46.0 } else { a_w / ncols.to_f32() }
+    let remaining = a_w
+    let rem_w = total
+    for pass in 0..4u64 {
+        let changed = false
+        for c in 0..ncols {
+            if fixed[c] { continue }
+            let w = if rem_w > 0.0 { remaining * weights[c] / rem_w } else { remaining / ncols.to_f32() }
+            if w < min_w {
+                widths[c] = min_w
+                fixed[c] = true
+                changed = true
+            }
+        }
+        if changed {
+            let used = 0.0
+            let wsum = 0.0
+            for c in 0..ncols {
+                if fixed[c] { used += widths[c] } else { wsum += weights[c] }
+            }
+            let next_remaining = a_w - used
+            if next_remaining < 20.0 {
+                // Too narrow: just distribute evenly.
+                for c in 0..ncols { widths[c] = a_w / ncols.to_f32(); fixed[c] = true }
+                break
+            }
+            // Update running values for next pass.
+            // (Blood has no closure capture mutation, so recompute inline below.)
+            let rem_pass = next_remaining
+            let w_pass = wsum
+            let rw = if w_pass > 0.0 { w_pass } else { 1.0 }
+            for c in 0..ncols {
+                if !fixed[c] { widths[c] = rem_pass * weights[c] / rw }
+            }
+            break
+        }
+    }
+    // Re-normalize non-fixed columns to fill the available width exactly.
+    let fixed_sum = 0.0
+    let free_sum = 0.0
+    for c in 0..ncols {
+        if fixed[c] { fixed_sum += widths[c] } else { free_sum += weights[c] }
+    }
+    let free_space = a_w - fixed_sum
+    if free_space > 0.0 && free_sum > 0.0 {
+        for c in 0..ncols {
+            if !fixed[c] { widths[c] = free_space * weights[c] / free_sum }
+        }
+    }
+    let head_st = v.style(ui.Style { bg: .Some(c_up()), radius: 6.0 })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let line_st = v.style(ui.Style { bg: .Some(c_line()) })
+    let sep_st = v.style(ui.Style { bg: .Some(c_code_dim()) })
+    v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        for r in 0..rows.len() {
+            let row_st = if r == 0u64 { head_st } else { clear_st }
+            let th = if r == 0u64 { head_th } else { body_th }
+            v.row("tr${r}", ui.Box { w: .Fill, align: .Start, style: row_st }) { mut v =>
+                for c in 0..ncols {
+                    let cell = if c < rows[r].len() { rows[r][c] } else { "" }
+                    let cw = widths[c]
+                    let inner_w = cw - 16.0
+                    v.col("td${c}", ui.Box {
+                        w: .Fixed { pt: cw }
+                        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+                    }) { mut v =>
+                        md_inline_paint(mut v, cell, th, inner_w)
+                    }
+                }
+            }
+            if r == 0u64 {
+                v.rect("hs", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+            } else {
+                v.rect("rs${r}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            }
+        }
+    }
+}
+
+// ---------- List item ----------
+priv fn md_render_list_item(mut v: ui.View<Msg>, key: str, item: MdItem, th: MdTheme, a_w: f32) needs { UiPrefs } {
+    let pad_l = item.level.to_f32() * 18.0
+    let mw = if item.kind == 1u8 { 26.0 } else { 20.0 }
+    let content_w = a_w - pad_l - mw
+    let mk_col = if item.kind == 2u8 || item.kind == 3u8 { c_mute() } else { c_dim() }
+    let mk_font = if item.kind == 2u8 || item.kind == 3u8 { f_mono(10.5, F_MONO, 22.652) } else { f_sans(14.0, F_SANS, 22.652) }
+    let mk_st = st_font(mut v, mk_col, mk_font)
+    v.row(key, ui.Box {
+        w: .Fill
+        align: .Start
+        pad: ui.Insets { left: pad_l, top: 0.0, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        v.text_box("mk", item.marker, .Fixed { pt: mw }, .Hug, mk_st)
+        v.col("c", ui.Box { w: .Fixed { pt: if content_w > 60.0 { content_w } else { 60.0 } } }) { mut v =>
+            md_inline_paint(mut v, item.text, th, content_w)
+        }
+    }
+}
+
+// ---------- Block renderer ----------
+pub fn md_render(mut v: ui.View<Msg>, src: str, a_w: f32) needs { UiPrefs } {
+    if src.trim().is_empty() { return }
+    let lines = std.text.lines(src)
+    let n = lines.len()
+    let th = md_body_theme(mut v)
+    let quote_th = md_quote_theme(mut v)
+    let bar_st = v.style(ui.Style { bg: .Some(c_tree_line()) })
+    let hr_st = v.style(ui.Style { bg: .Some(c_line()) })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+
+    let i = 0u64
+    let para = ""
+    let ei = 0u64
+    let has_prev = false
+    let pending_gap: f32 = 0.0
+
+    // Helper pattern: emit pending gap before each block when needed.
+    while i < n {
+        let raw = lines[i]
+        let line = raw.trim_end()
+        if line.trim().is_empty() {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            i += 1u64
+            continue
+        }
+        let ts = raw.trim_start()
+        // Fenced code block.
+        if md_is_fence(ts) {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            let fence_b = ts.byte(0u64)
+            let raw_lang = ts.trim()
+            let lang = if raw_lang.len() > 3u64 { raw_lang[3u64..].trim().clone() } else { "" }
+            let code_lines: Vec<str> = []
+            let j = i + 1u64
+            while j < n {
+                let cl = lines[j]
+                let cts = cl.trim_start()
+                if cts.starts_with("```") || cts.starts_with("~~~") {
+                    if cts.byte(0u64) == fence_b {
+                        j += 1u64
+                        break
+                    }
+                }
+                code_lines.push(cl.clone())
+                j += 1u64
+            }
+            if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+            md_code_block(mut v, "e${ei}", code_lines, lang)
+            ei += 1u64
+            has_prev = true
+            pending_gap = 13.0
+            i = j
+            continue
+        }
+        // Heading.
+        let hl = md_heading_level(ts)
+        if hl > 0u64 {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            let top_gap: f32 = if has_prev { if hl <= 2u64 { 8.0 } else { 5.0 } } else { 0.0 }
+            if top_gap > 0.0 { md_gap(mut v, "gh${ei}", top_gap) }
+            let hsize = if hl == 1u64 { 20.0 } else if hl == 2u64 { 17.0 } else if hl == 3u64 { 15.0 } else { 14.0 }
+            let hlh = if hl == 1u64 { 27.0 } else if hl == 2u64 { 24.0 } else { 22.0 }
+            let hth = md_head_theme(mut v, hsize, hlh)
+            let htxt = ts[hl..].trim().trim_matches("#").trim().clone()
+            v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                md_inline_paint(mut v, htxt, hth, a_w)
+            }
+            ei += 1u64
+            has_prev = true
+            pending_gap = if hl <= 2u64 { 8.0 } else { 6.0 }
+            i += 1u64
+            continue
+        }
+        // Horizontal rule.
+        if md_is_hr(ts) {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+            v.rect("e${ei}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hr_st })
+            ei += 1u64
+            has_prev = true
+            pending_gap = 13.0
+            i += 1u64
+            continue
+        }
+        // Table.
+        if md_is_table_start(lines, i) {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            let rows: Vec<Vec<str>> = []
+            rows.push(md_table_cells(lines[i]))
+            // lines[i + 1] is the separator; skip it.
+            let j = i + 2u64
+            while j < n {
+                let tl = lines[j]
+                if tl.trim().is_empty() || !tl.contains("|") { break }
+                rows.push(md_table_cells(tl))
+                j += 1u64
+            }
+            if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+            md_table(mut v, "e${ei}", rows, a_w)
+            ei += 1u64
+            has_prev = true
+            pending_gap = 13.0
+            i = j
+            continue
+        }
+        // Blockquote.
+        if ts.starts_with(">") {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            let qtxt = ""
+            let j = i
+            while j < n {
+                let ql = lines[j].trim_start()
+                if !ql.starts_with(">") { break }
+                let body = ql[1u64..].clone()
+                if body.starts_with(" ") { body = body[1u64..].clone() }
+                if !qtxt.is_empty() { qtxt.push(" ") }
+                qtxt.push(body.trim().clone())
+                j += 1u64
+            }
+            if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+            v.row("e${ei}", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar_st })
+                v.col("qc", ui.Box {
+                    w: .Fill
+                    pad: ui.Insets { left: 13.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    md_inline_paint(mut v, qtxt, quote_th, a_w - 15.0)
+                }
+            }
+            ei += 1u64
+            has_prev = true
+            pending_gap = 13.0
+            i = j
+            continue
+        }
+        // List (consecutive items).
+        let bl = md_bullet_len(ts)
+        let ol = md_ordered_len(ts)
+        if bl > 0u64 || ol > 0u64 {
+            if !para.is_empty() {
+                if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+                v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+                    md_inline_paint(mut v, para, th, a_w)
+                }
+                ei += 1u64
+                has_prev = true
+                pending_gap = 13.0
+                para = ""
+            }
+            let items: Vec<MdItem> = []
+            let j = i
+            while j < n {
+                let rw = lines[j]
+                if rw.trim().is_empty() { break }
+                let tsj = rw.trim_start()
+                let b_len = md_bullet_len(tsj)
+                let o_len = md_ordered_len(tsj)
+                if b_len == 0u64 && o_len == 0u64 { break }
+                let lead = rw.len() - tsj.len()
+                let level = if lead >= 2u64 { lead / 2u64 } else { 0u64 }
+                let mlen = if b_len > 0u64 { b_len } else { o_len }
+                let content = tsj[mlen..].clone()
+                let marker = if b_len > 0u64 { "•".clone() } else { tsj[0u64..mlen - 1u64].clone() }
+                let ikind: u8 = if b_len > 0u64 { 0u8 } else { 1u8 }
+                let ctrim = content.trim_start()
+                if b_len > 0u64 && ctrim.len() >= 3u64 && ctrim.byte(0u64) == 91u8 && ctrim.byte(2u64) == 93u8 && md_is_ws(ctrim.byte(3u64)) {
+                    let ch = ctrim.byte(1u64)
+                    if ch == 32u8 || ch == 120u8 || ch == 88u8 {
+                        marker = if ch == 32u8 { "[ ]".clone() } else { "[x]".clone() }
+                        ikind = 2u8
+                        content = ctrim[4u64..].clone()
+                    }
+                }
+                // Continuation lines: indented, not a new marker.
+                let k2 = j + 1u64
+                while k2 < n {
+                    let cr = lines[k2]
+                    if cr.trim().is_empty() { break }
+                    let cts = cr.trim_start()
+                    let clead = cr.len() - cts.len()
+                    if clead < 2u64 { break }
+                    if md_bullet_len(cts) > 0u64 || md_ordered_len(cts) > 0u64 { break }
+                    // Heading/fence inside continuation ends list context.
+                    if md_is_fence(cts) || md_heading_level(cts) > 0u64 || cts.starts_with(">") { break }
+                    content.push(" ")
+                    content.push(cts.trim().clone())
+                    k2 += 1u64
+                }
+                items.push(MdItem { text: content, marker: marker, kind: ikind, level: level })
+                j = k2
+            }
+            let list_kind = if ol > 0u64 { 1u8 } else { 0u8 }
+            if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+            v.col("e${ei}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                for iti in 0..items.len() {
+                    let it = items[iti]
+                    md_render_list_item(mut v, "it${iti}", it, th, a_w)
+                }
+            }
+            let _ = list_kind
+            ei += 1u64
+            has_prev = true
+            pending_gap = 13.0
+            i = j
+            continue
+        }
+        // Paragraph line.
+        if !para.is_empty() { para.push(" ") }
+        para.push(line.trim().clone())
+        i += 1u64
+    }
+    if !para.is_empty() {
+        if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
+        v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
+            md_inline_paint(mut v, para, th, a_w)
+        }
+        let _ = clear_st
+    }
+}

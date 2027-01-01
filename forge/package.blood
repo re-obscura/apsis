@@ -1,0 +1,10 @@
+Package {
+    name: "apsis-forge"
+    version: "0.2.0"
+    entry: "apsis_forge.main"
+    deps: [
+        Dep { name: "motion" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+    ]
+}

@@ -1,0 +1,992 @@
+// Apsis Shell GUI — Tab 1: Агент (1:1 to apsis-shell-ui-mockup.html #v1).
+namespace apsis_shell
+
+priv fn agent_spin(spinner: u64) -> str {
+    let i = spinner % 10u64
+    "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[i * 3u64..i * 3u64 + 3u64].clone()
+}
+
+priv fn join_dot(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(" · ") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn status_glyph(st: BlockStatus, spinner: u64) -> (str, ui.Color) needs { UiPrefs } {
+    match st {
+        .Ok => ("·", c_mute())
+        .Err => ("✕", c_err())
+        .Run => (agent_spin(spinner), c_hi())
+        .Wait => ("?", c_mute())
+        .Queue => ("○", c_mute())
+        .Stop => ("−", c_mute())
+    }
+}
+
+// One `.t` line: border-left 1px, pad-left 13, mono 12/20.4, s(12) b(96) detail(Fill) em(Hug).
+priv fn t_line(
+    mut v: ui.View<Msg>,
+    key: str,
+    b: Block,
+    border_st: ui.StyleId,
+    glyph: str,
+    gcol: ui.Color,
+    title_col: ui.Color,
+    det_col: ui.Color,
+    meta_col: ui.Color,
+    hover_det: bool,
+    clickable: bool,
+    a_w: f32,
+) needs { UiPrefs } {
+    let f = f_mono(12.0, F_MONO, 20.4)
+    let g_st = st_font(mut v, gcol, f_mono_align(12.0, F_MONO, 20.4, .Center))
+    let b_st = st_font(mut v, title_col, f_mono(12.0, F_MONO_MED, 20.4))
+    let d_st = if hover_det {
+        v.style(ui.Style { color: .Some(det_col), hover_color: .Some(c_hi()), inherit_hover: true, font: f })
+    } else {
+        st_font(mut v, det_col, f)
+    }
+    let m_st = st_font(mut v, meta_col, f)
+    let em_w = v.measure_text(b.meta, f)
+    let avail = a_w - 4.0 - 1.0 - 13.0 - 12.0 - 10.0 - 96.0 - 10.0 - em_w - 10.0
+    let det = ellipsize(mut v, b.detail, f, avail)
+    v.row(key, ui.Box { w: .Fill, align: .Start, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: border_st })
+        v.col("in", ui.Box {
+            w: .Fill
+            pad: ui.Insets { left: 13.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.row("ln", ui.Box {
+                w: .Fill
+                align: .Start
+                gap: 10.0
+                pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 4.0 }
+            }) { mut v =>
+                if clickable { v.on_click(.ToggleReasoning(b.id)) }
+                v.text_box("s", glyph, .Fixed { pt: 12.0 }, .Hug, g_st)
+                v.text_box("b", b.title, .Fixed { pt: 96.0 }, .Hug, b_st)
+                v.text_box("d", det, .Fill, .Hug, d_st)
+                v.text("em", b.meta, m_st)
+            }
+        }
+    }
+}
+
+// `.t pre`: margin-left 22 inside `.t` (= 4 + 1 + 13 + 22 from `.a`), mb 6, mono 11.5/1.7.
+priv fn t_pre(mut v: ui.View<Msg>, key: str, txt: str) needs { UiPrefs } {
+    let st = st_font(mut v, c_mute(), f_mono(11.5, F_MONO, 21.85))
+    v.col(key, ui.Box {
+        w: .Fill
+        pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        v.text("tx", txt, st)
+    }
+}
+
+priv fn group_head(mut v: ui.View<Msg>, key: str, title: str, meta: str, a_w: f32) needs { UiPrefs } {
+    let l_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+    let r_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+    v.row(key, ui.Box {
+        w: .Fill
+        max_w: a_w
+        align: .Baseline
+        justify: .SpaceBetween
+        gap: 8.0
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 5.0 }
+    }) { mut v =>
+        v.text("l", title, l_st)
+        v.text("r", meta, r_st)
+    }
+}
+
+priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId, hi_st: ui.StyleId, spinner: u64, a_w: f32) needs { UiPrefs } {
+    match b.kind {
+        .Paragraph => {
+            v.col(key, ui.Box {
+                w: .Fill
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                md_render(mut v, b.body, a_w)
+            }
+        }
+        .Notice => {
+            let col = if b.level == "error" { c_err() } else { c_text() }
+            let st = st_font(mut v, col, f_sans(14.0, F_SANS, 22.652))
+            if b.level == "error" {
+                let err_line = v.style(ui.Style { bg: .Some(c_err()) })
+                v.row(key, ui.Box { w: .Fill, align: .Start }) { mut v =>
+                    v.rect("eb", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: err_line })
+                    v.col("ec", ui.Box {
+                        w: .Fill
+                        pad: ui.Insets { left: 13.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                    }) { mut v =>
+                        v.text("tx", b.body, st)
+                    }
+                }
+            } else {
+                v.col(key, ui.Box {
+                    w: .Fill
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.text("tx", b.body, st)
+                }
+            }
+        }
+        .Reasoning => {
+            let (glyph, gcol) = status_glyph(b.status, spinner)
+            t_line(mut v, key, b, tree_st, glyph, gcol, c_hi(), c_mute(), c_dim(), true, true, a_w)
+            if b.open && !b.body.is_empty() {
+                t_pre(mut v, "pre", b.body)
+            }
+        }
+        .Tool => {
+            let (glyph, gcol) = status_glyph(b.status, spinner)
+            let tcol = if b.status is .Queue || b.status is .Stop { c_dim() } else { c_hi() }
+            let mcol = if b.status is .Err { c_err() } else { c_dim() }
+            t_line(mut v, key, b, tree_st, glyph, gcol, tcol, c_mute(), mcol, false, true, a_w)
+            if b.open && !b.body.is_empty() {
+                t_pre(mut v, "pre", preview_str(b.body, 1600u64))
+            }
+        }
+        .Diff => {
+            let (glyph, gcol) = status_glyph(b.status, spinner)
+            let mcol = if b.status is .Err { c_err() } else { c_dim() }
+            t_line(mut v, key, b, tree_st, glyph, gcol, c_hi(), c_mute(), mcol, true, true, a_w)
+            if b.open {
+                let num_st = st_font(mut v, c_code_dim(), f_mono(11.5, F_MONO, 21.85))
+                let ctx_st = st_font(mut v, c_mute(), f_mono(11.5, F_MONO, 21.85))
+                let del_st = st_font(mut v, c_dim(), f_mono(11.5, F_MONO, 21.85))
+                let add_st = st_font(mut v, c_hi(), f_mono(11.5, F_MONO, 21.85))
+                v.col("diff", ui.Box {
+                    w: .Fill
+                    pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    for i in 0..b.diff_lines.len() {
+                        let dl = b.diff_lines[i]
+                        let tx_st = match dl.kind {
+                            .Remove => del_st
+                            .Add => add_st
+                            .Context => ctx_st
+                        }
+                        v.row("d${i}", ui.Box { w: .Fill, align: .Start, gap: 13.0 }) { mut v =>
+                            v.text("ln", "${dl.line_no}", num_st)
+                            v.text("tx", dl.text, tx_st)
+                        }
+                    }
+                }
+            }
+        }
+        .Approval => {
+            if b.approval_resolved {
+                let (glyph, gcol) = status_glyph(b.status, spinner)
+                let mcol = if b.status is .Err { c_err() } else { c_dim() }
+                t_line(mut v, key, b, tree_st, glyph, gcol, c_hi(), c_mute(), mcol, false, false, a_w)
+            } else {
+                let kbd_box_st = v.style(ui.Style {
+                    border: .Some(c_code_dim())
+                    border_w: 1.0
+                    radius: 4.0
+                    pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }
+                })
+                let kbd_st = st_font(mut v, c_hi(), f_mono(11.0, F_MONO, 14.0))
+                let first_st = v.style(ui.Style {
+                    color: .Some(c_hi())
+                    hover_color: .Some(c_hi())
+                    inherit_hover: true
+                    font: f_mono(12.0, F_MONO, 15.0)
+                })
+                let wait_st = v.style(ui.Style {
+                    color: .Some(c_mute())
+                    hover_color: .Some(c_hi())
+                    inherit_hover: true
+                    font: f_mono(12.0, F_MONO, 15.0)
+                })
+                t_line(mut v, key, b, hi_st, "?", c_mute(), c_hi(), c_hi(), c_dim(), false, false, a_w)
+                if !b.body.is_empty() {
+                    t_pre(mut v, "pre", preview_str(b.body, 240u64))
+                }
+                if b.reject_open {
+                    let rfst = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(ui.Color.clear())
+                        pressed_bg: .Some(ui.Color.clear())
+                        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        color: .Some(c_text())
+                        caret_ink: .Some(c_hi())
+                        font: f_sans(13.0, F_SANS, 18.0)
+                    })
+                    v.row("rej", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                        v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hi_st })
+                        v.col("rj", ui.Box {
+                            w: .Fill
+                            gap: 4.0
+                            pad: ui.Insets { left: 35.0, top: 5.0, right: 0.0, bottom: 4.0 }
+                        }) { mut v =>
+                            v.text("hint", loc("Причина отказа (необязательно) · Enter подтвердить · Esc назад", "Deny feedback (optional) · Enter to confirm · Esc to cancel"), wait_st)
+                            v.field("rejf", loc("Что сделать иначе…", "What to do differently…"), b.reject_text, ui.FieldSpec {
+                                w: .Fill
+                                h: .Fixed { pt: 22.0 }
+                                style: rfst
+                            }, { move txt => .SetRejectText(move txt) })
+                            v.on_key(.Enter, ui.Mods {}, .SubmitReject(b.id))
+                            v.on_key(.Escape, ui.Mods {}, .CancelReject)
+                        }
+                    }
+                } else {
+                    v.row("keys", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                        v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hi_st })
+                        v.row("btns", ui.Box {
+                            w: .Fill
+                            align: .Center
+                            gap: 21.0
+                            pad: ui.Insets { left: 35.0, top: 5.0, right: 0.0, bottom: 4.0 }
+                        }) { mut v =>
+                            v.row("y", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.ResolveApproval(b.id, 1i32))
+                                v.col("kb", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: kbd_box_st }) { mut v =>
+                                    v.text("t", "y", kbd_st)
+                                }
+                                v.text("t", loc("выполнить", "run"), first_st)
+                            }
+                            v.row("a", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.ResolveApproval(b.id, 2i32))
+                                v.col("kb", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: kbd_box_st }) { mut v =>
+                                    v.text("t", "a", kbd_st)
+                                }
+                                v.text("t", loc("всегда разрешить", "always allow"), wait_st)
+                            }
+                            v.row("n", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.RejectStart(b.id))
+                                v.col("kb", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: kbd_box_st }) { mut v =>
+                                    v.text("t", "n", kbd_st)
+                                }
+                                v.text("t", loc("отклонить", "deny"), wait_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Question => {
+            if b.question_answered {
+                let (glyph, gcol) = status_glyph(b.status, spinner)
+                t_line(mut v, key, b, tree_st, glyph, gcol, c_hi(), c_mute(), c_dim(), false, false, a_w)
+            } else {
+                let q_st = st_font(mut v, c_text(), f_sans(13.0, F_SANS, 20.5))
+                let hint_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                let lbl_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS, 19.0))
+                let dsc_st = st_font(mut v, c_mute(), f_sans(12.0, F_SANS, 18.0))
+                let kbd_box_st = v.style(ui.Style {
+                    border: .Some(c_code_dim())
+                    border_w: 1.0
+                    radius: 4.0
+                    pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }
+                })
+                let kbd_st = st_font(mut v, c_hi(), f_mono(11.0, F_MONO, 14.0))
+                let link_st = v.style(ui.Style {
+                    color: .Some(c_dim())
+                    hover_color: .Some(c_hi())
+                    inherit_hover: true
+                    font: f_mono(11.0, F_MONO, 14.0)
+                })
+                let link_hi_st = v.style(ui.Style {
+                    color: .Some(c_hi())
+                    hover_color: .Some(c_hi())
+                    inherit_hover: true
+                    font: f_mono(11.0, F_MONO, 14.0)
+                })
+                t_line(mut v, key, b, hi_st, "?", c_mute(), c_hi(), c_hi(), c_dim(), false, false, a_w)
+                v.row("qwrap", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                    v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hi_st })
+                    v.col("qin", ui.Box {
+                        w: .Fill
+                        gap: 6.0
+                        pad: ui.Insets { left: 13.0, top: 4.0, right: 0.0, bottom: 6.0 }
+                    }) { mut v =>
+                        v.col("qt", ui.Box { w: .Fill, pad: ui.Insets { left: 22.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.text("t", b.question_text, q_st)
+                        }
+                        for i in 0..b.question_options.len() {
+                            let picked = b.question_multi && b.question_picks.contains(i)
+                            let rbg = if picked { c_sel() } else { ui.Color.clear() }
+                            let opt_st = v.style(ui.Style {
+                                bg: .Some(rbg)
+                                hover_bg: .Some(c_sel())
+                                radius: 5.0
+                                pad: ui.Insets { left: 22.0, top: 4.0, right: 10.0, bottom: 4.0 }
+                            })
+                            v.row("qo${i}", ui.Box { w: .Fill, align: .Start, gap: 10.0, style: opt_st }) { mut v =>
+                                if b.question_multi {
+                                    v.on_click(.ToggleQuestionOption(b.id, i))
+                                } else {
+                                    v.on_click(.PickQuestion(b.id, i))
+                                }
+                                v.col("kb", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: kbd_box_st }) { mut v =>
+                                    if b.question_multi && picked {
+                                        v.text("t", "●", kbd_st)
+                                    } else {
+                                        v.text("t", "${i + 1u64}", kbd_st)
+                                    }
+                                }
+                                v.col("oc", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                                    v.text("l", b.question_options[i], lbl_st)
+                                    if i < b.question_descs.len() && !b.question_descs[i].is_empty() {
+                                        v.text("d", b.question_descs[i], dsc_st)
+                                    }
+                                }
+                            }
+                        }
+                        if b.question_other_open {
+                            let fst = v.style(ui.Style {
+                                bg: .Some(ui.Color.clear())
+                                hover_bg: .Some(ui.Color.clear())
+                                pressed_bg: .Some(ui.Color.clear())
+                                pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }
+                                color: .Some(c_text())
+                                caret_ink: .Some(c_hi())
+                                font: f_sans(13.0, F_SANS, 18.0)
+                            })
+                            v.row("qo_other", ui.Box {
+                                w: .Fill
+                                align: .Center
+                                gap: 10.0
+                                pad: ui.Insets { left: 22.0, top: 2.0, right: 0.0, bottom: 2.0 }
+                            }) { mut v =>
+                                v.col("kb", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: kbd_box_st }) { mut v =>
+                                    v.text("t", "…", kbd_st)
+                                }
+                                v.field("qcustom", loc("Свой ответ…", "Other answer…"), b.question_custom, ui.FieldSpec {
+                                    w: .Fill
+                                    h: .Fixed { pt: 20.0 }
+                                    style: fst
+                                }, { move txt => .SetQuestionCustom(b.id, move txt) })
+                                v.on_key(.Enter, ui.Mods {}, .SubmitQuestion(b.id))
+                            }
+                        }
+                        v.row("qh", ui.Box {
+                            w: .Fill
+                            align: .Center
+                            gap: 14.0
+                            pad: ui.Insets { left: 22.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        }) { mut v =>
+                            if b.question_multi {
+                                let n = b.question_picks.len()
+                                v.text("h", if is_en() { "${n} selected" } else { "выбрано: ${n}" }, hint_st)
+                                v.row("sub", ui.Box { w: .Hug, style: link_hi_st }) { mut v =>
+                                    v.on_click(.SubmitQuestion(b.id))
+                                    v.text("t", loc("Ответить", "Submit"), link_hi_st)
+                                }
+                            } else {
+                                v.text("h", loc("Выберите вариант — ответ уйдёт агенту", "Choose an option — the answer goes to the agent"), hint_st)
+                            }
+                            v.row("oth", ui.Box { w: .Hug, style: link_st }) { mut v =>
+                                v.on_click(.OpenQuestionOther(b.id))
+                                v.text("t", loc("Другой…", "Other…"), link_st)
+                            }
+                            v.row("skip", ui.Box { w: .Hug, style: link_st }) { mut v =>
+                                v.on_click(.SkipQuestion(b.id))
+                                v.text("t", loc("Пропустить", "Skip"), link_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn block_margin_bottom(b: Block) -> f32 {
+    match b.kind {
+        .Paragraph => 13.0
+        .Notice => 13.0
+        .Reasoning => if b.open && !b.body.is_empty() { 6.0 } else { 0.0 }
+        .Tool => if b.open && !b.body.is_empty() { 6.0 } else { 0.0 }
+        .Diff => if b.open && b.diff_lines.len() > 0u64 { 6.0 } else { 0.0 }
+        .Approval => 0.0
+        .Question => 0.0
+    }
+}
+
+priv fn t_gap(mut v: ui.View<Msg>, key: str, h: f32, clear_st: ui.StyleId) {
+    if h > 0.0 {
+        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: clear_st })
+    }
+}
+
+priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui.StyleId, hi_st: ui.StyleId, spacer_st: ui.StyleId, spinner: u64, col_w: f32) needs { UiPrefs } {
+    let a_w = col_w - 34.0
+    let g_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
+    let q_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS_SEMI, 22.652))
+    v.col("turn${ti}", ui.Box {
+        w: .Fill
+        pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: if last { 21.0 } else { 0.0 } }
+    }) { mut v =>
+        v.row("qrow", ui.Box { w: .Fill, align: .Start }) { mut v =>
+            v.text_box("g", "›", .Fixed { pt: 34.0 }, .Hug, g_st)
+            v.col("qc", ui.Box {
+                w: .Fill
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 13.0 }
+            }) { mut v =>
+                v.text("q", t.question, q_st)
+            }
+        }
+        v.row("arow", ui.Box { w: .Fill, align: .Start }) { mut v =>
+            v.text_box("g", "π", .Fixed { pt: 34.0 }, .Hug, g_st)
+            v.col("a", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                let cur_group: u64 = 0u64
+                let prev_margin: f32 = 0.0
+                for bi in 0..t.blocks.len() {
+                    let b = t.blocks[bi]
+                    let gid = b.group_id
+                    if gid != 0u64 {
+                        if gid != cur_group {
+                            let gap = if prev_margin > 21.0 { prev_margin } else { 21.0 }
+                            t_gap(mut v, "gs${bi}", gap, spacer_st)
+                            cur_group = gid
+                            prev_margin = 0.0
+                            group_head(mut v, "gh${bi}", b.group_title, b.group_meta, a_w)
+                        } else if prev_margin > 0.0 {
+                            t_gap(mut v, "bg${bi}", prev_margin, spacer_st)
+                            prev_margin = 0.0
+                        }
+                    } else {
+                        if cur_group != 0u64 {
+                            let gap = if prev_margin > 21.0 { prev_margin } else { 21.0 }
+                            t_gap(mut v, "ge${bi}", gap, spacer_st)
+                            cur_group = 0u64
+                            prev_margin = 0.0
+                        } else if prev_margin > 0.0 {
+                            t_gap(mut v, "bg${bi}", prev_margin, spacer_st)
+                            prev_margin = 0.0
+                        }
+                    }
+                    block_view(mut v, "b${bi}", b, tree_st, hi_st, spinner, a_w)
+                    prev_margin = block_margin_bottom(b)
+                }
+                if cur_group != 0u64 {
+                    let gap = if prev_margin > 21.0 { prev_margin } else { 21.0 }
+                    t_gap(mut v, "gend", gap, spacer_st)
+                } else if prev_margin > 0.0 {
+                    t_gap(mut v, "gend", prev_margin, spacer_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn mode_button(mut v: ui.View<Msg>, key: str, label: str, pressed: bool, move msg: Msg, hi_st: ui.StyleId, clear_st: ui.StyleId) needs { UiPrefs } {
+    let c = if pressed { c_hi() } else { c_dim() }
+    let st = v.style(ui.Style { color: .Some(c), hover_color: .Some(c_hi()), inherit_hover: true, font: f_sans(12.0, F_SANS, 19.416) })
+    let ul_st = if pressed { hi_st } else { clear_st }
+    v.col(key, ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, st)
+        v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st })
+    }
+}
+
+priv fn has_pending_question(s: State) -> bool {
+    for ti in 0..s.turns.len() {
+        for bi in 0..s.turns[ti].blocks.len() {
+            let b = s.turns[ti].blocks[bi]
+            if b.kind is .Question && !b.question_answered { return true }
+        }
+    }
+    false
+}
+
+priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let has_queue = s.queued.len() > 0u64
+    let queue_h = queue_panel_h(s)
+    let dock_h = 21.0 + 1.0 + 13.0 + queue_h + 22.652 + 13.0 + 19.416
+    let pline_st = v.style(ui.Style { bg: .Some(c_prompt_line()) })
+    let hi_st = v.style(ui.Style { bg: .Some(c_hi()) })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let fld_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pressed_bg: .Some(ui.Color.clear())
+        color: .Some(c_text())
+        caret_ink: .Some(c_hi())
+        font: f_sans(14.0, F_SANS, 22.652)
+        pad: ui.Insets.zero()
+    })
+    let g_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
+    let q_st = st_font(mut v, c_mute(), f_sans(12.0, F_SANS, 19.416))
+    let m_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 17.8))
+    let state_txt = if s.streaming && s.esc_armed {
+        loc("Esc ещё раз — стоп", "Esc again to stop")
+    } else if s.engine_starting && !s.streaming {
+        loc("… запуск движка", "… starting engine")
+    } else if has_pending_approval(s) && !s.streaming {
+        loc("? ждёт разрешения", "? awaiting approval")
+    } else if has_pending_question(s) && !s.streaming {
+        loc("? ждёт ответа", "? awaiting answer")
+    } else {
+        phase_label(s.phase)
+    }
+    let pending_appr = has_pending_approval(s)
+    let appr_id = pending_approval_id(s)
+    let reject_open = has_open_reject(s)
+    let send_col = if s.streaming || !s.draft.trim().is_empty() { c_hi() } else { c_dim() }
+    let send_st = v.style(ui.Style {
+        color: .Some(send_col)
+        hover_color: .Some(c_hi())
+        inherit_hover: true
+        font: f_sans(12.0, F_SANS, 19.416)
+    })
+    let send_txt = if s.streaming { loc("Стоп", "Stop") } else { loc("Отправить", "Send") }
+    let send_key = if s.streaming { "Esc" } else { "⏎" }
+    v.col("dock", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: dock_h }
+        pad: ui.Insets { left: LOG_X, top: 0.0, right: LOG_X, bottom: 21.0 }
+    }) { mut v =>
+        v.row("prompt_wrap", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+            v.col("prompt", ui.Box { w: .Fill, max_w: COL_MAX, gap: 0.0 }) { mut v =>
+                v.rect("pline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: pline_st })
+                v.col("pin", ui.Box {
+                    w: .Fill
+                    pad: ui.Insets { left: 0.0, top: 13.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    if has_queue {
+                        v.col("queue", ui.Box {
+                            w: .Fill
+                            gap: 0.0
+                            pad: ui.Insets { left: 34.0, top: 0.0, right: 0.0, bottom: 5.0 }
+                        }) { mut v =>
+                            let qshown = if s.queued.len() > 3u64 { 3u64 } else { s.queued.len() }
+                            for qi in 0..qshown {
+                                let qrow = s.queued[qi]
+                                let qact = v.style(ui.Style {
+                                    color: .Some(c_dim())
+                                    hover_color: .Some(c_hi())
+                                    inherit_hover: true
+                                    font: f_mono(11.0, F_MONO, 16.0)
+                                })
+                                let qtxt_f = f_mono(11.0, F_MONO, 16.0)
+                                let qshort = ellipsize(mut v, qrow.text.clone(), qtxt_f, 520.0)
+                                v.row("qr${qi}", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                                    v.row("qtx${qi}", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                        v.on_click(.QueueEdit(qi))
+                                        v.text("t", qshort, q_st)
+                                    }
+                                    v.row("qx${qi}", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                                        v.on_click(.QueueRemove(qi))
+                                        v.text("t", "×", qact)
+                                    }
+                                }
+                            }
+                            if s.queued.len() > 3u64 {
+                                v.text("qmore", if is_en() { "+${s.queued.len() - 3u64} more queued" } else { "ещё ${s.queued.len() - 3u64} в очереди" }, q_st)
+                            }
+                        }
+                    }
+                    v.row("in_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text_box("g", "›", .Fixed { pt: 34.0 }, .Hug, g_st)
+                        v.field("input", loc("Опишите задачу или наберите /", "Describe a task or type /"), s.draft,
+                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 23.0 }, style: fld_st },
+                            { move text => .SetDraft(move text) })
+                        v.on_input_masked(ui.InputMask.keys().with(.Text), |move ev| match ev.kind {
+                            .Text { text } => {
+                                if pending_appr && !reject_open && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.opt {
+                                    if text == "y" || text == "Y" { ui.Reply.Send(.ApproveLast(1i32)) }
+                                    else if text == "a" || text == "A" { ui.Reply.Send(.ApproveLast(2i32)) }
+                                    else if text == "n" || text == "N" { ui.Reply.Send(.RejectStart(appr_id)) }
+                                    else { ui.Reply.Pass }
+                                } else {
+                                    ui.Reply.Pass
+                                }
+                            }
+                            .Key { key, .. } => {
+                                if pending_appr && !reject_open && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.opt && !ev.mods.shift {
+                                    match key {
+                                        .Char { ch: 121u32 } => ui.Reply.Send(.ApproveLast(1i32)),
+                                        .Char { ch: 97u32 } => ui.Reply.Send(.ApproveLast(2i32)),
+                                        .Char { ch: 110u32 } => ui.Reply.Send(.RejectStart(appr_id)),
+                                        _ => ui.Reply.Pass
+                                    }
+                                } else {
+                                    ui.Reply.Pass
+                                }
+                            }
+                            _ => ui.Reply.Pass
+                        })
+                        v.on_key(.Enter, ui.Mods {}, .SendPrompt)
+                        v.on_key(.Tab, ui.Mods {}, .PickMentionSelected)
+                        v.on_key(.Up, ui.Mods {}, .SlashUp)
+                        v.on_key(.Down, ui.Mods {}, .SlashDown)
+                    }
+                    v.row("tools", ui.Box {
+                        w: .Fill
+                        align: .Center
+                        gap: 21.0
+                        pad: ui.Insets { left: 34.0, top: 13.0, right: 0.0, bottom: 0.0 }
+                    }) { mut v =>
+                        v.row("mode", ui.Box { w: .Hug, align: .Center, gap: 13.0 }) { mut v =>
+                            mode_button(mut v, "build", loc("Действие", "Act"), s.mode != "plan", .SetMode("build"), hi_st, clear_st)
+                            mode_button(mut v, "plan", loc("План", "Plan"), s.mode == "plan", .SetMode("plan"), hi_st, clear_st)
+                            if !s.demo {
+                                mode_button(mut v, "autonomy", loc("Полная автономия", "Full autonomy"), s.autonomy, .ToggleAutonomy, hi_st, clear_st)
+                            }
+                        }
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        if s.streaming && !s.draft.trim().is_empty() {
+                            let steer_st = v.style(ui.Style {
+                                color: .Some(c_hi())
+                                hover_color: .Some(c_text())
+                                inherit_hover: true
+                                font: f_sans(12.0, F_SANS, 19.416)
+                            })
+                            v.row("steer", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.SendSteer)
+                                v.text("t", loc("Вмешаться", "Steer"), steer_st)
+                            }
+                        }
+                        v.text("state", state_txt, m_st)
+                        v.row("send", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.on_click(if s.streaming { .CancelTurn } else { .SendPrompt })
+                            v.text("t", send_txt, send_st)
+                            v.text("i", send_key, send_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ctx_h2(mut v: ui.View<Msg>, total: u64, pct: f32, hi_st: ui.StyleId) needs { UiPrefs } {
+    let t_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.034))
+    let n_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+    let act_st = v.style(ui.Style {
+        color: .Some(c_hi())
+        hover_color: .Some(c_text())
+        inherit_hover: true
+        font: f_mono(12.0, F_MONO, 15.0)
+    })
+    v.row("h2", ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.text("t", loc("Контекст", "Context"), t_st)
+        v.row("r", ui.Box { w: .Hug, align: .Start, gap: 4.0 }) { mut v =>
+            if pct >= 85.0 {
+                let warn_st = st_font(mut v, c_err(), f_mono(11.0, F_MONO, 14.0))
+                v.text("w", "${pct.to_i32()}% · ", warn_st)
+            }
+            v.text("u", fmt_ctx_used(total), n_st)
+            v.text("d", " · ", n_st)
+            v.col("act", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                v.on_click(.CompactNow)
+                v.text("t", loc("Сжать", "Compact"), act_st)
+                v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hi_st })
+            }
+        }
+    }
+}
+
+priv fn legend_row(mut v: ui.View<Msg>, key: str, i: u64, tok: u64, on: bool, bar_w: f32, line_st: ui.StyleId, on_bg: ui.StyleId, off_bg: ui.StyleId, hi_st: ui.StyleId, mute_st: ui.StyleId) needs { UiPrefs } {
+    let val = if tok < 1000u64 { "${tok}" } else { "${fmt_fixed1(tok.to_f32() / 1000.0)}k" }
+    let lcol = if on { c_hi() } else { c_text() }
+    let fcol = if on { c_hi() } else { c_mute() }
+    let l_st = st_font(mut v, lcol, f_sans(12.0, F_SANS, 19.416))
+    let v_st = st_mono_align(mut v, c_mute(), 11.0, F_MONO, 19.416, .Right)
+    let fill_st = if on { hi_st } else { mute_st }
+    let bg_st = if on { on_bg } else { off_bg }
+    let frac = clamp_f32(tok.to_f32() / 36000.0, 0.0, 1.0)
+    let idx = i.to_i32()
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 21.416 }
+        align: .Center
+        gap: 13.0
+        style: bg_st
+    }) { mut v =>
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
+            .Move => ui.Reply.Send(.HoverSpiral(idx))
+            .Leave => ui.Reply.Send(.HoverSpiral(-1i32))
+            _ => ui.Reply.Pass
+        })
+        v.on_click(.HoverSpiral(idx))
+        v.text_box("l", ctx_label(i), .Fixed { pt: 110.0 }, .Hug, l_st)
+        v.stack("bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 2.0 } }) { mut v =>
+            v.rect("trk", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: line_st })
+            v.rect("fil", ui.Box { w: .Fixed { pt: bar_w * frac }, h: .Fixed { pt: 2.0 }, style: fill_st })
+        }
+        v.text_box("v", val, .Fixed { pt: 44.0 }, .Hug, v_st)
+    }
+}
+
+priv fn ctx_view(s: State, top_h: f32, ctx_w: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let hl = s.spiral_hover
+    let h2_h = 21.04
+    let legend_h = 7.0 * 21.416
+    let map_h = if top_h - 42.0 - h2_h - legend_h - 16.0 > 40.0 {
+        top_h - 42.0 - h2_h - legend_h - 16.0
+    } else {
+        40.0
+    }
+    let map_w = ctx_w
+    let bar_w = map_w - 110.0 - 44.0 - 26.0
+    let (p85x, p85y) = spiral_85_pos(map_w, map_h)
+    let px = if p85x > 0.0 { p85x } else { 0.0 }
+    let py_raw = p85y - 8.5
+    let py = if py_raw > 0.0 { py_raw } else { 0.0 }
+    let ctx_snapshot = s.context
+
+    let line_st = v.style(ui.Style { bg: .Some(c_line()) })
+    let hi_st = v.style(ui.Style { bg: .Some(c_hi()) })
+    let mute_st = v.style(ui.Style { bg: .Some(c_mute()) })
+    let up_st = v.style(ui.Style { bg: .Some(c_up()) })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let p85_st = st_mono(mut v, c_dim(), 10.0, F_MONO, 14.0)
+    let tip_st = st_mono(mut v, c_hi(), 11.0, F_MONO, 17.8)
+
+    v.col("ctx", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: top_h }
+        pad: ui.Insets.xy(34.0, 21.0)
+    }) { mut v =>
+        let total_ctx = ctx_total(s.context)
+        let pct_ctx = if s.telemetry.context_max > 0u64 { total_ctx.to_f32() / s.telemetry.context_max.to_f32() * 100.0 } else { 0.0 }
+        ctx_h2(mut v, total_ctx, pct_ctx, hi_st)
+        v.col("map_wrap", ui.Box {
+            w: .Fill
+            pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 }
+        }) { mut v =>
+            v.stack("map", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h } }) { mut v =>
+                v.col("tris", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h } }) { mut v =>
+                    let tris = build_spiral_tris(map_w, map_h, s.context, hl)
+                    v.tris(tris.view_of())
+                }
+                v.canvas("mark", ui.Size { w: map_w, h: map_h }) { mut c, _ =>
+                    paint_spiral_marker(mut c)
+                }
+                v.rect("hit", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h }, style: clear_st })
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
+                    .Move => {
+                        let hit = spiral_hit(map_w, map_h, ctx_snapshot, e.x, e.y)
+                        if hit >= 0i32 { ui.Reply.Send(.HoverSpiral(hit)) } else { ui.Reply.Pass }
+                    }
+                    .Leave => ui.Reply.Send(.HoverSpiral(-1i32))
+                    _ => ui.Reply.Pass
+                })
+                v.col("p85", ui.Box {
+                    w: .Fixed { pt: map_w }
+                    h: .Fixed { pt: map_h }
+                    pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.text("t", "85%", p85_st)
+                }
+                v.col("tipw", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h }, justify: .End }) { mut v =>
+                    if hl >= 0i32 {
+                        let j = hl.to_u64()
+                        v.text("tip", "${ctx_label(j)} · ${fmt_u_sp(ctx_at(ctx_snapshot, j))}", tip_st)
+                    }
+                }
+            }
+        }
+        v.col("legend", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+            for i in 0..7u64 {
+                legend_row(mut v, "lg${i}", i, ctx_at(s.context, i), hl == i.to_i32(),
+                    bar_w, line_st, up_st, clear_st, hi_st, mute_st)
+            }
+        }
+    }
+}
+
+priv fn side_h2(mut v: ui.View<Msg>, key: str, title: str, right: str) needs { UiPrefs } {
+    let t_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.034))
+    let r_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+    v.row(key, ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.text("l", title, t_st)
+        v.text("r", right, r_st)
+    }
+}
+
+priv fn todo_rows(mut v: ui.View<Msg>, key: str, s: State) needs { UiPrefs } {
+    v.col(key, ui.Box {
+        w: .Fill
+        pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 13.0 }
+    }) { mut v =>
+        for i in 0..s.todos.len() {
+            let td = s.todos[i]
+            let (mark, col) = match td.status {
+                .Completed => ("●", c_dim())
+                .InProgress => ("◐", c_hi())
+                .Pending => ("○", c_mute())
+            }
+            let m_st = st_font(mut v, col, f_sans(12.0, F_SYM, 19.416))
+            let x_st = st_font(mut v, col, f_sans(12.0, F_SANS, 19.416))
+            let extra = if td.status is .InProgress && !td.active_form.is_empty() {
+                " · ${td.active_form}"
+            } else if !td.blocked.is_empty() {
+                " · ⟂ ${td.blocked}"
+            } else {
+                ""
+            }
+            v.row("t${i}", ui.Box { w: .Fill, align: .Baseline, gap: 8.0 }) { mut v =>
+                v.text_box("m", mark, .Hug, .Hug, m_st)
+                v.text("x", "${td.content}${extra}", x_st)
+            }
+        }
+    }
+}
+
+priv fn subagent_rows(mut v: ui.View<Msg>, key: str, s: State) needs { UiPrefs } {
+    let em_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+    v.col(key, ui.Box {
+        w: .Fill
+        pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 13.0 }
+    }) { mut v =>
+        for i in 0..s.subagents.len() {
+            let sa = s.subagents[i]
+            let (mark, mcol, ncol) = match sa.state {
+                .Done => ("●", c_dim(), c_dim())
+                .Run => ("◐", c_hi(), c_hi())
+                .Queue => ("○", c_mute(), c_mute())
+                .Failed => ("✕", c_err(), c_err())
+            }
+            let m_face = if mark == "✕" { F_SYM_DJV } else { F_SYM }
+            let m_st = st_font(mut v, mcol, f_sans(12.0, m_face, 19.416))
+            let n_st = st_font(mut v, ncol, f_sans(12.0, F_SANS, 19.416))
+            v.row("s${i}", ui.Box { w: .Fill, align: .Baseline, gap: 8.0 }) { mut v =>
+                v.text_box("m", mark, .Hug, .Hug, m_st)
+                v.text("n", sa.name, n_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                v.text("em", sa.meta, em_st)
+            }
+        }
+    }
+}
+
+priv fn model_cell(mut v: ui.View<Msg>, s: State) needs { UiPrefs } {
+    let h2_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.034))
+    let num_st = st_font(mut v, c_hi(), f_mono(34.0, F_MONO_LIGHT, 40.8))
+    let small_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 13.2))
+    let dt_st = st_font(mut v, c_dim(), f_mono(12.0, F_MONO, 15.0))
+    let dd_st = st_font(mut v, c_text(), f_mono(12.0, F_MONO, 15.0))
+    v.col("model", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        v.text("h2", loc("Модель", "Model"), h2_st)
+        v.row("num", ui.Box { w: .Fill, align: .Baseline, gap: 8.0 }) { mut v =>
+            v.text("v", fmt_1(s.telemetry.decode_tok_s), num_st)
+            v.text("u", "tok/s", small_st)
+        }
+        v.col("dl", ui.Box {
+            w: .Fill
+            gap: 3.0
+            pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.row("r0", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                v.text("dt", "TTFT", dt_st)
+                v.text("dd", fmt_ms_or_s(s.telemetry.ttft_ms), dd_st)
+            }
+            v.row("r1", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                v.text("dt", loc("KV-кэш", "KV cache"), dt_st)
+                v.text("dd", "${fmt_1(s.telemetry.kv_hit_pct)}%", dd_st)
+            }
+            v.row("r2", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                v.text("dt", loc("префикс", "prefix"), dt_st)
+                v.text("dd", "${s.telemetry.prefix_tokens}", dd_st)
+            }
+        }
+    }
+}
+
+priv fn sub_view(s: State, bot_h: f32, side_w: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let left_w = side_w * INV_PHI
+    let right_w = side_w - left_w - 1.0
+    let line_st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.col("sub", ui.Box { w: .Fill, h: .Fixed { pt: bot_h }, gap: 0.0 }) { mut v =>
+        v.rect("top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+        v.row("cells", ui.Box { w: .Fill, h: .Fixed { pt: bot_h - 1.0 } }) { mut v =>
+            v.col("sub_l", ui.Box {
+                w: .Fixed { pt: left_w }
+                h: .Fixed { pt: bot_h - 1.0 }
+                pad: ui.Insets.xy(34.0, 21.0)
+            }) { mut v =>
+                side_h2(mut v, "h2t", loc("Задачи", "Tasks"), todo_done_label(s))
+                todo_rows(mut v, "todo", s)
+                side_h2(mut v, "h2s", loc("Субагенты", "Subagents"), subagent_running_label(s))
+                subagent_rows(mut v, "subagents", s)
+            }
+            v.rect("divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: bot_h - 1.0 }, style: line_st })
+            v.col("sub_r", ui.Box {
+                w: .Fixed { pt: right_w }
+                h: .Fixed { pt: bot_h - 1.0 }
+                pad: ui.Insets.xy(21.0, 21.0)
+            }) { mut v =>
+                model_cell(mut v, s)
+            }
+        }
+    }
+}
+
+pub fn draw_agent(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+    let left_w = vw * INV_PHI
+    let side_w = vw - left_w
+    let side_inner = side_w - 1.0
+    let top_h = vh * INV_PHI
+    let bot_h = vh - top_h
+    let col_w = if left_w - 2.0 * LOG_X < COL_MAX { left_w - 2.0 * LOG_X } else { COL_MAX }
+    let has_queue = s.queued.len() > 0u64
+    let queue_h = queue_panel_h(s)
+    let dock_h = 21.0 + 1.0 + 13.0 + queue_h + 22.652 + 13.0 + 19.416
+    let log_h = vh - dock_h
+
+    let line_st = v.style(ui.Style { bg: .Some(c_line()) })
+    let tree_st = v.style(ui.Style { bg: .Some(c_tree_line()) })
+    let hi_st = v.style(ui.Style { bg: .Some(c_hi()) })
+    let spacer_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+
+    v.row("agent", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh } }) { mut v =>
+        v.col("chat", ui.Box { w: .Fixed { pt: left_w }, h: .Fixed { pt: vh } }) { mut v =>
+            v.stack("chatstack", ui.Box { w: .Fill, h: .Fixed { pt: log_h } }) { mut v =>
+                v.scroll("log", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets { left: LOG_X, top: 0.0, right: LOG_X, bottom: 0.0 }
+                }) { mut v =>
+                    v.row("col_wrap", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                        v.col("col", ui.Box { w: .Fill, max_w: COL_MAX }) { mut v =>
+                            for ti in 0..s.turns.len() {
+                                turn_view(mut v, ti, s.turns[ti], ti == s.turns.len() - 1u64,
+                                    tree_st, hi_st, spacer_st, s.spinner, col_w)
+                            }
+                        }
+                    }
+                }
+                if !s.autoscroll && s.log_max > s.log_off + 8.0 {
+                    let jump_st = v.style(ui.Style {
+                        bg: .Some(c_up())
+                        hover_bg: .Some(c_sel())
+                        border: .Some(c_dialog_border())
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets { left: 11.0, top: 5.0, right: 11.0, bottom: 5.0 }
+                    })
+                    let jump_tx = st_font(mut v, c_hi(), f_sans(12.0, F_SANS, 18.0))
+                    v.col("jumpwrap", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .End
+                        justify: .End
+                        pad: ui.Insets { left: 0.0, top: 0.0, right: 21.0, bottom: 11.0 }
+                    }) { mut v =>
+                        v.row("jumpbtn", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: jump_st }) { mut v =>
+                            v.on_click(.JumpLatest)
+                            v.text("t", loc("↓ К последнему", "↓ Jump to latest"), jump_tx)
+                        }
+                    }
+                }
+            }
+            dock_view(s, mut v)
+        }
+        v.rect("side_border", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: vh }, style: line_st })
+        v.col("side", ui.Box { w: .Fixed { pt: side_inner }, h: .Fixed { pt: vh } }) { mut v =>
+            ctx_view(s, top_h, side_inner - 68.0, mut v)
+            sub_view(s, bot_h, side_inner, mut v)
+        }
+    }
+}

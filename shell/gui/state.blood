@@ -1,0 +1,761 @@
+// Apsis Shell UI — application state, messages, demo fixture (1:1 to apsis-shell-ui-mockup.html), and helpers.
+namespace apsis_shell
+
+pub const DEFAULT_PORT: u16 = 8790u16
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Agent, Monitor, Extensions, States }
+
+@derive(Copy, Eq, Show)
+pub enum BlockStatus { Ok, Err, Run, Wait, Queue, Stop }
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { Paragraph, Reasoning, Tool, Diff, Approval, Notice, Question }
+
+@derive(Copy, Eq, Show)
+pub enum DiffKind { Context, Add, Remove }
+
+@derive(Copy, Eq, Show)
+pub enum TodoStatusKind { Pending, InProgress, Completed }
+
+@derive(Copy, Eq, Show)
+pub enum SubagentState { Done, Run, Queue, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum SessionPhase { Idle, Thinking, Tool, Approval, Compacting, Offline, Interrupted }
+
+pub struct DiffLine {
+    pub kind: DiffKind = .Context
+    pub line_no: u64 = 0u64
+    pub text: str = ""
+}
+
+pub struct DiffFileRow {
+    pub path: str = ""
+    pub status: str = "modified"
+    pub added: u64 = 0u64
+    pub removed: u64 = 0u64
+    pub lines: Vec<DiffLine> = []
+}
+
+pub struct Block {
+    pub id: u64 = 0u64
+    pub kind: BlockKind = .Paragraph
+    pub group_id: u64 = 0u64
+    pub group_title: str = ""
+    pub group_meta: str = ""
+    pub status: BlockStatus = .Ok
+    pub title: str = ""
+    pub detail: str = ""
+    pub meta: str = ""
+    pub body: str = ""
+    pub level: str = "info"
+    pub open: bool = false
+    pub tool: str = ""
+    pub call_id: str = ""
+    pub approval_id: str = ""
+    pub approval_resolved: bool = false
+    pub approval_choice: i32 = 0i32
+    pub tokens: u64 = 0u64
+    pub diff_lines: Vec<DiffLine> = []
+    pub question_id: str = ""
+    pub question_text: str = ""
+    pub question_header: str = ""
+    pub question_options: Vec<str> = []
+    pub question_descs: Vec<str> = []
+    pub question_selected: i64 = -1i64
+    pub question_answered: bool = false
+    pub question_answer: str = ""
+    pub question_cancelled: bool = false
+    pub question_multi: bool = false
+    pub question_picks: Vec<u64> = []
+    pub question_other_open: bool = false
+    pub question_custom: str = ""
+    pub reject_open: bool = false
+    pub reject_text: str = ""
+}
+
+pub struct CommandRow {
+    pub name: str = ""
+    pub description: str = ""
+    pub hint: str = ""
+    pub source: str = "builtin"
+    pub kind: str = "local"
+}
+
+pub struct QuestionOption {
+    pub label: str = ""
+    pub desc: str = ""
+}
+
+pub struct Turn {
+    pub id: u64 = 0u64
+    pub question: str = ""
+    pub blocks: Vec<Block> = []
+    pub streaming: bool = false
+}
+
+pub struct TodoRow {
+    pub content: str = ""
+    pub status: TodoStatusKind = .Pending
+    pub active_form: str = ""
+    pub blocked: str = ""
+}
+
+pub struct SubagentRow {
+    pub name: str = ""
+    pub state: SubagentState = .Queue
+    pub meta: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContextData {
+    pub system: u64 = 0u64
+    pub tools: u64 = 0u64
+    pub messages: u64 = 0u64
+    pub reasoning: u64 = 0u64
+    pub files: u64 = 0u64
+    pub shell: u64 = 0u64
+    pub subagents: u64 = 0u64
+}
+
+pub fn ctx_total(c: ContextData) -> u64 {
+    c.system + c.tools + c.messages + c.reasoning + c.files + c.shell + c.subagents
+}
+
+pub fn ctx_at(c: ContextData, i: u64) -> u64 {
+    if i == 0u64 { return c.system }
+    if i == 1u64 { return c.tools }
+    if i == 2u64 { return c.messages }
+    if i == 3u64 { return c.reasoning }
+    if i == 4u64 { return c.files }
+    if i == 5u64 { return c.shell }
+    c.subagents
+}
+
+pub fn ctx_set(c: ContextData, i: u64, v: u64) -> ContextData {
+    if i == 0u64 { ContextData { system: v, ..c } }
+    else if i == 1u64 { ContextData { tools: v, ..c } }
+    else if i == 2u64 { ContextData { messages: v, ..c } }
+    else if i == 3u64 { ContextData { reasoning: v, ..c } }
+    else if i == 4u64 { ContextData { files: v, ..c } }
+    else if i == 5u64 { ContextData { shell: v, ..c } }
+    else { ContextData { subagents: v, ..c } }
+}
+
+pub fn ctx_compact(c: ContextData) -> ContextData {
+    // Mockup compact(): [3,4,5] tokens *= .2 (Размышления, Файлы, Shell).
+    ContextData {
+        reasoning: (c.reasoning.to_f32() * 0.2).to_u64()
+        files: (c.files.to_f32() * 0.2).to_u64()
+        shell: (c.shell.to_f32() * 0.2).to_u64()
+        ..c
+    }
+}
+
+pub fn ctx_label(i: u64) -> str needs { UiPrefs } {
+    if i == 0u64 { return loc("Система", "System") }
+    if i == 1u64 { return loc("Инструменты", "Tools") }
+    if i == 2u64 { return loc("Сообщения", "Messages") }
+    if i == 3u64 { return loc("Размышления", "Reasoning") }
+    if i == 4u64 { return loc("Файлы", "Files") }
+    if i == 5u64 { return "Shell" }
+    loc("Субагенты", "Subagents")
+}
+
+pub fn ctx_alpha(i: u64) -> f32 {
+    if i == 1u64 { return 0.42 }
+    if i == 2u64 { return 0.95 }
+    if i == 3u64 { return 0.5 }
+    if i == 4u64 { return 0.85 }
+    if i == 5u64 { return 0.38 }
+    1.0
+}
+
+pub struct StepRow {
+    pub step_index: u64 = 0u64
+    pub prompt_tokens: u64 = 0u64
+    pub reused_tokens: u64 = 0u64
+    pub hit_pct: f32 = 0.0
+    pub ttft_ms: f32 = 0.0
+    pub decode_ms: f32 = 0.0
+    pub tok_s: f32 = 0.0
+}
+
+pub struct DraftEntry {
+    pub id: str = ""
+    pub text: str = ""
+}
+
+pub struct QueuedRow {
+    pub id: str = ""
+    pub text: str = ""
+}
+
+pub struct SessionItem {
+    pub id: str = ""
+    pub title: str = ""
+    pub model: str = "qwen4-35b-a3b"
+    pub turns: u64 = 0u64
+}
+
+pub struct McpServerRow {
+    pub name: str = ""
+    pub transport: str = "stdio"
+    pub endpoint: str = ""
+    pub connected: bool = false
+    pub tools_count: u64 = 0u64
+    pub resources_count: u64 = 0u64
+    pub error: str = ""
+    pub note: str = ""
+}
+
+pub struct SkillRow {
+    pub name: str = ""
+    pub root: str = ".apsis"
+    pub description: str = ""
+    pub path: str = ""
+}
+
+pub struct TelemetryState {
+    pub connected: bool = false
+    pub loaded: bool = false
+    pub engine_running: bool = false
+    pub model: str = "qwen4-35b-a3b"
+    pub variant: str = "sc117-gsq-iq3_s"
+    pub effort: str = "high"
+    pub engine_state: str = "idle"
+    pub kv_hit_pct: f32 = 0.0
+    pub prefix_tokens: u64 = 925u64
+    pub context_used: u64 = 0u64
+    pub context_max: u64 = 262144u64
+    pub prefill_pct: f32 = 0.0
+    pub decode_tok_s: f32 = 0.0
+    pub ttft_ms: f32 = 0.0
+    pub autonomy: bool = false
+    pub prompt_tokens: u64 = 0u64
+    pub reused_tokens: u64 = 0u64
+    pub vram_used_gb: f32 = 0.0
+    pub vram_budget_gb: f32 = 0.0
+    pub slots_total: u64 = 0u64
+    pub cache_swaps: u64 = 0u64
+    pub expert_hit_rate: f32 = 0.0
+    pub gpu_name: str = "RTX 2060"
+    pub gpu_temp_c: f32 = 0.0
+    pub gpu_power_w: f32 = 0.0
+    pub ram_used_gb: f32 = 0.0
+    pub ram_total_gb: f32 = 0.0
+    pub mode: str = "build"
+    pub phase: str = "idle"
+    pub queue_len: u64 = 0u64
+    pub active_session_id: str = ""
+    pub context: ContextData = ContextData {}
+    pub todos: Vec<TodoRow> = []
+    pub subagents: Vec<SubagentRow> = []
+    pub step_metrics: Vec<StepRow> = []
+}
+
+pub enum BgEvent {
+    TelemetryOk { stats: TelemetryState }
+    TelemetryDown
+    SessionsOk { sessions: Vec<SessionItem> }
+    McpOk { servers: Vec<McpServerRow> }
+    SkillsOk { skills: Vec<SkillRow> }
+    HistoryOk { session_id: str, turns: Vec<Turn>, todos: Vec<TodoRow>, steps: Vec<StepRow>, context: ContextData, mode: str }
+    SseReasoning { text: str }
+    SseContent { text: str }
+    SseToolStart { call_id: str, name: str, args: str }
+    SseToolFinish {
+        call_id: str,
+        name: str,
+        output: str,
+        is_error: bool,
+        cancelled: bool,
+        duration_ms: f32,
+        exit_code: i32,
+        tokens: u64,
+        added: u64,
+        removed: u64,
+        diff_file: str,
+        diffs: Vec<DiffLine>,
+    }
+    SseApproval { request_id: str, tool: str, summary: str, details: str }
+    SseApprovalResolved { request_id: str, approved: bool }
+    SseStepFinish { step: StepRow, ttft_ms: f32, tok_s: f32, hit_pct: f32, tier: str, context: ContextData }
+    SseTodos { todos: Vec<TodoRow> }
+    SseMode { mode: str, goal: str }
+    SseCompacted { tokens_before: u64, tokens_after: u64 }
+    SseNotice { level: str, text: str }
+    SseDone { error: str, cancelled: bool }
+    ActionDone { kind: u8, msg: str }
+    ActionErr { kind: u8, msg: str }
+    SessionCreated { id: str, title: str }
+    CommandsOk { commands: Vec<CommandRow> }
+    SseQuestion { request_id: str, question: str, header: str, options: Vec<QuestionOption>, multi: bool }
+    SseQuestionResolved { request_id: str, cancelled: bool }
+    DiffOk { turn_id: u64, files: Vec<DiffFileRow>, added: u64, removed: u64, can_rewind: bool }
+    DiffErr { msg: str }
+    FilesOk { files: Vec<str> }
+    QueueOk { items: Vec<QueuedRow> }
+}
+
+pub enum Msg {
+    SelectTab(Tab)
+    SetDraft(str)
+    SetPaletteQuery(str)
+    OpenPalette
+    ClosePalette
+    RunPalette(u64)
+    PaletteSubmit
+    PickSlash(str)
+    SlashUp
+    SlashDown
+    SendPrompt
+    SendSteer
+    CancelTurn
+    ToggleReasoning(u64)
+    ResolveApproval(u64, i32)
+    CompactNow
+    ReloadMcp
+    SetMode(str)
+    CycleMode
+    ToggleAutonomy
+    SelectSession(str)
+    OpenShortcuts
+    CloseShortcuts
+    PickQuestion(u64, u64)
+    ToggleQuestionOption(u64, u64)
+    RejectStart(u64)
+    SetRejectText(str)
+    SubmitReject(u64)
+    CancelReject
+    ToggleAutonomyChecked
+    ConfirmAutonomy
+    CancelAutonomy
+    SetPaletteScope(u8)
+    QueueRemove(u64)
+    QueueEdit(u64)
+    SessionsUp
+    SessionsDown
+    SessionsPick
+    SubmitQuestion(u64)
+    SkipQuestion(u64)
+    OpenQuestionOther(u64)
+    SetQuestionCustom(u64, str)
+    ApproveLast(i32)
+    HoverSpiral(i32)
+    RequestHistory(str)
+    ToggleFullscreen
+    DismissOverlay
+    ToggleSessions
+    CloseSessions
+    NewSession
+    SetSessionsQuery(str)
+    OpenDiff
+    SetDiffSource(u8)
+    ToggleDiffReviewed(u64)
+    ToggleDiffCollapsed(u64)
+    CloseDiff
+    RewindLast
+    StartRename(str, str)
+    SetRenameVal(str)
+    SubmitRename
+    CancelRename
+    AskDelete(str)
+    ConfirmDelete(str)
+    CancelDelete
+    ForkSession(str)
+    PickMention(u64)
+    PickMentionSelected
+    JumpLatest
+    ToggleTheme
+    ToggleLang
+    Noop
+    PollTick
+    Quit
+}
+
+pub struct State {
+    pub tab: Tab = .Agent
+    pub demo: bool = false
+    pub port: u16 = DEFAULT_PORT
+    pub session_title: str = ""
+    pub active_session_id: str = ""
+    pub drafts: Vec<DraftEntry> = []
+    pub esc_armed: bool = false
+    pub last_esc_tick: u64 = 0u64
+    pub reject_for: u64 = 0u64
+    pub reject_text: str = ""
+    pub autonomy_confirm: bool = false
+    pub autonomy_checked: bool = false
+    pub palette_scope: u8 = 0u8
+    pub sessions_sel: u64 = 0u64
+    pub sessions: Vec<SessionItem> = []
+    pub turns: Vec<Turn> = []
+    pub todos: Vec<TodoRow> = []
+    pub subagents: Vec<SubagentRow> = []
+    pub steps: Vec<StepRow> = []
+    pub context: ContextData = ContextData {}
+    pub telemetry: TelemetryState = TelemetryState {}
+    pub draft: str = ""
+    pub queued: Vec<QueuedRow> = []
+    pub streaming: bool = false
+    pub phase: SessionPhase = .Idle
+    pub mode: str = "build"
+    pub autonomy: bool = false
+    pub autoscroll: bool = true
+    pub log_off: f32 = 0.0
+    pub log_max: f32 = 0.0
+    pub follow_target: f32 = -1.0
+    pub follow_seen: f32 = -1.0
+    pub slash_dismissed: bool = false
+    pub slash_sel: u64 = 0u64
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub palette_sel: u64 = 0u64
+    pub shortcuts_open: bool = false
+    pub commands: Vec<CommandRow> = []
+    pub history: Vec<str> = []
+    pub history_idx: i64 = -1i64
+    pub history_draft: str = ""
+    pub sessions_open: bool = false
+    pub sessions_query: str = ""
+    pub rename_id: str = ""
+    pub rename_val: str = ""
+    pub delete_id: str = ""
+    pub diff_open: bool = false
+    pub diff_source: u8 = 0u8
+    pub diff_loading: bool = false
+    pub diff_turn: u64 = 0u64
+    pub diff_added: u64 = 0u64
+    pub diff_removed: u64 = 0u64
+    pub diff_can_rewind: bool = false
+    pub diff_files: Vec<DiffFileRow> = []
+    pub diff_reviewed: Vec<u64> = []
+    pub diff_collapsed: Vec<u64> = []
+    pub files: Vec<str> = []
+    pub mention_sel: u64 = 0u64
+    pub new_session_pending: bool = false
+    pub spiral_hover: i32 = -1i32
+    pub mcp_servers: Vec<McpServerRow> = []
+    pub skills: Vec<SkillRow> = []
+    pub mcp_reloading: bool = false
+    pub engine_starting: bool = false
+    pub spinner: u64 = 0u64
+    pub tick_count: u64 = 0u64
+    pub next_id: u64 = 1000u64
+    pub history_loaded_for: str = ""
+    pub stream_cancel: std.sync.Shared<std.sync.Mutex<bool>>
+    pub bg_rx: std.sync.Channel<BgEvent>
+    pub bg_tx: std.sync.Sink<BgEvent>
+    pub bg_threads: Vec<std.sys.Thread<()>>
+}
+
+pub fn make_initial_state(demo: bool, init_tab: Tab, port: u16) -> State needs { UiPrefs } {
+    let ch = std.sync.Channel.unbounded<BgEvent>()
+    let tx = ch.sink()
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    let s = State {
+        tab: init_tab
+        demo: demo
+        port: port
+        stream_cancel: move cancel
+        bg_rx: move ch
+        bg_tx: move tx
+        bg_threads: Vec.new_linear<std.sys.Thread<()>>()
+    }
+    if demo { populate_demo_state(mut s) } else { s.session_title = loc("Новая сессия", "New session") }
+    s
+}
+
+pub fn next_id(mut s: State) -> u64 {
+    let id = s.next_id
+    s.next_id += 1u64
+    id
+}
+
+pub fn phase_label(p: SessionPhase) -> str needs { UiPrefs } {
+    match p {
+        .Idle => loc("● ожидает", "● idle")
+        .Thinking => loc("думает", "thinking")
+        .Tool => loc("выполняет команду", "running tool")
+        .Approval => loc("? ждёт разрешения", "? awaiting approval")
+        .Compacting => loc("сжимает контекст", "compacting context")
+        .Offline => loc("✕ нет связи", "✕ offline")
+        .Interrupted => loc("− прервано", "− interrupted")
+    }
+}
+
+pub fn has_pending_approval(s: State) -> bool {
+    for ti in 0..s.turns.len() {
+        let t = s.turns[ti]
+        for bi in 0..t.blocks.len() {
+            let b = t.blocks[bi]
+            if b.kind is .Approval && !b.approval_resolved { return true }
+        }
+    }
+    false
+}
+
+pub fn has_open_reject(s: State) -> bool {
+    for ti in 0..s.turns.len() {
+        for bi in 0..s.turns[ti].blocks.len() {
+            if s.turns[ti].blocks[bi].kind is .Approval && s.turns[ti].blocks[bi].reject_open { return true }
+        }
+    }
+    false
+}
+
+pub fn open_reject_id(s: State) -> u64 {
+    for ti in 0..s.turns.len() {
+        for bi in 0..s.turns[ti].blocks.len() {
+            if s.turns[ti].blocks[bi].kind is .Approval && s.turns[ti].blocks[bi].reject_open { return s.turns[ti].blocks[bi].id }
+        }
+    }
+    0u64
+}
+
+pub fn pending_approval_id(s: State) -> u64 {
+    for ti in 0..s.turns.len() {
+        let t = s.turns[ti]
+        for bi in 0..t.blocks.len() {
+            let b = t.blocks[bi]
+            if b.kind is .Approval && !b.approval_resolved { return b.id }
+        }
+    }
+    0u64
+}
+
+pub fn find_block(s: State, id: u64) -> Option<Block> {
+    for ti in 0..s.turns.len() {
+        let t = s.turns[ti]
+        for bi in 0..t.blocks.len() {
+            if t.blocks[bi].id == id { return .Some(t.blocks[bi].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn queue_panel_h(s: State) -> f32 {
+    let n = s.queued.len()
+    if n == 0u64 { return 0.0 }
+    let shown = if n > 3u64 { 3u64 } else { n }
+    shown.to_f32() * 20.0 + if n > 3u64 { 15.0 } else { 0.0 } + 5.0
+}
+
+pub fn join_queue_texts(s: State) -> str {
+    let out = ""
+    for i in 0..s.queued.len() {
+        if i > 0u64 { out.push(" · ") }
+        out.push(s.queued[i].text.clone())
+    }
+    out
+}
+
+pub fn todo_done_label(s: State) -> str needs { UiPrefs } {
+    let done: u64 = 0u64
+    for i in 0..s.todos.len() {
+        if s.todos[i].status is .Completed { done += 1u64 }
+    }
+    if is_en() { "${done} of ${s.todos.len()}" } else { "${done} из ${s.todos.len()}" }
+}
+
+pub fn subagent_running_label(s: State) -> str needs { UiPrefs } {
+    let n: u64 = 0u64
+    for i in 0..s.subagents.len() {
+        if s.subagents[i].state is .Run { n += 1u64 }
+    }
+    if is_en() {
+        if n == 0u64 { "0 working" } else { "${n} working" }
+    } else {
+        if n == 0u64 { "0 работает" } else { "${n} работает" }
+    }
+}
+
+pub fn demo_after_approval(mut s: State, block_id: u64, decision: i32) needs { UiPrefs } {
+    // decision: 1 = once, 2 = always in session, 0 = deny
+    let found = false
+    for ti in 0..s.turns.len() {
+        for bi in 0..s.turns[ti].blocks.len() {
+            if s.turns[ti].blocks[bi].id == block_id && s.turns[ti].blocks[bi].kind is .Approval {
+                s.turns[ti].blocks[bi].approval_resolved = true
+                s.turns[ti].blocks[bi].approval_choice = decision
+                s.turns[ti].blocks[bi].status = if decision == 0i32 { .Stop } else { .Ok }
+                s.turns[ti].blocks[bi].meta = if decision == 0i32 { loc("отклонено", "denied") } else if decision == 2i32 { loc("разрешено всегда", "always allowed") } else { loc("выполнено", "done") }
+                found = true
+            }
+        }
+    }
+    if !found { return }
+    let ti = s.turns.len() - 1u64
+    if decision == 0i32 {
+        let id = next_id(mut s)
+        s.turns[ti].blocks.push(Block {
+            id: id
+            kind: .Tool
+            status: .Stop
+            title: "Shell"
+            detail: loc("отклонено: cargo build --release && pytest -q", "denied: cargo build --release && pytest -q")
+            meta: "−"
+        })
+        s.phase = .Idle
+        return
+    }
+    let id1 = next_id(mut s)
+    s.turns[ti].blocks.push(Block {
+        id: id1
+        kind: .Tool
+        status: .Ok
+        title: "Shell"
+        detail: "12 passed"
+        meta: "·"
+    })
+    let id2 = next_id(mut s)
+    s.turns[ti].blocks.push(Block {
+        id: id2
+        kind: .Paragraph
+        body: loc("Исправлено: схемы инструментов обходились в случайном порядке, поэтому хеш префикса менялся. Теперь они отсортированы.", "Fixed: tool schemas were iterated in random order, so the prefix hash kept changing. They are sorted now.")
+    })
+    s.context = ctx_set(s.context, 5u64, s.context.shell + 2200u64)
+    if s.todos.len() >= 4u64 {
+        s.todos[2u64].status = .Completed
+        s.todos[3u64].status = .InProgress
+    }
+    s.phase = .Idle
+}
+
+pub fn populate_demo_state(mut s: State) needs { UiPrefs } {
+    s.demo = true
+    s.session_title = loc("Знакомство", "Getting started")
+    s.active_session_id = "sess_demo"
+    s.sessions = [
+        SessionItem { id: "sess_demo", title: loc("Знакомство", "Getting started"), model: "qwen4-35b-a3b", turns: 1u64 },
+    ]
+
+    s.context = ContextData {
+        system: 925u64
+        tools: 5500u64
+        messages: 4200u64
+        reasoning: 24000u64
+        files: 31000u64
+        shell: 36000u64
+        subagents: 6775u64
+    }
+
+    s.telemetry = TelemetryState {
+        connected: true
+        loaded: true
+        engine_running: true
+        model: "qwen4-35b-a3b"
+        variant: "sc117-gsq-iq3_s"
+        effort: "high"
+        engine_state: "idle"
+        kv_hit_pct: 99.5
+        prefix_tokens: 925u64
+        context_used: 108400u64
+        context_max: 262144u64
+        decode_tok_s: 35.8
+        ttft_ms: 1340.0
+        prompt_tokens: 21873u64
+        reused_tokens: 21764u64
+        vram_used_gb: 5.65
+        vram_budget_gb: 5.78
+        slots_total: 2493u64
+        cache_swaps: 1170u64
+        expert_hit_rate: 92.7
+        gpu_name: "RTX 2060"
+        gpu_temp_c: 36.0
+        gpu_power_w: 5.0
+        ram_used_gb: 9.9
+        ram_total_gb: 30.5
+        mode: "build"
+        active_session_id: "sess_demo"
+        context: s.context
+    }
+    s.mode = "build"
+
+    let d1: Vec<DiffLine> = [
+        DiffLine { kind: .Remove, line_no: 41u64, text: "let tools: HashMap<_, _> = registry.collect();" },
+        DiffLine { kind: .Add, line_no: 41u64, text: "let mut tools: Vec<_> = registry.collect();" },
+        DiffLine { kind: .Add, line_no: 42u64, text: "tools.sort_by_key(|t| t.0);" },
+    ]
+    let blocks: Vec<Block> = [
+        Block { id: 10u64, kind: .Paragraph, body: loc("Сначала воспроизведу падение, потом найду, где меняется хеш префикса.", "First I will reproduce the failure, then find where the prefix hash changes.") },
+        Block { id: 11u64, group_id: 1u64, group_title: loc("Разведка", "Investigation"), group_meta: loc("4 шага · 7.0k", "4 steps · 7.0k"), kind: .Reasoning,
+            status: .Ok, title: loc("Размышление", "Reasoning"), detail: loc("порядок инструментов влияет на хеш?", "does tool order affect the hash?"), meta: "2.1 s",
+            body: loc("Префикс закреплён, значит хеш должен быть стабилен между запросами.", "The prefix is locked, so the hash should stay stable across requests."), open: false },
+        Block { id: 12u64, group_id: 1u64, group_title: loc("Разведка", "Investigation"), group_meta: loc("4 шага · 7.0k", "4 steps · 7.0k"), kind: .Tool,
+            status: .Ok, title: loc("Чтение", "Read"), detail: "tests/test_prefix_lock.py", meta: "1.8k", tokens: 1800u64 },
+        Block { id: 13u64, group_id: 1u64, group_title: loc("Разведка", "Investigation"), group_meta: loc("4 шага · 7.0k", "4 steps · 7.0k"), kind: .Tool,
+            status: .Ok, title: loc("Поиск", "Search"), detail: loc("«prefix_hash», 6 совпадений", "\"prefix_hash\", 6 matches"), meta: "0.6k", tokens: 600u64 },
+        Block { id: 14u64, group_id: 1u64, group_title: loc("Разведка", "Investigation"), group_meta: loc("4 шага · 7.0k", "4 steps · 7.0k"), kind: .Tool,
+            status: .Err, title: "Shell", detail: "pytest tests/test_prefix_lock.py", meta: "exit 1", open: true,
+            body: "assert hash_a == hash_b\n6d5a490e… != 20d77267…", tool: "bash", tokens: 2200u64 },
+
+        Block { id: 21u64, group_id: 2u64, group_title: loc("Субагенты", "Subagents"), group_meta: loc("3 параллельно", "3 parallel"), kind: .Tool,
+            status: .Ok, title: "explore", detail: loc("кто сериализует схемы", "who serializes the schemas"), meta: loc("9 вызовов · +2.1k", "9 calls · +2.1k") },
+        Block { id: 22u64, group_id: 2u64, group_title: loc("Субагенты", "Subagents"), group_meta: loc("3 параллельно", "3 parallel"), kind: .Tool,
+            status: .Run, title: "review", detail: loc("проверяет обход HashMap", "checks HashMap iteration"), meta: loc("4 вызова · 18 s", "4 calls · 18 s") },
+        Block { id: 23u64, group_id: 2u64, group_title: loc("Субагенты", "Subagents"), group_meta: loc("3 параллельно", "3 parallel"), kind: .Tool,
+            status: .Queue, title: "docs", detail: loc("ждёт свободный слот", "waiting for a free slot"), meta: loc("в очереди", "queued") },
+
+        Block { id: 31u64, group_id: 3u64, group_title: loc("Исправление", "Fix"), group_meta: "src/cache/prefix.rs", kind: .Diff,
+            status: .Ok, title: loc("Правка", "Edit"), detail: loc("схемы теперь сортируются", "schemas are now sorted"), meta: "+2 −1", open: true, diff_lines: move d1 },
+
+        Block { id: 41u64, group_id: 3u64, group_title: loc("Исправление", "Fix"), group_meta: "src/cache/prefix.rs",
+            kind: .Approval, status: .Wait, title: "Shell", detail: "cargo build --release && pytest -q",
+            meta: loc("ждёт вас", "waiting for you"), tool: "bash", approval_id: "demo-approval-1" },
+    ]
+    s.turns = [
+        Turn { id: 1u64, question: loc("почему падает test_prefix_lock? найди и почини", "why does test_prefix_lock fail? find and fix it"), blocks: move blocks, streaming: false },
+    ]
+
+    s.todos = [
+        TodoRow { content: loc("Воспроизвести падение", "Reproduce the failure"), status: .Completed },
+        TodoRow { content: loc("Найти источник хеша", "Find the hash source"), status: .Completed },
+        TodoRow { content: loc("Проверить исправление", "Verify the fix"), status: .InProgress },
+        TodoRow { content: loc("Добавить регресс-тест", "Add a regression test"), status: .Pending },
+    ]
+    s.subagents = [
+        SubagentRow { name: "explore", state: .Done, meta: loc("готово", "done") },
+        SubagentRow { name: "review", state: .Run, meta: "18 s" },
+        SubagentRow { name: "docs", state: .Queue, meta: loc("очередь", "queue") },
+    ]
+    s.steps = [
+        demo_step(1u64, 1279u64, 0u64, 6230.0, 7740.0, 40.2),
+        demo_step(2u64, 1617u64, 1590u64, 739.0, 22410.0, 36.6),
+        demo_step(3u64, 2481u64, 2438u64, 890.0, 7820.0, 55.3),
+        demo_step(4u64, 3398u64, 2914u64, 2260.0, 20060.0, 47.8),
+        demo_step(5u64, 4397u64, 4357u64, 889.0, 23340.0, 52.3),
+        demo_step(6u64, 5669u64, 5618u64, 855.0, 77250.0, 53.2),
+        demo_step(7u64, 13002u64, 9780u64, 19300.0, 127110.0, 58.8),
+        demo_step(8u64, 20513u64, 20479u64, 693.0, 5570.0, 35.7),
+    ]
+    s.mcp_servers = []
+    s.skills = []
+    s.phase = .Approval
+    s.next_id = 1000u64
+}
+
+priv fn demo_step(step_index: u64, prompt_tokens: u64, reused_tokens: u64, ttft_ms: f32, decode_ms: f32, tok_s: f32) -> StepRow {
+    let hit = if prompt_tokens > 0u64 {
+        reused_tokens.to_f32() / prompt_tokens.to_f32() * 100.0
+    } else { 0.0 }
+    StepRow {
+        step_index: step_index
+        prompt_tokens: prompt_tokens
+        reused_tokens: reused_tokens
+        hit_pct: hit
+        ttft_ms: ttft_ms
+        decode_ms: decode_ms
+        tok_s: tok_s
+    }
+}
+
+pub fn close_state(move s: State) {
+    let State { stream_cancel, bg_rx, bg_tx, bg_threads, .. } = move s
+    std.sync.Shared.release_mutex(move stream_cancel)
+    std.sync.Sink.release(move bg_tx)
+    std.sync.Channel.release(move bg_rx)
+    join_all_threads(move bg_threads)
+}

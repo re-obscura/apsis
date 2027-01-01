@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Apsis Shell desktop launcher: one-click start of engine + daemon + GUI.
+# Actions: start (default), stop, stop-all, restart, status, logs, forge
+set -euo pipefail
+
+ROOT="/home/reobscura/apsis"
+SHELL="$ROOT/shell"
+CORE="$ROOT/core"
+FORGE="$ROOT/forge"
+BIN_DIR="$SHELL/bin"
+WORKSPACE="$ROOT"
+DAEMON_BIN="$BIN_DIR/apsis-shelld"
+GUI_BIN="$BIN_DIR/apsis-shell-gui"
+CLI_BIN="$BIN_DIR/apsis-shell"
+ENGINE_BIN="$CORE/target/release/apsis-core"
+ENGINE_SCRIPT="$CORE/scripts/run-api.sh"
+ENGINE_URL="http://127.0.0.1:8789"
+DAEMON_URL="http://127.0.0.1:8790"
+DAEMON_ADDR="127.0.0.1:8790"
+LOG_DIR="${APSIS_LOG_DIR:-$HOME/.apsis/logs}"
+RUN_DIR="${APSIS_RUN_DIR:-$HOME/.apsis/run}"
+ICON="${APSIS_ICON:-$HOME/.local/share/icons/hicolor/scalable/apps/apsis-shell.svg}"
+mkdir -p "$LOG_DIR" "$RUN_DIR"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+notify() {
+  local msg="$1"
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Apsis Shell" -i "$ICON" "Apsis Shell" "$msg" >/dev/null 2>&1 || true
+  fi
+}
+
+die() {
+  local msg="$1"
+  echo "Apsis: $msg" >&2
+  notify "Ошибка: $msg"
+  if [ -n "${DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "Apsis Shell" --error "$msg" >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+http_ok() { curl -fsS -m 1 "$1" >/dev/null 2>&1; }
+
+wait_http() {
+  local url="$1"
+  local seconds="$2"
+  local tries=$(( seconds * 10 ))
+  local i=0
+  while [ "$i" -lt "$tries" ]; do
+    if http_ok "$url"; then return 0; fi
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  return 1
+}
+
+engine_healthy() { http_ok "$ENGINE_URL/health"; }
+daemon_healthy() { http_ok "$DAEMON_URL/api/health"; }
+gui_pids() { pgrep -f "^${GUI_BIN}( |$)" 2>/dev/null || true; }
+daemon_pids() { pgrep -f "^${DAEMON_BIN} --bind ${DAEMON_ADDR}" 2>/dev/null || true; }
+engine_pids() { pgrep -f "^${ENGINE_BIN} api --port 8789" 2>/dev/null || true; }
+
+kill_wait() {
+  local label="$1"; shift
+  local pids="$*"
+  [ -z "$pids" ] && return 0
+  echo "Останавливаю $label ($pids)"
+  kill -TERM $pids 2>/dev/null || true
+  local i=0
+  while [ "$i" -lt 50 ]; do
+    local alive=""
+    for p in $pids; do
+      if kill -0 "$p" 2>/dev/null; then alive="$alive $p"; fi
+    done
+    [ -z "$alive" ] && return 0
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  kill -KILL $pids 2>/dev/null || true
+}
+
+start_engine() {
+  if engine_healthy; then
+    echo "Движок уже запущен: $ENGINE_URL"
+    return 0
+  fi
+  [ -x "$ENGINE_SCRIPT" ] || die "не найден скрипт движка: $ENGINE_SCRIPT"
+  [ -x "$ENGINE_BIN" ] || die "не найден бинарник движка: $ENGINE_BIN"
+  echo "Запускаю движок (256k-zs)..."
+  notify "Запускаю движок 256k-zs, это может занять до минуты..."
+  export LMX_MODELS="${LMX_MODELS:-$ROOT/models}"
+  export PORT="${PORT:-8789}"
+  local log="$LOG_DIR/engine.log"
+  {
+    echo "=== $(date '+%F %T') start engine ==="
+  } >> "$log"
+  ( cd "$CORE" && nohup "$ENGINE_SCRIPT" --profile 256k-zs >> "$log" 2>&1 & echo $! > "$RUN_DIR/engine.pid" )
+}
+
+start_daemon() {
+  if daemon_healthy; then
+    echo "Демон уже запущен: $DAEMON_URL"
+    return 0
+  fi
+  [ -x "$DAEMON_BIN" ] || die "не найден демон: $DAEMON_BIN (собери shell)"
+  echo "Запускаю демон на $DAEMON_ADDR..."
+  {
+    echo "=== $(date '+%F %T') start daemon ==="
+  } >> "$LOG_DIR/daemon.log"
+  nohup "$DAEMON_BIN" --bind "$DAEMON_ADDR" --workspace "$WORKSPACE" >> "$LOG_DIR/daemon.log" 2>&1 &
+  echo $! > "$RUN_DIR/daemon.pid"
+  if ! wait_http "$DAEMON_URL/api/health" 8; then
+    local tail_log
+    tail_log="$(tail -n 15 "$LOG_DIR/daemon.log" 2>/dev/null || true)"
+    die "демон не поднялся на $DAEMON_URL. Лог: $LOG_DIR/daemon.log\n$tail_log"
+  fi
+  echo "Демон готов: $DAEMON_URL"
+}
+
+start_gui() {
+  [ -x "$GUI_BIN" ] || die "не найден GUI: $GUI_BIN"
+  local pids
+  pids="$(gui_pids)"
+  if [ -n "$pids" ]; then
+    echo "GUI уже запущен (pid $pids)"
+    if [ -n "${DISPLAY:-}" ] && command -v wmctrl >/dev/null 2>&1; then
+      wmctrl -a "Apsis Shell" >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+  if [ -z "${DISPLAY:-}" ]; then
+    export DISPLAY=:0
+  fi
+  echo "Запускаю интерфейс..."
+  {
+    echo "=== $(date '+%F %T') start gui ==="
+  } >> "$LOG_DIR/gui.log"
+  # Use the X11/XWayland backend for consistent window management and CUA visibility.
+  nohup env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY" "$GUI_BIN" >> "$LOG_DIR/gui.log" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$RUN_DIR/gui.pid"
+  sleep 0.4
+  if ! kill -0 "$pid" 2>/dev/null; then
+    local tail_log
+    tail_log="$(tail -n 20 "$LOG_DIR/gui.log" 2>/dev/null || true)"
+    die "GUI завершился сразу после запуска. Лог: $LOG_DIR/gui.log\n$tail_log"
+  fi
+  echo "GUI запущен (pid $pid)"
+}
+
+do_start() {
+  [ -x "$CLI_BIN" ] || true
+  start_engine
+  start_daemon
+  start_gui
+}
+
+start_forge() {
+  local forge_bin="$FORGE/build/apsis-forge"
+  [ -x "$forge_bin" ] || die "не найден Apsis Forge: $forge_bin (собери forge)"
+  echo "Запускаю Apsis Forge..."
+  exec "$forge_bin"
+}
+
+do_stop_ui() {
+  kill_wait "GUI" $(gui_pids)
+  local dp
+  dp="$(daemon_pids)"
+  if [ -z "$dp" ] && [ -f "$RUN_DIR/daemon.pid" ]; then
+    dp="$(cat "$RUN_DIR/daemon.pid" 2>/dev/null || true)"
+    if [ -n "$dp" ] && ! kill -0 "$dp" 2>/dev/null; then dp=""; fi
+  fi
+  if [ -n "$dp" ]; then
+    # Safety: stop only our installed launcher binary path, never other daemons.
+    local safe=""
+    for p in $dp; do
+      local cmd
+      cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
+      case "$cmd" in
+        "$DAEMON_BIN --bind $DAEMON_ADDR"*) safe="$safe $p" ;;
+      esac
+    done
+    kill_wait "демон" $safe
+  fi
+  rm -f "$RUN_DIR/gui.pid" "$RUN_DIR/daemon.pid"
+}
+
+do_stop_all() {
+  do_stop_ui
+  local ep
+  ep="$(engine_pids)"
+  if [ -n "$ep" ]; then
+    # Safety: verify the exact workspace engine binary before terminating.
+    local safe=""
+    for p in $ep; do
+      local cmd
+      cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
+      case "$cmd" in
+        "$ENGINE_BIN api --port 8789"*) safe="$safe $p" ;;
+      esac
+    done
+    kill_wait "движок" $safe
+  fi
+  rm -f "$RUN_DIR/engine.pid"
+}
+
+show_status() {
+  if engine_healthy; then echo "engine: running ($ENGINE_URL)"; else echo "engine: stopped"; fi
+  if daemon_healthy; then echo "daemon: running ($DAEMON_URL)"; else echo "daemon: stopped"; fi
+  local gp; gp="$(gui_pids)"
+  if [ -n "$gp" ]; then echo "gui: running (pid $(echo $gp | tr '\n' ' '))"; else echo "gui: stopped"; fi
+  echo "logs: $LOG_DIR"
+}
+
+ACTION="${1:-start}"
+case "$ACTION" in
+  start) do_start ;;
+  restart) do_stop_ui; do_start ;;
+  stop) do_stop_ui ;;
+  stop-all) do_stop_all ;;
+  status) show_status ;;
+  logs) echo "$LOG_DIR"; ls -la "$LOG_DIR" 2>/dev/null || true ;;
+  forge) start_forge ;;
+  *) echo "Usage: apsis {start|restart|stop|stop-all|status|logs|forge}" >&2; exit 2 ;;
+esac

@@ -1,0 +1,219 @@
+// Apsis Shell UI — canvas/triangle visuals: context spiral, dot meters, step chart, window icons.
+namespace apsis_shell
+
+const TAU: f32 = 6.2831853
+const SPIRO_ANGLE: f32 = 17.0
+const SPIRO_COEF: f32 = 0.62
+
+struct Rng {
+    pub s: u64 = 7u64
+}
+
+priv fn rng_next(mut r: Rng) -> f32 {
+    r.s = (r.s * 16807u64) % 2147483647u64
+    r.s.to_f32() / 2147483647.0
+}
+
+priv fn rng_gauss(mut r: Rng) -> f32 {
+    let u1 = rng_next(mut r)
+    let u2 = rng_next(mut r)
+    let safe = if u1 > 0.000001 { u1 } else { 0.000001 }
+    std.f32.sqrt(-2.0 * std.f32.ln(safe)) * std.f32.cos(TAU * u2)
+}
+
+priv fn spiral_radius(h: f32, w: f32) -> f32 {
+    let m = if w < h { w } else { h }
+    m * 0.5 - 4.0
+}
+
+priv fn spiral_at(t: f32, spread: f32, w: f32, h: f32, mut r: Rng) -> (f32, f32) {
+    let rm = spiral_radius(h, w)
+    let ang = t * 20.0 + rng_gauss(mut r) * 0.025
+    let rad = rm * (0.04 + 0.9 * std.f32.pow(t, SPIRO_COEF))
+        + rng_gauss(mut r) * rm * 0.034 * (0.4 + t) * spread
+    (w * 0.5 + rad * std.f32.cos(ang), h * 0.5 + rad * std.f32.sin(ang))
+}
+
+priv fn push_square(mut out: Vec<ui.engine.TriInst>, x: f32, y: f32, s: f32, col: ui.Color) {
+    out.push(ui.engine.tri_solid(x, y, x + s, y, x + s, y + s, col, 1.0, ui.engine.NO_CLIP, 0u32))
+    out.push(ui.engine.tri_solid(x, y, x + s, y + s, x, y + s, col, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+pub fn build_spiral_tris(w: f32, h: f32, ctx: ContextData, hl: i32) -> Vec<ui.engine.TriInst> needs { UiPrefs } {
+    let out = Vec.with_capacity<ui.engine.TriInst>(19000u64)
+    if w < 20.0 || h < 20.0 { return out }
+    let r = Rng { s: 7u64 }
+    let acc: u64 = 0u64
+    for j in 0..7u64 {
+        let tok = ctx_at(ctx, j)
+        let a = acc.to_f32() / 262144.0
+        let len = tok.to_f32() / 262144.0
+        acc += tok
+        let count = (tok + 13u64) / 14u64
+        for _ in 0..count {
+            let big = rng_next(mut r) > 0.93
+            let tt = a + len * (0.02 + 0.96 * rng_next(mut r))
+            let spread = if big { 1.6 } else { 1.0 }
+            let size = if big { 1.7 } else { 1.0 }
+            let al = if hl < 0i32 { ctx_alpha(j) } else if hl == j.to_i32() { 1.0 } else { 0.1 }
+            let (x, y) = spiral_at(tt, spread, w, h, mut r)
+            push_square(mut out, x, y, size, c_spiral().with_alpha(spiral_alpha(al)))
+        }
+    }
+    let t = acc.to_f32() / 262144.0
+    while t < 1.0 {
+        let tt = t + rng_next(mut r) * 0.002
+        let al = if hl < 0i32 { 0.24 } else { 0.1 }
+        let (x, y) = spiral_at(tt, 1.2, w, h, mut r)
+        push_square(mut out, x, y, 1.0, c_spiral().with_alpha(spiral_alpha(al)))
+        t += 0.00045
+    }
+    out
+}
+
+pub fn spiral_hit(w: f32, h: f32, ctx: ContextData, px: f32, py: f32) -> i32 {
+    if w < 20.0 || h < 20.0 { return -1i32 }
+    let r = Rng { s: 7u64 }
+    let acc: u64 = 0u64
+    for j in 0..7u64 {
+        let tok = ctx_at(ctx, j)
+        let a = acc.to_f32() / 262144.0
+        let len = tok.to_f32() / 262144.0
+        acc += tok
+        let count = (tok + 13u64) / 14u64
+        for _ in 0..count {
+            let big = rng_next(mut r) > 0.93
+            let tt = a + len * (0.02 + 0.96 * rng_next(mut r))
+            let spread = if big { 1.6 } else { 1.0 }
+            let _size: f32 = if big { 1.7 } else { 1.0 }
+            let (x, y) = spiral_at(tt, spread, w, h, mut r)
+            let dx = x - px
+            let dy = y - py
+            if std.f32.hypot(dx, dy) < 5.0 { return j.to_i32() }
+        }
+    }
+    -1i32
+}
+
+pub fn spiral_85_pos(w: f32, h: f32) -> (f32, f32) {
+    let rm = spiral_radius(h, w)
+    let rad = rm * (0.04 + 0.9 * std.f32.pow(0.85, SPIRO_COEF))
+    let x = w * 0.5 + (rad + 13.0) * std.f32.cos(SPIRO_ANGLE) - 8.0
+    let y = h * 0.5 + (rad + 17.0) * std.f32.sin(SPIRO_ANGLE)
+    (x, y)
+}
+
+pub fn paint_spiral_marker(mut c: ui.canvas.Ctx) needs { UiPrefs } {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 20.0 || h < 20.0 { return }
+    let rm = spiral_radius(h, w)
+    let rad = rm * (0.04 + 0.9 * std.f32.pow(0.85, SPIRO_COEF))
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let ca = std.f32.cos(SPIRO_ANGLE)
+    let sa = std.f32.sin(SPIRO_ANGLE)
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: c_spiral().with_alpha(spiral_alpha(0.8)), caps: 0u32 }
+    c.line(ui.canvas.Pt.new(cx + (rad - 9.0) * ca, cy + (rad - 9.0) * sa),
+           ui.canvas.Pt.new(cx + (rad + 9.0) * ca, cy + (rad + 9.0) * sa), st)
+}
+
+// ---------- Hardware dot meters (9 rows, 6px grid) ----------
+pub fn build_dots_tris(w: f32, frac: f32) -> Vec<ui.engine.TriInst> needs { UiPrefs } {
+    let out = Vec.with_capacity<ui.engine.TriInst>(1024u64)
+    if w < 6.0 { return out }
+    let cols = (w / 6.0).to_u64()
+    let all = cols * 9u64
+    let filled = all.to_f32() * clamp_f32(frac, 0.0, 1.0)
+    for i in 0..all {
+        let cx = (i / 9u64).to_f32() * 6.0
+        let cy = (i % 9u64).to_f32() * 6.0 + 2.0
+        let col = if i.to_f32() < filled { c_dot_on() } else { c_dot_off() }
+        out.push(ui.engine.tri_solid(cx, cy, cx + 3.0, cy, cx + 3.0, cy + 3.0, col, 1.0, ui.engine.NO_CLIP, 0u32))
+        out.push(ui.engine.tri_solid(cx, cy, cx + 3.0, cy + 3.0, cx, cy + 3.0, col, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+    out
+}
+
+
+// Chrome canvas blends globalAlpha in sRGB; Blood's tri pipeline blends in linear RGB.
+// Pre-convert the desired sRGB alpha into the linear alpha that reproduces the same on-black result.
+pub fn spiral_alpha(a: f32) -> f32 needs { UiPrefs } {
+    let c = c_spiral()
+    let t = clamp_f32(a, 0.0, 1.0)
+    let target = ui.Color.srgb((236.0 * t).to_u8(), (234.0 * t).to_u8(), (227.0 * t).to_u8(), 1.0)
+    if c.r <= 0.0001 { return t }
+    clamp_f32(target.r / c.r, 0.0, 1.0)
+}
+
+// ---------- Step tok/s chart (SVG 800x190 geometry) ----------
+pub fn chart_x(w: f32, i: u64, n: u64) -> f32 {
+    let x_vb = if n <= 1u64 {
+        400.0
+    } else {
+        50.0 + i.to_f32() * (700.0 / (n - 1u64).to_f32())
+    }
+    x_vb * (w / 800.0)
+}
+
+pub fn chart_y(h: f32, tok_s: f32) -> f32 {
+    let y_vb = 180.0 - tok_s * 2.7
+    y_vb * (h / 190.0)
+}
+
+pub fn paint_chart(mut c: ui.canvas.Ctx, steps: [StepRow]) needs { UiPrefs } {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 40.0 || h < 40.0 { return }
+    let n_all = steps.len()
+    if n_all == 0u64 { return }
+    let take = if n_all > 8u64 { 8u64 } else { n_all }
+    let start = n_all - take
+
+    // Target 50 tok/s dashed line.
+    let ty = chart_y(h, 50.0)
+    let tgt = ui.canvas.StrokeStyle {
+        width: 1.0
+        ink: c_chart_target()
+        dash_period: 9.0 * (w / 800.0)
+        dash_duty: 0.333333
+        caps: ui.CAP_DASH
+    }
+    c.line(ui.canvas.Pt.new(0.0, ty), ui.canvas.Pt.new(w, ty), tgt)
+
+    // Stems (dotted columns) then bright value dots.
+    let dot_st = ui.canvas.StrokeStyle { width: 3.0, ink: c_chart_dots(), caps: ui.CAP_ROUND }
+    let big_st = ui.canvas.StrokeStyle { width: 10.0, ink: c_chart_big(), caps: ui.CAP_ROUND }
+    for i in 0..take {
+        let row = steps[start + i]
+        let x = chart_x(w, i, take)
+        let v: f32 = 2.0
+        while v < row.tok_s - 3.0 {
+            let y = chart_y(h, v)
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.01, y), dot_st)
+            v += 3.0
+        }
+        let by = chart_y(h, row.tok_s)
+        c.line(ui.canvas.Pt.new(x, by), ui.canvas.Pt.new(x + 0.01, by), big_st)
+    }
+}
+
+// ---------- Window control glyphs (16x16, stroke 1.4) ----------
+pub fn paint_icon_min(mut c: ui.canvas.Ctx) needs { UiPrefs } {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink: c_mute(), caps: 0u32 }
+    c.line(ui.canvas.Pt.new(4.0, 8.0), ui.canvas.Pt.new(12.0, 8.0), st)
+}
+
+pub fn paint_icon_max(mut c: ui.canvas.Ctx) needs { UiPrefs } {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink: c_mute(), caps: 0u32 }
+    c.line(ui.canvas.Pt.new(4.0, 4.0), ui.canvas.Pt.new(12.0, 4.0), st)
+    c.line(ui.canvas.Pt.new(12.0, 4.0), ui.canvas.Pt.new(12.0, 12.0), st)
+    c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(4.0, 12.0), st)
+    c.line(ui.canvas.Pt.new(4.0, 12.0), ui.canvas.Pt.new(4.0, 4.0), st)
+}
+
+pub fn paint_icon_close(mut c: ui.canvas.Ctx) needs { UiPrefs } {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink: c_mute(), caps: 0u32 }
+    c.line(ui.canvas.Pt.new(4.0, 4.0), ui.canvas.Pt.new(12.0, 12.0), st)
+    c.line(ui.canvas.Pt.new(12.0, 4.0), ui.canvas.Pt.new(4.0, 12.0), st)
+}

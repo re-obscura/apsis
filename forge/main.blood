@@ -1,0 +1,849 @@
+// Apsis Forge — Main shell, spring-animated top rail, background event pump, and entrypoint.
+namespace apsis_forge
+
+priv fn nav_group_index(t: Tab) -> u64 {
+    match t {
+        .System => 0u64
+        .Model => 1u64
+        .Launch => 2u64
+    }
+}
+
+priv fn tab_from_env() -> Tab needs { std.sys.Env } {
+    let raw = std.sys.Env.var("APSIS_FORGE_VIEW") ?? ""
+    match raw.trim() {
+        "model" => .Model
+        "launch" | "chat" | "server" => .Launch
+        _ => .System
+    }
+}
+
+priv fn nav_link(mut v: ui.View<Msg>, key: str, label: str, w: f32, active: bool, target: Tab) {
+    let ht = hover_spring(mut v, key)
+    let base_col = if active { c_ink() } else { c_mute() }
+    let txt_st = v.style(ui.Style {
+        color: .Some(mix_color(base_col, c_ink(), ht))
+        font: ui.Font.sized(13.5, F_SANS)
+        text_align: .Some(.Center)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.SelectTab(target))
+        v.text_box("t", label, .Fill, .Hug, txt_st)
+    }
+}
+
+priv fn draw_top_rail(s: State, vw: f32, mut v: ui.View<Msg>) {
+    let nav_h = TOP_H
+    let _ = vw
+    let w0: f32 = 112.0
+    let w1: f32 = 76.0
+    let w2: f32 = 84.0
+    let gap: f32 = 36.0
+    let grp_w = w0 + w1 + w2 + gap * 2.0
+
+    let g_ix = nav_group_index(s.tab)
+    let tgt_x: f32 = if g_ix == 0u64 { 0.0 } else if g_ix == 1u64 { w0 + gap } else { w0 + gap + w1 + gap }
+    let tgt_w: f32 = if g_ix == 0u64 { w0 } else if g_ix == 1u64 { w1 } else { w2 }
+    let ux = v.spring("nav.ux", tgt_x, motion.SWIFT)
+    let uw = v.spring("nav.uw", tgt_w, motion.SWIFT)
+
+    let line_st = v.style(ui.Style { bg: .Some(c_hairline()) })
+    let ind_st = v.style(ui.Style { bg: .Some(c_teal()) })
+
+    v.col("nav_wrap", ui.Box { w: .Fill, h: .Fixed { pt: nav_h }, gap: 0.0 }) { mut v =>
+        v.stack("nav_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Symmetrical full-width header: brand pinned left, tabs geometrically centered across vw.
+            v.row("brand_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Start
+                pad: ui.Insets { left: GRID_M, top: 0.0, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                v.row("brand_hit", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    v.on_click(.SelectTab(.System))
+                    v.canvas("logo", ui.Size { w: 15.0, h: 15.0 }) { mut c, _ =>
+                        paint_logo_mark(mut c)
+                    }
+                    v.text("nm", "apsis", st_light_track(mut v, c_ink(), 17.0, 4.2))
+                }
+            }
+
+            v.row("tabs_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.stack("tabs", ui.Box { w: .Fixed { pt: grp_w }, h: .Fill }) { mut v =>
+                    v.row("links", ui.Box { w: .Fill, h: .Fill, gap: gap, align: .Center }) { mut v =>
+                        nav_link(mut v, "t0", "Computer", w0, g_ix == 0u64, .System)
+                        nav_link(mut v, "t1", "Model", w1, g_ix == 1u64, .Model)
+                        nav_link(mut v, "t2", "Launch", w2, g_ix == 2u64, .Launch)
+                    }
+                    v.row("ind_row", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .End
+                        pad: ui.Insets { left: ux, top: 0.0, right: 0.0, bottom: 0.0 }
+                    }) { mut v =>
+                        v.rect("ind", ui.Box { w: .Fixed { pt: clamp_f32(uw, 20.0, 140.0) }, h: .Fixed { pt: 1.5 }, style: ind_st })
+                    }
+                }
+            }
+
+            v.col("rule_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.rect("nav_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let vw = if vp.w > 200.0 { vp.w } else { DEFAULT_W }
+    let vh = if vp.h > 200.0 { vp.h } else { DEFAULT_H }
+    let nav_h = TOP_H
+    let body_h = clamp_f32(vh - nav_h, 460.0, 1400.0)
+    let content_w = clamp_f32(vw - PAD_X * 2.0, 600.0, 1800.0)
+    let content_h = clamp_f32(body_h - 36.0, 420.0, 1200.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(c_void()) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
+        // Global keyboard shortcuts
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, .SelectTab(.System))
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, .SelectTab(.Model))
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, .SelectTab(.Launch))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .StopChat)
+
+        draw_top_rail(s, vw, mut v)
+
+        let morph_tok = motion.Token {
+            enter: motion.Spring { duration: 0.62, bounce: 0.0 }
+            exit: motion.Spring { duration: 0.56, bounce: 0.0 }
+        }
+        let morph_tgt: f32 = if s.tab is .Model { 1.0 } else { 0.0 }
+        let morph_t = if s.morph_preview_t >= 0.0 {
+            clamp_f32(s.morph_preview_t, 0.0, 1.0)
+        } else {
+            v.spring("stage.morph", morph_tgt, morph_tok)
+        }
+        let pk_t = v.spring("mod.picker", if s.picker_open { 1.0 } else { 0.0 }, motion.REFLOW)
+
+        if s.tab is .System || s.tab is .Model {
+            if pk_t >= 0.99 {
+                draw_picker_layer(s, vw, body_h, 1.0, 0.0, mut v)
+            } else if pk_t > 0.01 {
+                v.stack("global_pk_xf", ui.Box { w: .Fill, h: .Fixed { pt: body_h } }) { mut v =>
+                    let under_a = clamp_f32(1.0 - pk_t * 1.4, 0.0, 1.0)
+                    if under_a > 0.02 {
+                        if s.tab is .System {
+                            draw_system_layer(s, vw, body_h, under_a, true, -pk_t * 12.0, mut v)
+                        } else {
+                            draw_theater_layer(s, vw, body_h, under_a, -pk_t * 12.0, true, mut v)
+                        }
+                    }
+                    let pk_a = clamp_f32((pk_t - 0.12) / 0.88, 0.0, 1.0)
+                    if pk_a > 0.02 {
+                        draw_picker_layer(s, vw, body_h, pk_a, (1.0 - pk_t) * 16.0, mut v)
+                    }
+                }
+            } else if morph_t <= 0.005 && s.tab is .System {
+                draw_system(s, vw, body_h, mut v)
+            } else if morph_t >= 0.995 && s.tab is .Model {
+                draw_model(s, vw, body_h, mut v)
+            } else {
+                draw_sys_model_morph(s, vw, body_h, morph_t, mut v)
+            }
+        } else {
+            v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: PAD_X, top: 18.0, right: PAD_X, bottom: 18.0 } }) { mut v =>
+                match s.tab {
+                    .System => ()
+                    .Model => ()
+                    .Launch => draw_launch(s, content_w, content_h, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn push_log(mut s: State, line: str) {
+    s.engine_logs.push(line.clone())
+    if s.engine_logs.len() > 80u64 {
+        let keep: Vec<str> = []
+        let start = s.engine_logs.len() - 80u64
+        for i in start..s.engine_logs.len() {
+            keep.push(s.engine_logs[i].clone())
+        }
+        s.engine_logs = move keep
+    }
+}
+
+priv fn drain_bg(mut s: State) {
+    loop {
+        match s.bg_rx.try_recv() {
+            .Err(_) => break
+            .Ok(ev) => {
+                match move ev {
+                    .ProbeDone { hw, installed_variants, installed_drafters } => {
+                        s.monitor_on_dgpu_preview = !hw.display_on_igpu && hw.has_igpu
+                        s.scan_progress = 1.0
+                        s.hw = move hw
+                        for i in 0..s.variants.len() {
+                            let found = false
+                            for iv in installed_variants {
+                                if s.variants[i].id == iv { found = true }
+                            }
+                            s.variants[i].installed = found
+                            if found {
+                                s.variants[i].dl_progress = 1.0
+                                s.variants[i].dl_active = false
+                                s.variants[i].dl_paused = false
+                                s.variants[i].dl_error = ""
+                            }
+                        }
+                        for i in 0..s.drafters.len() {
+                            if s.drafters[i].dir.is_empty() {
+                                s.drafters[i].installed = true
+                            } else {
+                                let found = false
+                                for id in installed_drafters {
+                                    if s.drafters[i].dir == id { found = true }
+                                }
+                                s.drafters[i].installed = found
+                            }
+                        }
+                    }
+                    .ProbeErr { msg } => {
+                        s.hw.probing = false
+                        s.hw.probe_err = msg
+                    }
+                    .StatsOk { stats } => {
+                        let sample = if stats.tok_s > 0.0 { stats.tok_s } else { stats.last_tok_s }
+                        if sample > 0.0 && (stats.phase is .Decode || s.spark.is_empty()) {
+                            s.spark.push(sample)
+                            if s.spark.len() > 60u64 {
+                                let keep: Vec<f32> = []
+                                for i in (s.spark.len() - 60u64)..s.spark.len() {
+                                    keep.push(s.spark[i])
+                                }
+                                s.spark = move keep
+                            }
+                        }
+                        s.stats = move stats
+                        s.engine_running = true
+                    }
+                    .StatsDown => {
+                        if s.stats.connected {
+                            s.stats.connected = false
+                            if !s.engine_running {
+                                s.stats.phase = .Stopped
+                            }
+                        }
+                    }
+                    .EngineStarted { pid } => {
+                        s.engine_pid = pid
+                        s.engine_running = true
+                        s.stats.phase = .Starting
+                        push_log(mut s, "[console] engine pid ${pid}")
+                    }
+                    .EngineLog { line } => {
+                        push_log(mut s, line)
+                    }
+                    .EngineExited { code } => {
+                        s.engine_pid = 0i32
+                        s.engine_running = false
+                        s.stats.connected = false
+                        s.stats.loaded = false
+                        s.stats.phase = if code == 0i32 || code == 143i32 || code == -15i32 { .Stopped } else { .Error }
+                        push_log(mut s, "[console] engine exited (${code})")
+                    }
+                    .ActionErr { msg } => {
+                        s.notice = msg.clone()
+                        push_log(mut s, "[error] ${msg}")
+                    }
+                    .ChatDelta { text, reasoning } => {
+                        if !s.chat.is_empty() {
+                            let idx = s.chat.len() - 1u64
+                            if !s.chat[idx].user {
+                                if !text.is_empty() { s.chat[idx].text.push(text) }
+                                if !reasoning.is_empty() { s.chat[idx].reasoning.push(reasoning) }
+                            }
+                        }
+                    }
+                    .ChatDone { tok_s, ttft_ms, tokens, hit_rate } => {
+                        s.streaming = false
+                        if !s.chat.is_empty() {
+                            let idx = s.chat.len() - 1u64
+                            if !s.chat[idx].user {
+                                s.chat[idx].streaming = false
+                                s.chat[idx].tok_s = tok_s
+                                s.chat[idx].ttft_ms = ttft_ms
+                                s.chat[idx].tokens = tokens
+                                s.chat[idx].hit_rate = hit_rate
+                            }
+                        }
+                    }
+                    .ChatErr { msg } => {
+                        s.streaming = false
+                        if !s.chat.is_empty() {
+                            let idx = s.chat.len() - 1u64
+                            if !s.chat[idx].user {
+                                s.chat[idx].streaming = false
+                                s.chat[idx].err = msg
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn launch_current(mut s: State) needs { std.sys.Threads, std.sys.Process } {
+    if s.demo { return }
+    let cur = s.variants[s.selected_variant]
+    if !cur.installed { return }
+    // A server already listening on this port (for example started by `apsis start`) is reused.
+    if s.stats.connected && s.engine_pid <= 0i32 {
+        s.engine_running = true
+        return
+    }
+    if s.engine_running && s.engine_pid > 0i32 {
+        kill_engine_pid(s.engine_pid)
+    }
+    s.stats.phase = .Starting
+    s.stats.connected = false
+    s.engine_running = true
+    spawn_engine(cur.id, s.profile, s.drafter, s.port, s.bg_tx, mut s.bg_threads)
+}
+
+priv fn poll_downloads(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    for i in 0..s.variants.len() {
+        if s.variants[i].installed {
+            continue
+        }
+        let st = read_download_status(s.variants[i].id.clone())
+        if !st.ok {
+            continue
+        }
+        s.variants[i].dl_bytes_done = st.done
+        s.variants[i].dl_bytes_total = st.total
+        s.variants[i].dl_speed_mbs = st.speed_mbs
+        s.variants[i].dl_note = st.note.clone()
+        if st.total > 0u64 {
+            s.variants[i].dl_progress = clamp_f32(st.done.to_f32() / st.total.to_f32(), 0.0, 1.0)
+        }
+        if st.status == "done" {
+            s.variants[i].dl_progress = 1.0
+            s.variants[i].dl_active = false
+            s.variants[i].dl_paused = false
+            s.variants[i].dl_error = ""
+            s.variants[i].installed = true
+        } else if st.status == "error" {
+            s.variants[i].dl_active = false
+            s.variants[i].dl_paused = false
+            s.variants[i].dl_error = if st.error.is_empty() { "download error".clone() } else { st.error.clone() }
+        } else if st.status == "paused" {
+            if !s.variants[i].dl_paused {
+                s.variants[i].dl_active = false
+                s.variants[i].dl_paused = true
+            }
+        } else {
+            if !s.variants[i].dl_paused {
+                s.variants[i].dl_active = true
+            }
+        }
+    }
+}
+
+priv fn stop_all_downloads(s: State) needs { std.sys.Env, std.sys.Fs } {
+    for i in 0..s.variants.len() {
+        if s.variants[i].dl_active || s.variants[i].dl_paused {
+            pause_download(s.variants[i].id.clone())
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Threads, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .SelectTab(t) => {
+            s.tab = t
+            s.sys_dropdown_open = false
+            s.picker_open = false
+            s.morph_preview_t = -1.0
+        }
+        .GoModel => {
+            s.tab = .Model
+            s.sys_dropdown_open = false
+            s.picker_open = false
+            s.morph_preview_t = -1.0
+        }
+        .ToggleSysDropdown => {
+            s.sys_dropdown_open = !s.sys_dropdown_open
+        }
+        .CloseSysDropdown => {
+            s.sys_dropdown_open = false
+        }
+        .PickSysVariant(i) => {
+            if i < s.variants.len() {
+                s.selected_variant = i
+                if !variant_supports_turbo(s.variants[i]) && !(s.drafter is .Mtp) && !(s.drafter is .Off) {
+                    s.drafter = .Mtp
+                }
+                s.sim_chars = 0u64
+                s.sim_acc = 0.0
+                s.sim_pause_ticks = 0u64
+                s.sim_playing = true
+            }
+            s.sys_dropdown_open = false
+        }
+        .ToggleCablePreview => {
+            let prev = system_snapshot(s)
+            if s.sys_preview is .Supported {
+                s.sys_preview = .Optimal
+                s.monitor_on_dgpu_preview = false
+            } else if s.sys_preview is .Optimal {
+                s.sys_preview = .Supported
+                s.monitor_on_dgpu_preview = true
+            } else {
+                s.monitor_on_dgpu_preview = !s.monitor_on_dgpu_preview
+            }
+            let next = system_snapshot(s)
+            s.cable_delta_slots = next.slots.to_i64() - prev.slots.to_i64()
+            s.cable_delta_tok = next.tok_s - prev.tok_s
+            s.cable_cascade_ticks = 44u64
+        }
+        .CyclePreview => {
+            s.sys_preview = match s.sys_preview {
+                .Live => .Supported
+                .Supported => .Limited
+                .Limited => .Unsupported
+                .Unsupported => .Scanning
+                .Scanning => .ProbeError
+                .ProbeError => .Live
+                .Optimal => .Supported
+            }
+            s.monitor_on_dgpu_preview = s.sys_preview is .Supported
+            s.scan_progress = if s.sys_preview is .Scanning { 0.46 } else { 1.0 }
+            s.cable_cascade_ticks = 0u64
+            s.rescan_ticks = 0u64
+        }
+        .ResetPreview => {
+            s.sys_preview = .Live
+            s.monitor_on_dgpu_preview = !s.hw.display_on_igpu && s.hw.has_igpu
+            s.scan_progress = 1.0
+            s.cable_cascade_ticks = 0u64
+            s.rescan_ticks = 0u64
+        }
+        .RetryProbe => {
+            s.sys_dropdown_open = false
+            s.cable_cascade_ticks = 0u64
+            if !s.demo && (s.sys_preview is .Live) {
+                s.hw.probing = true
+                s.hw.probe_err = ""
+                s.scan_progress = 0.22
+                s.rescan_ticks = 0u64
+                spawn_probe(s.bg_tx, mut s.bg_threads)
+            } else {
+                s.scan_progress = 0.12
+                s.rescan_ticks = 28u64
+            }
+        }
+        .SelectVariant(i) => {
+            if i < s.variants.len() {
+                s.selected_variant = i
+                if !variant_supports_turbo(s.variants[i]) && !(s.drafter is .Mtp) && !(s.drafter is .Off) {
+                    s.drafter = .Mtp
+                }
+                s.sim_chars = 0u64
+                s.sim_acc = 0.0
+                s.sim_pause_ticks = 0u64
+                s.sim_playing = true
+            }
+        }
+        .ToggleDownload(i) => {
+            if i < s.variants.len() && !s.variants[i].installed {
+                if s.variants[i].dl_active {
+                    pause_download(s.variants[i].id.clone())
+                    s.variants[i].dl_active = false
+                    s.variants[i].dl_paused = true
+                    s.variants[i].dl_speed_mbs = 0.0
+                } else {
+                    s.variants[i].dl_paused = false
+                    s.variants[i].dl_error = ""
+                    match start_download(s.variants[i].id.clone()) {
+                        .Ok(_) => {
+                            s.variants[i].dl_active = true
+                            s.variants[i].dl_paused = false
+                        }
+                        .Err(e) => {
+                            s.variants[i].dl_active = false
+                            s.variants[i].dl_error = e.clone()
+                            s.notice = e
+                        }
+                    }
+                }
+            }
+        }
+        .SelectProfile(p) => {
+            s.profile = p
+            s.sim_chars = 0u64
+            s.sim_acc = 0.0
+            s.sim_pause_ticks = 0u64
+            s.sim_playing = true
+        }
+        .SelectDrafter(d) => {
+            s.drafter = d
+            s.sim_chars = 0u64
+            s.sim_acc = 0.0
+            s.sim_pause_ticks = 0u64
+            s.sim_playing = true
+        }
+        .SelectEffort(e) => s.effort = e
+        .SelectPort(p) => {
+            if p != s.port {
+                if s.engine_pid > 0i32 && !s.demo {
+                    kill_engine_pid(s.engine_pid)
+                }
+                s.engine_pid = 0i32
+                s.engine_running = false
+                s.stats = EngineStats {}
+                s.stats.connected = false
+                s.stats.phase = .Stopped
+                s.port = p
+                s.shell_note = ""
+            }
+        }
+        .ApplyAndStart => {
+            let cur = s.variants[s.selected_variant]
+            if cur.installed {
+                launch_current(mut s)
+            }
+            s.tab = .Launch
+        }
+        .LaunchShell => {
+            let cur = s.variants[s.selected_variant]
+            if cur.installed {
+                if !s.engine_running && !s.demo {
+                    launch_current(mut s)
+                }
+                if s.demo {
+                    s.shell_launched = true
+                    s.shell_note = "Apsis Shell launch is disabled in demo mode."
+                } else {
+                    match launch_shell(s.port) {
+                        .Ok(_) => {
+                            s.shell_launched = true
+                            s.shell_note = "Apsis Shell launched · connecting to http://127.0.0.1:${s.port}/v1"
+                        }
+                        .Err(e) => {
+                            s.shell_launched = false
+                            s.shell_note = e.clone()
+                            s.notice = e
+                        }
+                    }
+                }
+            }
+        }
+        .StartEngine => launch_current(mut s)
+        .StopEngine => {
+            if s.demo {
+                s.engine_running = false
+                s.stats.connected = false
+                s.stats.phase = .Stopped
+            } else if s.engine_pid > 0i32 {
+                kill_engine_pid(s.engine_pid)
+                s.engine_pid = 0i32
+                s.engine_running = false
+                s.stats.connected = false
+                s.stats.phase = .Stopped
+            } else if s.stats.connected {
+                s.notice = "Server is running outside Forge; stop it with `apsis stop`."
+            } else {
+                s.engine_running = false
+                s.stats.phase = .Stopped
+            }
+        }
+        .ToggleModelLoad => {
+            if !s.demo {
+                spawn_model_action(s.port, !s.stats.loaded, s.bg_tx, mut s.bg_threads)
+            }
+        }
+        .ToggleLogs => s.logs_open = !s.logs_open
+        .CopyUrl => {
+            if !s.demo { copy_clipboard("http://127.0.0.1:${s.port}/v1") }
+            s.copy_flash_url = true
+            cmds.after(std.time.millis(1400), .ClearCopyFlash)
+        }
+        .CopyCurl => {
+            let c = "curl http://127.0.0.1:${s.port}/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+            if !s.demo { copy_clipboard(c) }
+            s.copy_flash_curl = true
+            cmds.after(std.time.millis(1400), .ClearCopyFlash)
+        }
+        .ClearCopyFlash => {
+            s.copy_flash_url = false
+            s.copy_flash_curl = false
+        }
+        .ReplaySim => {
+            s.sim_chars = 0u64
+            s.sim_acc = 0.0
+            s.sim_pause_ticks = 0u64
+            s.sim_playing = true
+        }
+        .ToggleSimPlay => {
+            if !s.sim_playing && s.sim_chars >= sim_sample_text().len() {
+                s.sim_chars = 0u64
+                s.sim_acc = 0.0
+                s.sim_pause_ticks = 0u64
+            }
+            s.sim_playing = !s.sim_playing
+        }
+        .TogglePicker => s.picker_open = !s.picker_open
+        .ClosePicker => s.picker_open = false
+        .SetModelFilter(f) => s.model_filter = f
+        .SetModelSort(sr) => s.model_sort = sr
+        .CycleModelSort => {
+            s.model_sort = match s.model_sort {
+                .Speed => .Quality
+                .Quality => .Size
+                .Size => .Speed
+            }
+        }
+        .SetDraft(txt) => s.draft = move txt
+        .QuickPrompt(p) => {
+            s.draft = p
+            cmds.send(.SendChat)
+        }
+        .SendChat => {
+            let text = s.draft.trim()
+            if !text.is_empty() && !s.streaming {
+                s.draft = ""
+                let uid = s.next_turn_id
+                let aid = uid + 1u64
+                s.next_turn_id += 2u64
+                s.chat.push(ChatTurn { id: uid, user: true, text: text })
+                s.chat.push(ChatTurn { id: aid, user: false, text: "", streaming: true })
+                if s.demo {
+                    let idx = s.chat.len() - 1u64
+                    s.chat[idx].streaming = false
+                    s.chat[idx].text = "Demo mode: press Start to connect a live apsis-core at 127.0.0.1:${s.port}."
+                    s.chat[idx].tok_s = 55.2
+                    s.chat[idx].ttft_ms = 170.0
+                    s.chat[idx].tokens = 24u64
+                    s.chat[idx].hit_rate = 95.4
+                } else {
+                    s.streaming = true
+                    std.sync.Shared.with_mutex(s.stream_cancel, { mut f => f = false })
+                    let body = build_chat_body(s.variants[s.selected_variant].model_id, s.chat.view_of(), s.effort)
+                    spawn_chat_stream(s.port, move body, s.stream_cancel, s.bg_tx, mut s.bg_threads)
+                }
+            }
+        }
+        .StopChat => {
+            if s.tab is .System && s.sys_dropdown_open {
+                s.sys_dropdown_open = false
+            } else if s.tab is .Model && s.picker_open {
+                s.picker_open = false
+            } else if s.logs_open {
+                s.logs_open = false
+            }
+        }
+        .NewChat => {
+            if s.streaming {
+                std.sync.Shared.with_mutex(s.stream_cancel, { mut f => f = true })
+                s.streaming = false
+            }
+            s.chat.clear()
+        }
+        .ToggleReasoning(id) => {
+            for i in 0..s.chat.len() {
+                if s.chat[i].id == id {
+                    s.chat[i].reasoning_open = !s.chat[i].reasoning_open
+                }
+            }
+        }
+        .PollTick => {
+            s.tick_count += 1u64
+            let has_dl = false
+            for i in 0..s.variants.len() {
+                if s.variants[i].dl_active { has_dl = true }
+            }
+            let fast_tick = (s.tab is .System) || (s.tab is .Model) || has_dl || s.rescan_ticks > 0u64 || s.hw.probing
+            let dt_s: f32 = if fast_tick { 0.016 } else { 0.050 }
+            let next_ms = if fast_tick { 16 } else { 50 }
+
+            if s.cable_cascade_ticks > 0u64 {
+                s.cable_cascade_ticks -= 1u64
+            }
+            if s.rescan_ticks > 0u64 {
+                s.rescan_ticks -= 1u64
+                if s.rescan_ticks == 0u64 {
+                    s.scan_progress = 1.0
+                } else {
+                    s.scan_progress = clamp_f32(1.0 - (s.rescan_ticks.to_f32() / 28.0) * 0.88, 0.12, 1.0)
+                }
+            } else if s.hw.probing && (s.sys_preview is .Live) && s.scan_progress < 0.48 {
+                s.scan_progress = clamp_f32(s.scan_progress + 0.015, 0.18, 0.48)
+            }
+            if !s.demo {
+                drain_bg(mut s)
+                reap_threads(mut s.bg_threads)
+                let stats_mod: u64 = if fast_tick { 24u64 } else { 8u64 }
+                if s.tick_count % stats_mod == 0u64 {
+                    spawn_poll_stats(s.port, s.bg_tx, mut s.bg_threads)
+                }
+            }
+            // Real resumable download progress from the apsis-core fetcher status sidecar.
+            if !s.demo {
+                poll_downloads(mut s)
+            }
+            // Advance live token-rate simulator smoothly (~60 Hz, UTF-8 Cyrillic byte rate)
+            if s.tab is .Model && s.sim_playing && !s.picker_open {
+                let est = estimate(s.hw, s.variants[s.selected_variant], s.profile, s.drafter)
+                let slen = sim_sample_text().len()
+                if s.sim_chars >= slen {
+                    if s.sim_pause_ticks > 0u64 {
+                        s.sim_pause_ticks -= 1u64
+                    } else {
+                        s.sim_chars = 0u64
+                        s.sim_acc = 0.0
+                    }
+                } else {
+                    s.sim_acc += est.tok_252k * 4.5 * dt_s
+                    let step = s.sim_acc.to_u64()
+                    if step > 0u64 {
+                        s.sim_acc -= step.to_f32()
+                        s.sim_chars += step
+                        if s.sim_chars >= slen {
+                            s.sim_chars = slen
+                            s.sim_pause_ticks = 135u64
+                        }
+                    }
+                }
+            }
+            cmds.after(std.time.millis(next_ms), .PollTick)
+        }
+        .SimTick => ()
+        .Quit => {
+            if s.engine_pid > 0i32 && !s.demo { kill_engine_pid(s.engine_pid) }
+            if !s.demo { stop_all_downloads(s) }
+            cmds.quit()
+        }
+    }
+    move cmds
+}
+
+pub fn bootstrap_poll_tick(mut scene: ui.Scene<Msg>, s: State) {
+    let drv = ui.engine.InputDriver.for_dispatch(0u64)
+    let sink = ui.dispatch_prepare(mut scene)
+    sink.after(std.time.millis(50), .PollTick)
+    ui.dispatch_enqueue(mut scene, move sink)
+    let p = drv.after_on(mut scene)
+    if p is .Draw {
+        draw(s, mut scene.draft)
+        let _ = drv.after_draw(mut scene)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.sys.Threads.Live } {
+        let demo = (std.sys.Env.var("APSIS_FORGE_DEMO") ?? "") == "1"
+        let preview = (std.sys.Env.var("APSIS_FORGE_PREVIEW") ?? "").trim()
+        let init_tab = tab_from_env()
+        let s = make_initial_state(demo || !preview.is_empty(), init_tab)
+        if init_tab is .Model && (demo || !preview.is_empty()) {
+            s.sim_chars = 360u64
+        }
+        if preview == "scanning" {
+            s.sys_preview = .Scanning
+            s.scan_progress = 0.46
+        } else if preview == "optimal" {
+            s.sys_preview = .Optimal
+            s.scan_progress = 1.0
+        } else if preview == "dropdown" {
+            s.sys_preview = .Optimal
+            s.sys_dropdown_open = true
+            s.scan_progress = 1.0
+        } else if preview == "supported" || preview == "dgpu" {
+            s.sys_preview = .Supported
+            s.monitor_on_dgpu_preview = true
+            s.scan_progress = 1.0
+        } else if preview == "limited" || preview == "weak" {
+            s.sys_preview = .Limited
+            s.scan_progress = 1.0
+        } else if preview == "unsupported" {
+            s.sys_preview = .Unsupported
+            s.scan_progress = 1.0
+        } else if preview == "error" {
+            s.sys_preview = .ProbeError
+            s.scan_progress = 1.0
+        } else if preview == "downloading" {
+            s.selected_variant = 1u64
+            s.variants[1u64].dl_active = true
+            s.variants[1u64].dl_progress = 0.48
+            s.variants[1u64].dl_speed_mbs = 84.0
+            s.variants[1u64].dl_bytes_total = 34359738368u64
+            s.variants[1u64].dl_bytes_done = 16492674416u64
+            s.sim_chars = 310u64
+        } else if preview == "tight" {
+            s.selected_variant = 1u64
+            s.hw.ram_total_gb = 24.0
+            s.hw.ram_avail_gb = 18.0
+            s.sim_chars = 280u64
+        } else if preview == "compact" {
+            s.selected_variant = 0u64
+            s.sim_chars = 390u64
+        } else if preview == "nospec" {
+            s.selected_variant = 0u64
+            s.drafter = .Off
+            s.sim_chars = 250u64
+        } else if preview == "picker" {
+            s.picker_open = true
+            s.sim_chars = 360u64
+        } else if preview == "morph" {
+            s.morph_preview_t = 0.42
+            s.sim_chars = 360u64
+        }
+        if !demo && preview.is_empty() {
+            s.scan_progress = 0.25
+        }
+        let sh = ui.Window.open(DEFAULT_W, DEFAULT_H, "Apsis Forge", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+        if !sh.is_open() {
+            close_state(move s)
+            return 2u8
+        }
+        defer sh.close()
+        register_fonts(mut sh)
+        if !demo && preview.is_empty() {
+            s.hw.probing = true
+            spawn_probe(s.bg_tx, mut s.bg_threads)
+            spawn_poll_stats(s.port, s.bg_tx, mut s.bg_threads)
+        }
+        let scene = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+        bootstrap_poll_tick(mut scene, s)
+        let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+        let done = false
+        defer { if !done { drv.abort(mut scene) } }
+        let pump_cur = move pump
+
+        loop {
+            match move pump_cur {
+                .Done => break
+                .Draw => {
+                    draw(s, mut scene.draft)
+                    let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                    drv = move next_d
+                    pump_cur = move next_p
+                }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut scene)
+                    let sink2 = on(mut s, move msg, move sink)
+                    ui.dispatch_enqueue(mut scene, move sink2)
+                    pump_cur = drv.after_on(mut scene)
+                }
+            }
+        }
+        done = true
+        if s.engine_pid > 0i32 && !s.demo { kill_engine_pid(s.engine_pid) }
+        if !s.demo { stop_all_downloads(s) }
+        close_state(move s)
+        0u8
+    }
+}

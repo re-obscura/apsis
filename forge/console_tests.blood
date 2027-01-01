@@ -1,0 +1,571 @@
+// Unit tests for Apsis Forge parsing, state estimates and command building.
+namespace apsis_forge
+
+test "parse_probe_json reads engine probe shape" {
+    let raw = "{\"hw\":{\"cpu\":{\"vendor\":\"AuthenticAMD\",\"brand\":\"AMD Ryzen 7 5700G with Radeon Graphics\",\"physical_cores\":8,\"logical_processors\":16,\"isa\":{\"avx2\":true,\"fma\":true,\"f16c\":true,\"avx512f\":false,\"avx512_vnni\":false,\"avx_vnni\":false}},\"ram\":{\"total_gb\":30.482112884521484,\"available_gb\":19.520774841308594},\"gpus\":[{\"index\":1,\"name\":\"NVIDIA GeForce RTX 2060\",\"discrete\":true,\"integrated\":false,\"vulkan\":\"1.4.357\",\"vram_gb\":6,\"usable_vram_gb\":5.69329833984375,\"vram_used_gb\":0,\"int8_dot_accel\":true,\"coop_matrix_usable\":true},{\"index\":0,\"name\":\"AMD Radeon Graphics (RADV RENOIR)\",\"discrete\":false,\"integrated\":true}]}}"
+    let hw = parse_probe_json(raw)
+    assert hw.probed
+    assert hw.cpu_brand == "Ryzen 7 5700G"
+    assert hw.cpu_cores == 8u64
+    assert hw.cpu_threads == 16u64
+    assert hw.avx2 && !hw.avx512 && !hw.vnni
+    assert hw.isa_label == "AVX2 · FMA · F16C"
+    assert hw.gpu_name == "RTX 2060"
+    assert hw.gpu_dot8 && hw.gpu_coopmat
+    assert hw.has_igpu
+    assert hw.igpu_name == "Radeon (RADV)"
+    assert hw.display_on_igpu
+    assert hw.ram_total_gb > 30.0 && hw.ram_total_gb < 31.0
+    assert hw.ram_avail_gb > 19.0 && hw.ram_avail_gb < 20.0
+}
+
+test "parse_probe_json handles empty and invalid input" {
+    let hw = parse_probe_json("not json")
+    assert !hw.probed
+    assert hw.probe_err == "invalid probe JSON"
+}
+
+test "parse_stats_json reads live engine telemetry" {
+    let raw = "{\"ok\":true,\"server\":\"apsis-core\",\"version\":\"0.4.0\",\"loaded\":true,\"model\":\"qwen4-35b-a3b\",\"variant\":\"sc117-gsq-iq3_s\",\"turbo\":false,\"effort\":\"off\",\"context\":262144,\"state\":\"decode\",\"request\":{\"state\":\"decode\",\"effort\":\"off\",\"elapsed_ms\":3000,\"prompt_tokens\":11747,\"reused_tokens\":11743,\"prefill_read\":11747,\"prefill_total\":11747,\"prefill_percent\":100.0,\"ttft_ms\":170.6,\"decode_tokens\":128,\"decode_ms\":2100,\"tok_s\":55.2,\"thinking\":false,\"spec_verifies\":56,\"spec_tokens\":128,\"tokens_per_verify\":2.27},\"last\":{\"at\":100,\"ok\":true,\"cancelled\":false,\"error\":\"\",\"tokens\":128,\"secs\":2.4,\"tok_s\":55.2,\"prompt_tokens\":11747,\"reused_tokens\":11743,\"ttft_ms\":170.6,\"effort\":\"off\",\"hits\":52890,\"misses\":2150,\"swaps\":164,\"slots_used\":2420,\"slots_total\":2420,\"hit_rate\":95.4},\"engine\":{\"gpu\":\"NVIDIA GeForce RTX 2060\",\"vram_used\":5980000000,\"vram_budget\":6110000000,\"slots_used\":2420,\"slots_total\":2420,\"cache_hits\":52890,\"cache_misses\":2150,\"cache_swaps\":164,\"cache_hit_rate\":95.4,\"context_max\":262144},\"gpu\":{\"name\":\"RTX 2060\",\"temp_c\":61.0,\"util\":86.0,\"mem_used_mb\":5700.0,\"mem_total_mb\":6144.0,\"power_w\":138.4,\"fan_pct\":54.0,\"age_s\":0.2},\"host\":{\"ram_used_mb\":15155.2,\"ram_total_mb\":31232.0}}"
+    let st = parse_stats_json(raw)
+    assert st.connected && st.loaded
+    assert st.model == "qwen4-35b-a3b"
+    assert st.variant == "sc117-gsq-iq3_s"
+    assert st.context_max == 262144u64
+    assert st.phase is .Decode
+    assert st.tok_s > 55.0 && st.tok_s < 56.0
+    assert st.ttft_ms > 170.0 && st.ttft_ms < 171.0
+    assert st.prefill_pct > 99.0
+    assert st.tok_per_ver > 2.2 && st.tok_per_ver < 2.3
+    assert st.slots_total == 2420u64
+    assert st.cache_hit_rate > 95.0
+    assert st.gpu_temp_c > 60.0
+    assert st.gpu_util > 80.0
+    assert st.ram_used_gb > 14.0 && st.ram_used_gb < 15.0
+}
+
+test "parse_stats_json reports offline for empty body" {
+    let st = parse_stats_json("")
+    assert !st.connected
+}
+
+test "parse_sse_line extracts content, reasoning and done" {
+    let (c1, r1, d1) = parse_sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}")
+    assert c1 == "Hello" && r1 == "" && !d1
+    let (c2, r2, d2) = parse_sse_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}")
+    assert c2 == "" && r2 == "thinking" && !d2
+    let (c3, r3, d3) = parse_sse_line("data: [DONE]")
+    assert c3 == "" && r3 == "" && d3
+    let (c4, r4, d4) = parse_sse_line(": keepalive")
+    assert c4 == "" && r4 == "" && !d4
+}
+
+test "build_chat_body escapes text and sets effort" {
+    let turns: Vec<ChatTurn> = []
+    turns.push(ChatTurn { id: 1u64, user: true, text: "say \"hi\"\nnow" })
+    let body = build_chat_body("qwen4-35b-a3b", turns.view_of(), .High)
+    assert body.contains("\"model\":\"qwen4-35b-a3b\"")
+    assert body.contains("\"reasoning_effort\":\"high\"")
+    assert body.contains("say \\\"hi\\\"\\nnow")
+    assert body.contains("\"role\":\"user\"")
+}
+
+test "estimate matches calibrated RTX 2060 numbers" {
+    let hw = HardwareInfo {}
+    let vs = default_variants()
+    assert vs.len() == 2u64
+    assert vs[0u64].id == "sc117-gsq-iq3_s"
+    assert vs[1u64].id == "sc117-ud-iq4_xs"
+    let est = estimate(hw, vs[0u64], .Zs256k, .Mtp)
+    assert est.tok_252k > 55.0 && est.tok_252k < 56.0
+    assert est.slots == 2420u64
+    assert est.fits && est.verdict == "OPTIMAL"
+    let safe = estimate(hw, vs[0u64], .Safe512k, .Mtp)
+    assert safe.tok_252k < est.tok_252k
+}
+
+test "build_engine_shell_cmd uses profile and model path" {
+    let cmd = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .Mtp, 8789u16)
+    assert cmd.contains("LMX_MODELS=${MODELS_DIR}")
+    assert cmd.contains("--profile 256k-zs")
+    assert cmd.contains("--variant sc117-gsq-iq3_s")
+    assert cmd.contains("exec /home/reobscura/apsis/core/target/release/apsis-core api")
+    let safe = build_engine_shell_cmd("sc117-gsq-iq3_s", .Safe512k, .Mtp, 8789u16)
+    assert safe.contains("LMX_MTP_API=1 LMX_NOTURBO=1")
+    assert safe.contains("--profile 512k")
+    let turbo = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .TurboDari, 8789u16)
+    assert turbo.contains("LMX_MTP_API=0 LMX_DRAFTER=turbo-dari")
+    assert turbo.contains("--profile 512k")
+    let off = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .Off, 8789u16)
+    assert off.contains("LMX_MTP_API=0 LMX_NOTURBO=1")
+    assert off.contains("--profile 256k-zs")
+}
+
+test "parse_stats_json accepts real engine integer fields and null error" {
+    let raw = "{\"ok\":true,\"server\":\"apsis-core\",\"version\":\"0.4.0\",\"loaded\":true,\"model\":\"qwen4-35b-a3b\",\"variant\":\"sc117-gsq-iq3_s\",\"turbo\":false,\"effort\":\"off\",\"context\":262144,\"state\":\"idle\",\"request\":null,\"last\":{\"at\":1798668559231,\"ok\":true,\"cancelled\":false,\"error\":null,\"tokens\":4,\"secs\":0.352,\"tok_s\":8.5,\"prompt_tokens\":90,\"reused_tokens\":0,\"ttft_ms\":2358,\"effort\":\"off\",\"hits\":20752,\"misses\":9968,\"swaps\":5,\"slots_used\":2407,\"slots_total\":2420,\"hit_rate\":67.6},\"engine\":{\"gpu\":\"NVIDIA GeForce RTX 2060\",\"vram_used\":5996748880,\"vram_budget\":6113132544,\"slots_used\":2407,\"slots_total\":2420,\"cache_hits\":20752,\"cache_misses\":9968,\"cache_swaps\":5,\"cache_hit_rate\":67.6,\"context_max\":262144},\"gpu\":{\"name\":\"NVIDIA GeForce RTX 2060\",\"temp_c\":36.5,\"util\":34,\"mem_used_mb\":5888,\"mem_total_mb\":6144,\"power_w\":46,\"fan_pct\":29,\"age_s\":0},\"host\":{\"ram_used_mb\":10579.4,\"ram_total_mb\":31213.7}}"
+    let st = parse_stats_json(raw)
+    assert st.connected && st.loaded
+    assert st.model == "qwen4-35b-a3b"
+    assert st.variant == "sc117-gsq-iq3_s"
+    assert st.context_max == 262144u64
+    assert st.phase is .Idle
+    assert st.tok_s == 0.0
+    assert st.last_tok_s > 8.0 && st.last_tok_s < 9.0
+    assert st.cache_hit_rate > 67.0 && st.cache_hit_rate < 68.0
+    assert st.vram_used_gb > 5.5 && st.vram_used_gb < 5.7
+    assert st.slots_total == 2420u64
+    assert st.gpu_temp_c > 35.0 && st.gpu_util > 30.0
+    assert st.gpu_fan_pct > 28.0 && st.gpu_power_w > 45.0
+    assert st.ram_used_gb > 10.0 && st.ram_used_gb < 11.0
+}
+
+test "parse_probe_json accepts real engine probe output" {
+    let raw = "{\"hw\":{\"cpu\":{\"vendor\":\"AuthenticAMD\",\"brand\":\"AMD Ryzen 7 5700G with Radeon Graphics\",\"physical_cores\":8,\"logical_processors\":16,\"perf_cores\":8,\"efficiency_cores\":0,\"smt\":true,\"l2_mb\":4,\"l3_mb\":16,\"isa\":{\"avx2\":true,\"fma\":true,\"f16c\":true,\"avx512f\":false,\"avx512bw\":false,\"avx512_vnni\":false,\"avx_vnni\":false},\"kernel_path\":\"avx2\",\"compute_threads\":8},\"ram\":{\"total_gb\":30.482112884521484,\"installed_gb\":31.25,\"available_gb\":19.520774841308594,\"type\":\"unknown\",\"speed_mts\":0,\"sticks\":0,\"mismatched_sticks\":false,\"modules\":[]},\"gpus\":[{\"index\":1,\"name\":\"NVIDIA GeForce RTX 2060\",\"vendor\":\"NVIDIA\",\"vendor_id\":4318,\"device_id\":7817,\"discrete\":true,\"integrated\":false,\"vulkan\":\"1.4.357\",\"driver\":\"NVIDIA 620.73.04\",\"vram_gb\":6,\"vram_budget_gb\":5.69329833984375,\"vram_used_gb\":0,\"usable_vram_gb\":5.69329833984375,\"resizable_bar\":false,\"max_alloc_gb\":17179869184,\"subgroup_size\":32,\"int8_dot_accel\":true,\"int8_packed_mixed_accel\":true,\"coop_matrix_ext\":true,\"coop_matrix_usable\":true,\"memory_budget_ext\":true,\"external_host_memory_ext\":true,\"compute_queue\":true,\"transfer_queue\":true,\"kernel_path\":\"coopmat+int8dot\",\"backend\":\"Vulkan now; CUDA fast path planned\"},{\"index\":0,\"name\":\"AMD Radeon Graphics (RADV RENOIR)\",\"vendor\":\"AMD\",\"vendor_id\":4098,\"device_id\":5688,\"discrete\":false,\"integrated\":true,\"vulkan\":\"1.4.328\",\"driver\":\"radv Mesa 25.3.6\",\"vram_gb\":10.66070556640625,\"vram_budget_gb\":9.820297241210938,\"vram_used_gb\":0,\"usable_vram_gb\":9.820297241210938,\"resizable_bar\":true,\"max_alloc_gb\":3.9999999962747097,\"subgroup_size\":64,\"int8_dot_accel\":false,\"int8_packed_mixed_accel\":false,\"coop_matrix_ext\":false,\"coop_matrix_usable\":false,\"memory_budget_ext\":true,\"external_host_memory_ext\":true,\"compute_queue\":true,\"transfer_queue\":false,\"kernel_path\":\"fp16/fp32\",\"backend\":\"Vulkan\"}],\"primary_gpu\":1,\"gpu_error\":null}}"
+    let hw = parse_probe_json(raw)
+    assert hw.probed
+    assert hw.cpu_brand == "Ryzen 7 5700G"
+    assert hw.cpu_cores == 8u64 && hw.cpu_threads == 16u64
+    assert hw.isa_label == "AVX2 · FMA · F16C"
+    assert hw.gpu_name == "RTX 2060"
+    assert hw.gpu_vram_gb > 5.9 && hw.gpu_vram_gb < 6.1
+    assert hw.gpu_usable_gb > 5.6 && hw.gpu_usable_gb < 5.8
+    assert hw.gpu_dot8 && hw.gpu_coopmat
+    assert hw.has_igpu
+    assert hw.igpu_name == "Radeon (RADV)"
+    assert hw.display_on_igpu
+    assert hw.ram_total_gb > 30.0 && hw.ram_avail_gb > 19.0
+}
+
+test "close_state releases linear runtime resources" {
+    let s = make_initial_state(true, .System)
+    close_state(move s)
+}
+
+test "parse_probe_json does not fall back to RTX 2060 without discrete GPU" {
+    let raw_igpu = "{\"hw\":{\"cpu\":{\"brand\":\"Intel Core i5-10400\",\"physical_cores\":6,\"logical_processors\":12,\"isa\":{\"avx2\":true,\"fma\":true,\"f16c\":true}},\"ram\":{\"total_gb\":16.0,\"available_gb\":10.0},\"gpus\":[{\"index\":0,\"name\":\"Intel UHD 630\",\"discrete\":false,\"integrated\":true}]}}"
+    let hw = parse_probe_json(raw_igpu)
+    assert hw.probed
+    assert hw.gpu_name == "Intel UHD 630"
+    assert hw.gpu_vram_gb == 0.0 && hw.gpu_usable_gb == 0.0
+    assert !hw.gpu_dot8 && !hw.gpu_coopmat
+    assert !hw.display_on_igpu
+
+    let raw_none = "{\"hw\":{\"cpu\":{\"brand\":\"Generic CPU\",\"physical_cores\":4,\"logical_processors\":4,\"isa\":{}},\"ram\":{\"total_gb\":8.0,\"available_gb\":4.0},\"gpus\":[]}}"
+    let hw2 = parse_probe_json(raw_none)
+    assert hw2.probed
+    assert hw2.gpu_name == "No Vulkan GPU"
+    assert hw2.gpu_vram_gb == 0.0 && hw2.gpu_usable_gb == 0.0
+}
+
+test "flow canvas layers stay within stroke and triangle budgets" {
+    let bounds = ui.Rect.new(0.0, 0.0, 960.0, 580.0)
+    for layer in 0..2u64 {
+        let c_scan = ui.canvas.Ctx.new(bounds, 1000000u64)
+        paint_flow_layer(mut c_scan, layer, 0.0, 0.0, 0.0, 0.46, 0.65, 0.24, 0.68)
+        assert c_scan.dropped() == 0u64 && c_scan.len() <= 210u64
+
+        let c_opt = ui.canvas.Ctx.new(bounds, 1000000u64)
+        paint_flow_layer(mut c_opt, layer, 0.0, 0.0, 0.0, 1.0, 1.0, 0.21, 0.79)
+        assert c_opt.dropped() == 0u64 && c_opt.len() <= 210u64
+
+        let c_sup = ui.canvas.Ctx.new(bounds, 1000000u64)
+        paint_flow_layer(mut c_sup, layer, 1.0, 0.0, 0.0, 1.0, 0.84, 0.19, 0.81)
+        assert c_sup.dropped() == 0u64 && c_sup.len() <= 210u64
+
+        let c_small = ui.canvas.Ctx.new(bounds, 1000000u64)
+        paint_flow_layer(mut c_small, layer, 0.0, 0.0, 0.0, 1.0, 1.20, 0.87, 0.13)
+        assert c_small.dropped() == 0u64 && c_small.len() <= 210u64
+
+        let c_lim = ui.canvas.Ctx.new(bounds, 1000000u64)
+        paint_flow_layer(mut c_lim, layer, 1.0, 1.0, 0.0, 1.0, 0.25, 0.19, 0.42)
+        assert c_lim.dropped() == 0u64 && c_lim.len() <= 210u64
+
+        let c_err = ui.canvas.Ctx.new(bounds, 1000000u64)
+        paint_flow_layer(mut c_err, layer, 0.0, 0.0, 1.0, 1.0, 0.20, 0.24, 0.76)
+        assert c_err.dropped() == 0u64 && c_err.len() <= 210u64
+    }
+    let cs = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 260.0, 10.0), 0u64)
+    paint_readiness_scale(mut cs, 2.4, 0.5, 0.0, true)
+    assert cs.dropped() == 0u64
+
+    let cs_err = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 260.0, 10.0), 0u64)
+    paint_readiness_scale(mut cs_err, 0.0, 0.0, 1.0, false)
+    assert cs_err.dropped() == 0u64
+
+    let cc = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 260.0, 24.0), 0u64)
+    paint_vram_output_gauge(mut cc, 0.0, 5.69, 0.0)
+    assert cc.dropped() == 0u64
+
+    let cc_d = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 260.0, 24.0), 0u64)
+    paint_vram_output_gauge(mut cc_d, 1.0, 5.69, 0.5)
+    assert cc_d.dropped() == 0u64
+
+    let cm = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 148.0, 10.0), 0u64)
+    paint_micro_vernier(mut cm, 0.72, 0.66, false, 0.0)
+    assert cm.dropped() == 0u64
+
+    let cm_err = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 148.0, 10.0), 0u64)
+    paint_micro_vernier(mut cm_err, 0.0, 0.66, false, 1.0)
+    assert cm_err.dropped() == 0u64
+}
+
+test "system_snapshot covers all 6 Screen 1 states" {
+    let s = make_initial_state(true, .System)
+
+    let opt = system_snapshot(s)
+    assert opt.kind is .Optimal
+    assert opt.verdict == "Optimal" && opt.rating == 4u64
+    assert opt.slots == 2420u64 && opt.tok_s > 55.0
+    assert opt.cpu_line.contains("8 / 16")
+    assert opt.profile_line.contains("256K-ZS")
+
+    s.sys_preview = .Supported
+    s.monitor_on_dgpu_preview = true
+    let sup = system_snapshot(s)
+    assert sup.kind is .Supported && sup.dgpu_on
+    assert sup.verdict == "Supported" && sup.rating == 3u64
+    assert sup.slots == 1880u64 && sup.tok_s < opt.tok_s
+
+    s.sys_preview = .Limited
+    let lim = system_snapshot(s)
+    assert lim.kind is .Limited && lim.weak_on
+    assert lim.verdict == "Limited" && lim.rating == 2u64
+    assert lim.ctx_label == "64K" && lim.tok_s < 20.0
+    assert !lim.tip_1.is_empty()
+
+    s.sys_preview = .Unsupported
+    let uns = system_snapshot(s)
+    assert uns.kind is .Unsupported && uns.is_err
+    assert uns.verdict == "Unsupported" && uns.rating == 0u64
+    assert uns.slots == 0u64 && uns.tok_s == 0.0
+
+    s.sys_preview = .Scanning
+    let scn = system_snapshot(s)
+    assert scn.kind is .Scanning && scn.is_scanning
+    assert scn.verdict == "Scanning…" && scn.rating == 0u64
+
+    s.sys_preview = .ProbeError
+    let err = system_snapshot(s)
+    assert err.kind is .ProbeError && err.is_err && err.cta_retry
+    assert err.verdict == "Check failed" && err.rating == 0u64
+
+    close_state(move s)
+}
+
+test "screen 1 renders cleanly across all 6 states at default and min sizes" {
+    let previews: Vec<SystemPreview> = [
+        .Scanning, .Optimal, .Supported, .Limited, .Unsupported, .ProbeError,
+    ]
+    for p in previews {
+        let s = make_initial_state(true, .System)
+        s.sys_preview = p
+        s.monitor_on_dgpu_preview = p is .Supported
+        s.scan_progress = if p is .Scanning { 0.46 } else { 1.0 }
+        let w = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+        w.draft.begin()
+        draw(s, mut w.draft)
+        w.draft.finish_build()
+        let w2 = ui.Scene.open<Msg>(512, MIN_W, MIN_H)
+        w2.draft.begin()
+        draw(s, mut w2.draft)
+        w2.draft.finish_build()
+        close_state(move s)
+    }
+}
+
+test "screen 2 canvases stay within budget and model_warning covers all cases" {
+    let cv = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 280.0, 10.0), 0u64)
+    paint_model_vram_bar(mut cv, 0.34, 0.11, 0.50, true, true)
+    assert cv.dropped() == 0u64
+
+    let cv_err = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 280.0, 10.0), 0u64)
+    paint_model_vram_bar(mut cv_err, 0.50, 0.30, 0.20, false, false)
+    assert cv_err.dropped() == 0u64
+
+    let cc = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 860.0, 22.0), 0u64)
+    paint_spec_cadence(mut cc, 55.2, 2.27, true, true)
+    assert cc.dropped() == 0u64
+
+    let cc_off = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 860.0, 22.0), 0u64)
+    paint_spec_cadence(mut cc_off, 28.5, 1.0, false, true)
+    assert cc_off.dropped() == 0u64
+
+    let cc_pause = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 860.0, 22.0), 0u64)
+    paint_spec_cadence(mut cc_pause, 55.2, 2.27, true, false)
+    assert cc_pause.dropped() == 0u64
+
+    let cdl = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 260.0, 2.0), 0u64)
+    paint_dl_hairline(mut cdl, 0.48, false)
+    assert cdl.dropped() == 0u64
+
+    let csm = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 200.0, 8.0), 0u64)
+    paint_slot_meter(mut csm, 0.65, 0.59, true, false, true)
+    assert csm.dropped() == 0u64
+
+    let csm2 = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 200.0, 8.0), 0u64)
+    paint_slot_meter(mut csm2, 0.35, 0.59, false, true, false)
+    assert csm2.dropped() == 0u64
+
+    let cfil = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 780.0, 12.0), 0u64)
+    paint_chat_filament(mut cfil, 55.2, true, true)
+    assert cfil.dropped() == 0u64
+
+    let cbb = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 98.0, 8.0), 0u64)
+    paint_bench_bar(mut cbb, 0.86, 0.90, false, c_teal())
+    assert cbb.dropped() == 0u64
+
+    let cm_bounds = ui.Rect.new(0.0, 0.0, 1320.0, 580.0)
+    for layer in 0..2u64 {
+        let cm0 = ui.canvas.Ctx.new(cm_bounds, 1000000u64)
+        paint_flow_morph_layer(mut cm0, layer, 0.0, 0.0, 0.0, 1.0, 1.0, 0.21, 0.75, 0.5, 365.0, 260.0, 1060.0, 102.0)
+        assert cm0.dropped() == 0u64 && cm0.len() <= 210u64
+        let cm1 = ui.canvas.Ctx.new(cm_bounds, 1000000u64)
+        paint_flow_morph_layer(mut cm1, layer, 0.0, 0.0, 0.0, 1.0, 1.0, 0.21, 0.75, 1.0, 365.0, 260.0, 1060.0, 102.0)
+        assert cm1.dropped() == 0u64 && cm1.len() <= 210u64
+    }
+
+    let crad = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 268.0, 268.0), 0u64)
+    paint_benchmark_radar(mut crad, 0.86, 0.88, 0.85, 0.85, 0.61, 0.90, 0.91, 0.89, 0.89, 0.40, false)
+    assert crad.dropped() == 0u64
+
+    let hw = HardwareInfo {}
+    let vs = default_variants()
+    assert vs.len() == 2u64
+    let est0 = estimate(hw, vs[0u64], .Zs256k, .Mtp)
+    let (m_rec, w_rec, e_rec) = model_warning(hw, vs[0u64], est0)
+    assert !w_rec && !e_rec && m_rec.contains("Recommended")
+    let (h_rec, hw_rec, he_rec) = model_horizon_note(hw, vs[0u64], est0)
+    assert !hw_rec && !he_rec && h_rec.contains("Recommended")
+
+    let vs1 = default_variants()
+    vs1[1u64].installed = false
+    let est1 = estimate(hw, vs1[1u64], .Zs256k, .Mtp)
+    let (m_ni, w_ni, e_ni) = model_warning(hw, vs1[1u64], est1)
+    assert w_ni && !e_ni && m_ni.contains("not downloaded yet")
+    let (h_ni, _, _) = model_horizon_note(hw, vs1[1u64], est1)
+    assert h_ni.contains("to download")
+
+    let dl_v = vs1[1u64]
+    dl_v.dl_active = true
+    dl_v.dl_progress = 0.48
+    dl_v.dl_speed_mbs = 84.0
+    let (m_dl, w_dl, e_dl) = model_warning(hw, dl_v, est1)
+    assert !w_dl && !e_dl && m_dl.contains("Downloading") && m_dl.contains("84.0 MB/s")
+    let (h_dl, hw_dl, _) = model_horizon_note(hw, dl_v, est1)
+    assert !hw_dl && h_dl.contains("48%")
+
+    dl_v.dl_active = false
+    dl_v.dl_paused = true
+    let (m_pa, w_pa, e_pa) = model_warning(hw, dl_v, est1)
+    assert w_pa && !e_pa && m_pa.contains("paused")
+    let (h_pa, _, _) = model_horizon_note(hw, dl_v, est1)
+    assert h_pa.contains("paused")
+
+    dl_v.dl_paused = false
+    dl_v.dl_error = "network down"
+    let (m_er, _, e_er) = model_warning(hw, dl_v, est1)
+    assert e_er && m_er.contains("network down")
+    let (h_er, _, _) = model_horizon_note(hw, dl_v, est1)
+    assert h_er.contains("failed")
+
+    let hw_low_disk = HardwareInfo { disk_free_gb: 10.0 }
+    let (m_dk, _, e_dk) = model_warning(hw_low_disk, vs1[1u64], est1)
+    assert e_dk && m_dk.contains("disk space")
+    let (h_dk, _, he_dk) = model_horizon_note(hw_low_disk, vs1[1u64], est1)
+    assert he_dk && h_dk.contains("disk space")
+
+    assert variant_supports_turbo(vs[0u64])
+    assert variant_supports_turbo(vs[1u64])
+}
+
+test "filtered_sorted_variants filters and sorts benchmark catalog" {
+    let s = make_initial_state(true, .Model)
+    assert filtered_sorted_variants(s).len() == 2u64
+
+    s.model_filter = .Installed
+    assert filtered_sorted_variants(s).len() == 2u64
+
+    s.variants[1u64].installed = false
+    assert filtered_sorted_variants(s).len() == 1u64
+
+    s.model_filter = .Fits
+    assert filtered_sorted_variants(s).len() == 2u64
+    s.hw.ram_total_gb = 20.0
+    s.hw.ram_avail_gb = 10.0
+    assert filtered_sorted_variants(s).len() == 1u64
+    s.hw.ram_total_gb = 30.5
+    s.hw.ram_avail_gb = 24.8
+
+    s.model_filter = .All
+    s.model_sort = .Size
+    let by_sz = filtered_sorted_variants(s)
+    assert s.variants[by_sz[0u64]].size_gb <= s.variants[by_sz[1u64]].size_gb
+
+    s.model_sort = .Quality
+    let by_q = filtered_sorted_variants(s)
+    let q0 = s.variants[by_q[0u64]].bench_code + s.variants[by_q[0u64]].bench_logic + s.variants[by_q[0u64]].bench_lang
+    let q1 = s.variants[by_q[1u64]].bench_code + s.variants[by_q[1u64]].bench_logic + s.variants[by_q[1u64]].bench_lang
+    assert q0 >= q1
+    close_state(move s)
+}
+
+test "screen 2 theater, benchmark picker, and morph render cleanly at default and min sizes" {
+    let s1 = make_initial_state(true, .Model)
+    s1.sim_chars = 360u64
+    let w1 = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    w1.draft.begin()
+    draw(s1, mut w1.draft)
+    w1.draft.finish_build()
+    let w1m = ui.Scene.open<Msg>(512, MIN_W, MIN_H)
+    w1m.draft.begin()
+    draw(s1, mut w1m.draft)
+    w1m.draft.finish_build()
+    close_state(move s1)
+
+    let s2 = make_initial_state(true, .Model)
+    s2.picker_open = true
+    let w2 = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    w2.draft.begin()
+    draw(s2, mut w2.draft)
+    w2.draft.finish_build()
+    let w2m = ui.Scene.open<Msg>(512, MIN_W, MIN_H)
+    w2m.draft.begin()
+    draw(s2, mut w2m.draft)
+    w2m.draft.finish_build()
+    close_state(move s2)
+
+    let s3 = make_initial_state(true, .Model)
+    s3.morph_preview_t = 0.50
+    let w3 = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    w3.draft.begin()
+    draw(s3, mut w3.draft)
+    w3.draft.finish_build()
+    let w3m = ui.Scene.open<Msg>(512, MIN_W, MIN_H)
+    w3m.draft.begin()
+    draw(s3, mut w3m.draft)
+    w3m.draft.finish_build()
+    close_state(move s3)
+}
+
+test "screen 3 launch renders in server and shell states at default and min sizes" {
+    let s = make_initial_state(true, .Launch)
+    s.logs_open = true
+    s.engine_logs.push("[info] apsis-core api listening on http://127.0.0.1:8789/v1")
+    s.shell_launched = true
+    s.shell_note = "Apsis Shell launched · connecting to http://127.0.0.1:8789/v1"
+    let w = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    w.draft.begin()
+    draw(s, mut w.draft)
+    w.draft.finish_build()
+    let w2 = ui.Scene.open<Msg>(512, MIN_W, MIN_H)
+    w2.draft.begin()
+    draw(s, mut w2.draft)
+    w2.draft.finish_build()
+    close_state(move s)
+
+    let s2 = make_initial_state(true, .Launch)
+    s2.variants[0u64].installed = false
+    let w3 = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    w3.draft.begin()
+    draw(s2, mut w3.draft)
+    w3.draft.finish_build()
+    close_state(move s2)
+}
+
+test "download manifests and status parser match verified artifacts" {
+    let files = download_files_for("sc117-gsq-iq3_s")
+    assert files.len() == 2u64
+    assert files[0u64].bytes == 16613949728u64
+    assert files[1u64].bytes == 11520258240u64
+    assert files[0u64].name.ends_with("-00001-of-00002.gguf")
+    assert files[1u64].name.ends_with("-00002-of-00002.gguf")
+    assert files[0u64].url.contains("huggingface.co/SC117/")
+    assert files[0u64].sha256.len() == 64u64
+
+    let ud = download_files_for("sc117-ud-iq4_xs")
+    assert ud.len() == 2u64
+    assert ud[0u64].bytes == 20516282464u64
+    assert ud[1u64].bytes == 11520258240u64
+    assert download_files_for("unknown").len() == 0u64
+    assert download_job_json("unknown").is_empty()
+
+    let gsq_json = download_job_json("sc117-gsq-iq3_s")
+    assert gsq_json.contains("\"dir\":\"${QWEN4_DIR}/sc117-gsq-iq3_s\"")
+    assert gsq_json.contains("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated-00001-of-00002.gguf")
+    assert gsq_json.contains("\"bytes\":16613949728")
+    assert gsq_json.contains("a1f258fcbb23f8e8aa598e2d42a90fb83268501a7403e4d9c245b5c8d96f8cda")
+    assert gsq_json.contains("\"bytes\":11520258240")
+    assert gsq_json.contains("419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")
+    let ud_json = download_job_json("sc117-ud-iq4_xs")
+    assert ud_json.contains("\"bytes\":20516282464")
+    assert ud_json.contains("7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f")
+
+    let st = parse_download_status("{\"pid\":12,\"beat\":1700000000000,\"status\":\"downloading\",\"done\":1048576,\"total\":10485760,\"speed\":2097152.0,\"note\":\"\",\"error\":null}")
+    assert st.ok
+    assert st.status == "downloading"
+    assert st.done == 1048576u64 && st.total == 10485760u64
+    assert st.speed_mbs > 1.9 && st.speed_mbs < 2.1
+    assert st.beat == 1700000000000u64
+    let err = parse_download_status("{\"status\":\"error\",\"done\":5,\"total\":10,\"speed\":0.0,\"error\":\"disk full\"}")
+    assert err.ok && err.status == "error" && err.error == "disk full"
+    assert !parse_download_status("").ok
+    assert !parse_download_status("not json").ok
+}
+
+test "startup PollTick bootstrap schedules timer in Scene.later" {
+    let s = make_initial_state(true, .System)
+    let scene = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    bootstrap_poll_tick(mut scene, s)
+    assert scene.next_deadline_ns() is .Some
+    assert scene.wants_frame()
+    close_state(move s)
+}
+
+test "unsupported snapshot reports only actually missing resources" {
+    let s = make_initial_state(false, .System)
+    s.hw.probed = true
+    s.hw.gpu_name = "AMD Radeon (RADV)"
+    s.hw.gpu_usable_gb = 0.0
+    s.hw.ram_total_gb = 30.5
+    s.hw.ram_avail_gb = 22.7
+    s.hw.disk_free_gb = 154.0
+    let sn = system_snapshot(s)
+    assert sn.kind is .Unsupported
+    assert !sn.summary.contains("16 GB")
+    assert !sn.ram_note.contains("16 GB+ RAM")
+    assert sn.vram_note.contains("4 GB+ VRAM")
+    assert sn.disk_note == "free on disk"
+    close_state(move s)
+}
+
+test "system_snapshot proportional distribution reflects model size and RAM spill" {
+    let s = make_initial_state(true, .System)
+    let opt = system_snapshot(s)
+    assert opt.frac_ram > opt.frac_vram && opt.disk_data_gb == 0.0 && opt.frac_disk == 0.0
+    assert opt.model_recommended
+
+    s.sys_preview = .Limited
+    let lim = system_snapshot(s)
+    assert lim.disk_data_gb > 5.0 && lim.frac_disk > 0.30
+
+    s.sys_preview = .Optimal
+    s.selected_variant = 1u64
+    let sm = system_snapshot(s)
+    assert sm.frac_vram > 0.10 && sm.disk_data_gb > 0.5 && sm.frac_disk > 0.02
+    close_state(move s)
+}
+
+test "screen 1 floating model dropdown renders cleanly at default and min sizes" {
+    let s = make_initial_state(true, .System)
+    s.sys_preview = .Optimal
+    s.sys_dropdown_open = true
+    let w = ui.Scene.open<Msg>(512, DEFAULT_W, DEFAULT_H)
+    w.draft.begin()
+    draw(s, mut w.draft)
+    w.draft.finish_build()
+    let w2 = ui.Scene.open<Msg>(512, MIN_W, MIN_H)
+    w2.draft.begin()
+    draw(s, mut w2.draft)
+    w2.draft.finish_build()
+    close_state(move s)
+}

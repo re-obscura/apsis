@@ -1,0 +1,524 @@
+// Apsis Forge — Precision vector instruments painted via ui.canvas.
+// Every function stays well under 256 strokes / 128 triangles (Ctx.dropped() == 0).
+namespace apsis_forge
+
+const TAU: f32 = 6.2831853
+
+priv fn stroke_round(w: f32, col: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: col, caps: ui.CAP_ROUND }
+}
+
+priv fn draw_rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.line(p0, p1, st)
+    c.line(p1, p2, st)
+    c.line(p2, p3, st)
+    c.line(p3, p0, st)
+}
+
+priv fn fill_rect_tris(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, col, 0u32)
+    c.tri_solid(p0, p2, p3, col, 0u32)
+}
+
+// 1. Razor-clean 20x20 Apsis mark (3 strokes).
+pub fn paint_logo_mark(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let st_teal = stroke_round(1.9, c_teal())
+    let st_amb = stroke_round(1.9, c_amber())
+    c.line(ui.canvas.Pt.new(w * 0.16, h * 0.84), ui.canvas.Pt.new(w * 0.50, h * 0.16), st_teal)
+    c.line(ui.canvas.Pt.new(w * 0.50, h * 0.16), ui.canvas.Pt.new(w * 0.84, h * 0.84), stroke_round(1.9, c_ink()))
+    c.line(ui.canvas.Pt.new(w * 0.31, h * 0.63), ui.canvas.Pt.new(w * 0.69, h * 0.63), st_amb)
+}
+
+// 2. Optical status indicator dot (2 strokes).
+pub fn paint_status_dot(mut c: ui.canvas.Ctx, col: ui.Color, breathe: bool) {
+    let cx = c.bounds.w * 0.5
+    let cy = c.bounds.h * 0.5
+    let dr = if breathe {
+        ui.canvas.Drift.Breathe { period_ns: 2400000000u64, low: 0.42 }
+    } else {
+        ui.canvas.Drift.Still
+    }
+    let halo = ui.canvas.StrokeStyle { width: 1.0, ink: col.with_alpha(0.32), caps: ui.CAP_ROUND, drift: dr }
+    c.arc(ui.canvas.Pt.new(cx, cy), 5.5, 0.0, TAU, halo)
+    let core = ui.canvas.StrokeStyle { width: 4.5, ink: col.with_alpha(0.96), caps: ui.CAP_ROUND, drift: dr }
+    c.arc(ui.canvas.Pt.new(cx, cy), 0.4, 0.0, TAU, core)
+}
+
+// 3. Signature telemetry.svg vernier bar (~8 strokes).
+pub fn paint_vernier_bar(
+    mut c: ui.canvas.Ctx,
+    ratio_raw: f32,
+    target_ratio: f32,
+    is_teal: bool,
+    active_pulse: bool,
+    with_ruler: bool,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w <= 8.0 { return }
+    let x0: f32 = 2.0
+    let x1: f32 = w - 4.0
+    let span = x1 - x0
+    let y = if with_ruler { h * 0.42 } else { h * 0.50 }
+    let ratio = clamp_f32(ratio_raw, 0.0, 1.0)
+    let fx = x0 + span * ratio
+
+    // quiet track
+    c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), stroke_round(2.0, c_rule_quiet()))
+
+    // dashed vertical target marker (e.g. 50 tok/s)
+    if target_ratio > 0.01 && target_ratio < 0.99 {
+        let tx = x0 + span * target_ratio
+        let tgt = ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: c_amber().with_alpha(0.85)
+            dash_period: 5.0
+            dash_duty: 0.45
+        }
+        c.line(ui.canvas.Pt.new(tx, y - 10.0), ui.canvas.Pt.new(tx, y + 10.0), tgt)
+    }
+
+    // active fill
+    if ratio > 0.005 {
+        let base_col = if is_teal { c_teal().with_alpha(0.92) } else { c_sec().with_alpha(0.88) }
+        c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(fx, y), stroke_round(3.0, base_col))
+
+        // traveling optical pulse
+        if active_pulse && fx - x0 > 28.0 {
+            let pulse = ui.canvas.StrokeStyle {
+                width: 3.0
+                ink: c_ink().with_alpha(0.55)
+                s0: 0.0
+                s1: 0.14
+                tail_feather_px: 32.0
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: 4800000000u64 }
+            }
+            c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(fx, y), pulse)
+        }
+
+        // bright breathing head cap
+        let head_col = if is_teal { c_ink().with_alpha(0.94) } else { c_teal().with_alpha(0.95) }
+        let cap_x0 = if fx - 7.0 > x0 { fx - 7.0 } else { x0 }
+        let cap = ui.canvas.StrokeStyle {
+            width: 5.0
+            ink: head_col
+            caps: ui.CAP_ROUND
+            drift: if active_pulse { ui.canvas.Drift.Breathe { period_ns: 3000000000u64, low: 0.58 } } else { ui.canvas.Drift.Still }
+        }
+        c.line(ui.canvas.Pt.new(cap_x0, y), ui.canvas.Pt.new(fx, y), cap)
+
+        // hairline vernier crosshair
+        let cross_col = if is_teal { c_ink().with_alpha(0.55) } else { c_teal().with_alpha(0.58) }
+        c.line(ui.canvas.Pt.new(fx, y - 7.0), ui.canvas.Pt.new(fx, y + 7.0), ui.canvas.StrokeStyle { width: 1.0, ink: cross_col })
+
+        // dotted ruler beneath
+        if with_ruler {
+            let rule_col = if is_teal { c_teal().with_alpha(0.42) } else { c_sec().with_alpha(0.35) }
+            let dots = ui.canvas.StrokeStyle {
+                width: 1.0
+                ink: rule_col
+                dash_period: 9.0
+                dash_duty: 0.10
+                caps: ui.CAP_ROUND
+            }
+            c.line(ui.canvas.Pt.new(x0, y + 9.0), ui.canvas.Pt.new(fx, y + 9.0), dots)
+        }
+    }
+}
+
+// 4. Dual-segment VRAM budget bar (base weights + kv scratch + expert cache slots).
+pub fn paint_vram_bar(mut c: ui.canvas.Ctx, base_frac: f32, kv_frac: f32, cache_frac: f32) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w <= 8.0 { return }
+    let x0: f32 = 2.0
+    let span = w - 4.0
+    let y = h * 0.44
+    let b = clamp_f32(base_frac, 0.0, 1.0)
+    let k = clamp_f32(kv_frac, 0.0, 1.0 - b)
+    let s = clamp_f32(cache_frac, 0.0, 1.0 - b - k)
+
+    let x_b = x0 + span * b
+    let x_k = x_b + span * k
+    let x_s = x_k + span * s
+
+    c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x0 + span, y), stroke_round(3.0, c_rule_quiet()))
+    if b > 0.005 {
+        c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x_b, y), stroke_round(4.0, c_sec().with_alpha(0.68)))
+    }
+    if k > 0.005 {
+        c.line(ui.canvas.Pt.new(x_b, y), ui.canvas.Pt.new(x_k, y), stroke_round(4.0, c_amber().with_alpha(0.88)))
+    }
+    if s > 0.005 {
+        c.line(ui.canvas.Pt.new(x_k, y), ui.canvas.Pt.new(x_s, y), stroke_round(4.0, c_teal().with_alpha(0.95)))
+        let pulse = ui.canvas.StrokeStyle {
+            width: 2.0
+            ink: c_ink().with_alpha(0.55)
+            s0: 0.0
+            s1: 0.22
+            tail_feather_px: 20.0
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Slide { period_ns: 4200000000u64 }
+        }
+        c.line(ui.canvas.Pt.new(x_k, y), ui.canvas.Pt.new(x_s, y), pulse)
+    }
+    c.line(ui.canvas.Pt.new(x_s, y - 6.0), ui.canvas.Pt.new(x_s, y + 6.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.55) })
+    // quiet margin tick at 100%
+    c.line(ui.canvas.Pt.new(x0 + span, y - 8.0), ui.canvas.Pt.new(x0 + span, y + 8.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_whisper() })
+}
+
+// 5. topology.svg 3-band hardware pipeline schematic.
+// Kept strictly compact: ~140 strokes, ~44 triangles (well below 256 / 128 limits).
+pub fn paint_topology_strip(mut c: ui.canvas.Ctx, slots_frac_raw: f32, zs_on: bool, active: bool) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 320.0 || h < 140.0 { return }
+
+    let slots_frac = clamp_f32(slots_frac_raw, 0.08, 1.0)
+    let left_pad: f32 = 2.0
+    let right_node_w: f32 = 70.0
+    let band_w = w - left_pad - right_node_w - 34.0
+    let band_x = left_pad
+    let label_zone: f32 = 132.0
+    let cells_x = band_x + label_zone
+    let cells_w = band_w - label_zone - 14.0
+
+    let b1_y: f32 = 6.0
+    let b1_h: f32 = h * 0.24
+    let b2_y: f32 = b1_y + b1_h + h * 0.11
+    let b2_h: f32 = h * 0.26
+    let b3_y: f32 = b2_y + b2_h + h * 0.11
+    let b3_h: f32 = h * 0.23
+
+    // Band 1: HOST RAM
+    draw_rect_outline(mut c, band_x, b1_y, band_w, b1_h, ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() })
+    let ram_n: u64 = 10u64
+    let r_gap: f32 = 7.0
+    let r_cw = (cells_w - r_gap * 9.0) / 10.0
+    let r_cy = b1_y + b1_h * 0.28
+    let r_ch = b1_h * 0.44
+    for i in 0..ram_n {
+        let cx = cells_x + i.to_f32() * (r_cw + r_gap)
+        let is_hot = i == 2u64 || i == 5u64 || i == 8u64
+        if is_hot {
+            fill_rect_tris(mut c, cx, r_cy, r_cw, r_ch, c_teal_deep().with_alpha(0.38))
+            draw_rect_outline(mut c, cx, r_cy, r_cw, r_ch, ui.canvas.StrokeStyle { width: 0.9, ink: c_teal().with_alpha(0.92) })
+        } else {
+            draw_rect_outline(mut c, cx, r_cy, r_cw, r_ch, ui.canvas.StrokeStyle { width: 0.8, ink: c_whisper().with_alpha(0.55) })
+        }
+    }
+
+    // Gather arrows: RAM -> VRAM (3 clean orthogonal paths + flowing packets)
+    let mid_g_y = b1_y + b1_h + (b2_y - (b1_y + b1_h)) * 0.50
+    let ram_src0 = cells_x + 2.0 * (r_cw + r_gap) + r_cw * 0.5
+    let ram_src1 = cells_x + 5.0 * (r_cw + r_gap) + r_cw * 0.5
+    let ram_src2 = cells_x + 8.0 * (r_cw + r_gap) + r_cw * 0.5
+    let v_dst0 = cells_x + r_cw * 0.5
+    let v_dst1 = cells_x + (r_cw + r_gap) + r_cw * 0.5
+    let v_dst2 = cells_x + 2.0 * (r_cw + r_gap) + r_cw * 0.5
+    let g_base = ui.canvas.StrokeStyle { width: 0.8, ink: c_rule_teal().with_alpha(0.55) }
+    let g_flow = ui.canvas.StrokeStyle {
+        width: 1.8
+        ink: c_teal().with_alpha(0.95)
+        s0: 0.0
+        s1: 0.24
+        tail_feather_px: 12.0
+        caps: ui.CAP_ROUND
+        drift: if active { ui.canvas.Drift.Slide { period_ns: 2800000000u64 } } else { ui.canvas.Drift.Still }
+    }
+    let srcs = [ram_src0, ram_src1, ram_src2]
+    let dsts = [v_dst0, v_dst1, v_dst2]
+    for i in 0..3u64 {
+        let sx = srcs[i]
+        let dx = dsts[i]
+        c.line(ui.canvas.Pt.new(sx, r_cy + r_ch), ui.canvas.Pt.new(sx, mid_g_y), g_base)
+        c.line(ui.canvas.Pt.new(sx, mid_g_y), ui.canvas.Pt.new(dx, mid_g_y), g_base)
+        c.line(ui.canvas.Pt.new(dx, mid_g_y), ui.canvas.Pt.new(dx, b2_y), g_base)
+        if active {
+            c.line(ui.canvas.Pt.new(sx, mid_g_y), ui.canvas.Pt.new(dx, mid_g_y), g_flow)
+        }
+    }
+
+    // Band 2: GPU VRAM
+    fill_rect_tris(mut c, band_x, b2_y, band_w, b2_h, c_teal_deep().with_alpha(0.06))
+    draw_rect_outline(mut c, band_x, b2_y, band_w, b2_h, ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_teal().with_alpha(0.75) })
+    let v_cy = b2_y + b2_h * 0.28
+    let v_ch = b2_h * 0.44
+    // working set (3 primary cells)
+    for i in 0..3u64 {
+        let cx = cells_x + i.to_f32() * (r_cw + r_gap)
+        fill_rect_tris(mut c, cx, v_cy, r_cw, v_ch, c_teal_deep().with_alpha(0.32))
+        draw_rect_outline(mut c, cx, v_cy, r_cw, v_ch, ui.canvas.StrokeStyle { width: 0.9, ink: c_teal().with_alpha(0.9) })
+    }
+    // vertical separator inside VRAM
+    let sep_x = cells_x + 3.0 * (r_cw + r_gap) + 4.0
+    c.line(ui.canvas.Pt.new(sep_x, b2_y + 8.0), ui.canvas.Pt.new(sep_x, b2_y + b2_h - 8.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() })
+    // hot expert slots (6 cells filled proportionally)
+    let ex_x0 = sep_x + 12.0
+    let ex_avail = band_x + band_w - 14.0 - ex_x0
+    let ex_n: u64 = 6u64
+    let ex_gap: f32 = 6.0
+    let ex_cw = (ex_avail - ex_gap * 5.0) / 6.0
+    let lit_experts = (slots_frac * 6.0 + 0.45).to_u64()
+    for i in 0..ex_n {
+        let cx = ex_x0 + i.to_f32() * (ex_cw + ex_gap)
+        let is_lit = i < lit_experts
+        if is_lit {
+            fill_rect_tris(mut c, cx, v_cy, ex_cw, v_ch, c_ink().with_alpha(0.06))
+            draw_rect_outline(mut c, cx, v_cy, ex_cw, v_ch, ui.canvas.StrokeStyle { width: 0.85, ink: c_sec().with_alpha(0.62) })
+        } else {
+            draw_rect_outline(mut c, cx, v_cy, ex_cw, v_ch, ui.canvas.StrokeStyle { width: 0.75, ink: c_rule_frame() })
+        }
+    }
+    // sliding GPU compute beam
+    let v_beam_y = v_cy + v_ch * 0.5
+    let v_beam = ui.canvas.StrokeStyle {
+        width: 1.8
+        ink: c_teal().with_alpha(0.92)
+        s0: 0.0
+        s1: 0.18
+        tail_feather_px: 20.0
+        caps: ui.CAP_ROUND
+        drift: if active { ui.canvas.Drift.Slide { period_ns: 2800000000u64 } } else { ui.canvas.Drift.Still }
+    }
+    c.line(ui.canvas.Pt.new(ex_x0, v_beam_y), ui.canvas.Pt.new(band_x + band_w + 18.0, v_beam_y), v_beam)
+
+    // Cold miss arrow: VRAM -> CPU (dashed coral)
+    let miss_x = ex_x0 + ex_avail * 0.48
+    let miss_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_amber().with_alpha(0.82), dash_period: 5.0, dash_duty: 0.48 }
+    c.line(ui.canvas.Pt.new(miss_x, b2_y + b2_h), ui.canvas.Pt.new(miss_x, b3_y - 1.0), miss_st)
+    c.line(ui.canvas.Pt.new(miss_x - 3.5, b3_y - 6.0), ui.canvas.Pt.new(miss_x, b3_y - 1.0), stroke_round(1.0, c_amber()))
+    c.line(ui.canvas.Pt.new(miss_x + 3.5, b3_y - 6.0), ui.canvas.Pt.new(miss_x, b3_y - 1.0), stroke_round(1.0, c_amber()))
+
+    // Band 3: CPU AVX2
+    fill_rect_tris(mut c, band_x, b3_y, band_w, b3_h, c_amber().with_alpha(if zs_on { 0.04 } else { 0.02 }))
+    draw_rect_outline(mut c, band_x, b3_y, band_w, b3_h, ui.canvas.StrokeStyle { width: 0.9, ink: c_amber().with_alpha(if zs_on { 0.56 } else { 0.30 }) })
+    let c_cy = b3_y + b3_h * 0.28
+    let c_ch = b3_h * 0.44
+    let cpu_n: u64 = 4u64
+    let cpu_gap: f32 = 8.0
+    let cpu_cw = (ex_avail - cpu_gap * 3.0) / 4.0
+    for i in 0..cpu_n {
+        let cx = ex_x0 + i.to_f32() * (cpu_cw + cpu_gap)
+        fill_rect_tris(mut c, cx, c_cy, cpu_cw, c_ch, c_amber().with_alpha(0.06))
+        draw_rect_outline(mut c, cx, c_cy, cpu_cw, c_ch, ui.canvas.StrokeStyle { width: 0.85, ink: c_amber().with_alpha(if zs_on { 0.65 } else { 0.38 }) })
+    }
+    let c_beam_y = c_cy + c_ch * 0.5
+    let c_beam = ui.canvas.StrokeStyle {
+        width: 1.8
+        ink: c_amber().with_alpha(if zs_on { 0.92 } else { 0.45 })
+        s0: 0.0
+        s1: 0.18
+        tail_feather_px: 18.0
+        caps: ui.CAP_ROUND
+        drift: if active { ui.canvas.Drift.Slide { period_ns: if zs_on { 3100000000u64 } else { 4400000000u64 } } } else { ui.canvas.Drift.Still }
+    }
+    c.line(ui.canvas.Pt.new(ex_x0, c_beam_y), ui.canvas.Pt.new(band_x + band_w + 18.0, c_beam_y), c_beam)
+
+    // Right Merge -> SUM node
+    let merge_x = band_x + band_w + 18.0
+    let sum_x = w - right_node_w - 2.0
+    let sum_h: f32 = 44.0
+    let sum_y = (v_beam_y + c_beam_y) * 0.5 - sum_h * 0.5
+    let sum_mid_y = sum_y + sum_h * 0.5
+    c.line(ui.canvas.Pt.new(band_x + band_w, v_beam_y), ui.canvas.Pt.new(merge_x, v_beam_y), ui.canvas.StrokeStyle { width: 1.0, ink: c_teal().with_alpha(0.85) })
+    c.line(ui.canvas.Pt.new(merge_x, v_beam_y), ui.canvas.Pt.new(merge_x, sum_mid_y), ui.canvas.StrokeStyle { width: 1.0, ink: c_teal().with_alpha(0.85) })
+    c.line(ui.canvas.Pt.new(band_x + band_w, c_beam_y), ui.canvas.Pt.new(merge_x, c_beam_y), ui.canvas.StrokeStyle { width: 1.0, ink: c_amber().with_alpha(0.75) })
+    c.line(ui.canvas.Pt.new(merge_x, c_beam_y), ui.canvas.Pt.new(merge_x, sum_mid_y), ui.canvas.StrokeStyle { width: 1.0, ink: c_amber().with_alpha(0.75) })
+    c.line(ui.canvas.Pt.new(merge_x, sum_mid_y), ui.canvas.Pt.new(sum_x - 3.0, sum_mid_y), stroke_round(1.0, c_ink().with_alpha(0.85)))
+    c.line(ui.canvas.Pt.new(sum_x - 8.0, sum_mid_y - 3.5), ui.canvas.Pt.new(sum_x - 3.0, sum_mid_y), stroke_round(1.0, c_ink().with_alpha(0.85)))
+    c.line(ui.canvas.Pt.new(sum_x - 8.0, sum_mid_y + 3.5), ui.canvas.Pt.new(sum_x - 3.0, sum_mid_y), stroke_round(1.0, c_ink().with_alpha(0.85)))
+    fill_rect_tris(mut c, sum_x, sum_y, right_node_w, sum_h, c_teal_deep().with_alpha(0.18))
+    draw_rect_outline(mut c, sum_x, sum_y, right_node_w, sum_h, ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.80) })
+}
+
+// 6. Minimal architectural Display / iGPU schematic (~18 strokes).
+pub fn paint_igpu_schematic(mut c: ui.canvas.Ctx, display_on_igpu: bool) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 120.0 || h < 50.0 { return }
+    let node_w: f32 = 54.0
+    let node_h: f32 = 22.0
+    let x_l: f32 = 2.0
+    let x_r: f32 = w - node_w - 2.0
+    let y_top: f32 = h * 0.14
+    let y_bot: f32 = h * 0.56
+
+    // Top lane: iGPU -> Display
+    let top_col = if display_on_igpu { c_teal() } else { c_whisper() }
+    draw_rect_outline(mut c, x_l, y_top, node_w, node_h, ui.canvas.StrokeStyle { width: 1.0, ink: top_col.with_alpha(0.75) })
+    draw_rect_outline(mut c, x_r, y_top, node_w, node_h, ui.canvas.StrokeStyle { width: 1.0, ink: top_col.with_alpha(0.75) })
+    let top_mid = y_top + node_h * 0.5
+    c.line(ui.canvas.Pt.new(x_l + node_w, top_mid), ui.canvas.Pt.new(x_r, top_mid), ui.canvas.StrokeStyle {
+        width: 1.0
+        ink: top_col.with_alpha(0.65)
+        dash_period: if display_on_igpu { 0.0 } else { 5.0 }
+        dash_duty: 0.45
+    })
+    if display_on_igpu {
+        let pkt = ui.canvas.StrokeStyle {
+            width: 2.0
+            ink: c_ink().with_alpha(0.85)
+            s0: 0.0
+            s1: 0.24
+            tail_feather_px: 12.0
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Slide { period_ns: 2800000000u64 }
+        }
+        c.line(ui.canvas.Pt.new(x_l + node_w, top_mid), ui.canvas.Pt.new(x_r, top_mid), pkt)
+    }
+
+    // Bottom lane: dGPU -> VRAM
+    let bot_col = if display_on_igpu { c_teal() } else { c_amber() }
+    fill_rect_tris(mut c, x_l, y_bot, node_w, node_h, bot_col.with_alpha(0.08))
+    draw_rect_outline(mut c, x_l, y_bot, node_w, node_h, ui.canvas.StrokeStyle { width: 1.0, ink: bot_col.with_alpha(0.85) })
+    fill_rect_tris(mut c, x_r, y_bot, node_w, node_h, bot_col.with_alpha(0.12))
+    draw_rect_outline(mut c, x_r, y_bot, node_w, node_h, ui.canvas.StrokeStyle { width: 1.0, ink: bot_col.with_alpha(0.85) })
+    let bot_mid = y_bot + node_h * 0.5
+    c.line(ui.canvas.Pt.new(x_l + node_w, bot_mid), ui.canvas.Pt.new(x_r, bot_mid), ui.canvas.StrokeStyle { width: 1.2, ink: bot_col.with_alpha(0.85) })
+    let bpkt = ui.canvas.StrokeStyle {
+        width: 2.0
+        ink: if display_on_igpu { c_teal().with_alpha(0.95) } else { c_amber().with_alpha(0.95) }
+        s0: 0.0
+        s1: 0.22
+        tail_feather_px: 14.0
+        caps: ui.CAP_ROUND
+        drift: ui.canvas.Drift.Slide { period_ns: 2400000000u64 }
+    }
+    c.line(ui.canvas.Pt.new(x_l + node_w, bot_mid), ui.canvas.Pt.new(x_r, bot_mid), bpkt)
+    // Optional diagonal dashed line if display still attached to dGPU
+    if !display_on_igpu {
+        c.line(ui.canvas.Pt.new(x_l + node_w, bot_mid), ui.canvas.Pt.new(x_r, top_mid), ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: c_amber().with_alpha(0.75)
+            dash_period: 5.0
+            dash_duty: 0.45
+        })
+    }
+}
+
+// 7. Live tok/s oscilloscope sparkline (max 64 points -> <80 strokes).
+pub fn paint_sparkline(mut c: ui.canvas.Ctx, samples: [f32], max_val: f32, target_val: f32) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 40.0 || h < 30.0 { return }
+    let pad_t: f32 = 12.0
+    let pad_b: f32 = 14.0
+    let pad_r: f32 = 10.0
+    let plot_w = w - pad_r
+    let plot_h = h - pad_t - pad_b
+    let mv = if max_val > 1.0 { max_val } else { 75.0 }
+
+    // 3 quiet horizontal gridlines
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_quiet() }
+    for g in 0..3u64 {
+        let gy = pad_t + plot_h * (g.to_f32() / 2.0)
+        c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(plot_w, gy), grid)
+    }
+
+    // dashed coral 50 tok/s target line
+    if target_val > 0.0 && target_val < mv {
+        let ty = pad_t + plot_h * (1.0 - target_val / mv)
+        let tgt = ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: c_amber().with_alpha(0.80)
+            dash_period: 6.0
+            dash_duty: 0.45
+        }
+        c.line(ui.canvas.Pt.new(0.0, ty), ui.canvas.Pt.new(plot_w, ty), tgt)
+    }
+
+    let n = samples.len()
+    if n == 0u64 { return }
+    let cap_n = if n > 60u64 { 60u64 } else { n }
+    let start = n - cap_n
+    let step = if cap_n > 1u64 { plot_w / (cap_n - 1u64).to_f32() } else { 0.0 }
+    let line_st = stroke_round(1.9, c_teal().with_alpha(0.95))
+    let fill_col = c_teal_deep().with_alpha(0.18)
+    let base_y = pad_t + plot_h
+
+    for i in 1..cap_n {
+        let v0 = clamp_f32(samples[start + i - 1u64], 0.0, mv)
+        let v1 = clamp_f32(samples[start + i], 0.0, mv)
+        let x0 = (i - 1u64).to_f32() * step
+        let x1 = i.to_f32() * step
+        let y0 = pad_t + plot_h * (1.0 - v0 / mv)
+        let y1 = pad_t + plot_h * (1.0 - v1 / mv)
+        c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1, base_y), fill_col, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, base_y), ui.canvas.Pt.new(x0, base_y), fill_col, 0u32)
+        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), line_st)
+    }
+
+    // Latest point vernier bead
+    let last_v = clamp_f32(samples[n - 1u64], 0.0, mv)
+    let lx = if cap_n > 1u64 { (cap_n - 1u64).to_f32() * step } else { plot_w * 0.5 }
+    let ly = pad_t + plot_h * (1.0 - last_v / mv)
+    c.line(ui.canvas.Pt.new(lx, pad_t), ui.canvas.Pt.new(lx, base_y), ui.canvas.StrokeStyle { width: 1.0, ink: c_ink().with_alpha(0.22) })
+    let bead_halo = ui.canvas.StrokeStyle { width: 1.2, ink: c_teal().with_alpha(0.65), caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Breathe { period_ns: 2400000000u64, low: 0.35 } }
+    c.arc(ui.canvas.Pt.new(lx, ly), 6.0, 0.0, TAU, bead_halo)
+    c.arc(ui.canvas.Pt.new(lx, ly), 1.4, 0.0, TAU, stroke_round(3.6, c_ink()))
+}
+
+// 8. Quiet hero.svg / footer.svg inspired optical horizon for empty Chat state.
+pub fn paint_optical_horizon(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w < 120.0 || h < 40.0 { return }
+    let y0 = h * 0.58
+    let base_curve = ui.canvas.StrokeStyle { width: 1.0, ink: c_rule_teal().with_alpha(0.38), caps: ui.CAP_ROUND }
+    c.cubic_bezier(
+        ui.canvas.Pt.new(w * 0.04, y0),
+        ui.canvas.Pt.new(w * 0.34, y0 - h * 0.40),
+        ui.canvas.Pt.new(w * 0.66, y0 + h * 0.36),
+        ui.canvas.Pt.new(w * 0.96, y0 - h * 0.06),
+        base_curve,
+    )
+    let pulse = ui.canvas.StrokeStyle {
+        width: 1.5
+        ink: c_teal().with_alpha(0.75)
+        s0: 0.0
+        s1: 0.16
+        tail_feather_px: 34.0
+        caps: ui.CAP_ROUND
+        drift: ui.canvas.Drift.Slide { period_ns: 7500000000u64 }
+    }
+    c.cubic_bezier(
+        ui.canvas.Pt.new(w * 0.04, y0),
+        ui.canvas.Pt.new(w * 0.34, y0 - h * 0.40),
+        ui.canvas.Pt.new(w * 0.66, y0 + h * 0.36),
+        ui.canvas.Pt.new(w * 0.96, y0 - h * 0.06),
+        pulse,
+    )
+    let base_curve2 = ui.canvas.StrokeStyle { width: 0.8, ink: c_rule_quiet(), caps: ui.CAP_ROUND }
+    c.cubic_bezier(
+        ui.canvas.Pt.new(w * 0.04, y0 + 14.0),
+        ui.canvas.Pt.new(w * 0.36, y0 + 36.0),
+        ui.canvas.Pt.new(w * 0.64, y0 - 16.0),
+        ui.canvas.Pt.new(w * 0.96, y0 + 10.0),
+        base_curve2,
+    )
+    // Sparse breathing optical dots
+    let xs: [f32; 8] = [0.14f32, 0.25f32, 0.37f32, 0.48f32, 0.54f32, 0.63f32, 0.74f32, 0.84f32]
+    let ys: [f32; 8] = [0.46f32, 0.30f32, 0.34f32, 0.50f32, 0.58f32, 0.68f32, 0.62f32, 0.48f32]
+    for i in 0..8u64 {
+        let col = if i == 4u64 { c_amber().with_alpha(0.75) } else if i % 2u64 == 0u64 { c_teal().with_alpha(0.55) } else { c_ink().with_alpha(0.28) }
+        let d = ui.canvas.StrokeStyle {
+            width: 2.2
+            ink: col
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Breathe { period_ns: 3200000000u64 + i * 500000000u64, low: 0.22 }
+        }
+        c.arc(ui.canvas.Pt.new(w * xs[i], h * ys[i]), 0.5, 0.0, TAU, d)
+    }
+}
