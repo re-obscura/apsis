@@ -72,6 +72,24 @@ pub fn c_chart_dots() -> ui.Color needs { UiPrefs } { active_palette().chart_dot
 pub fn c_chart_big() -> ui.Color needs { UiPrefs } { active_palette().chart_big }
 pub fn c_backdrop() -> ui.Color needs { UiPrefs } { active_palette().backdrop }
 pub fn c_code_bg() -> ui.Color needs { UiPrefs } { active_palette().code_bg }
+// Flat popup / modal surface matching the monochrome app design.
+pub fn st_flat_panel<M>(mut v: ui.View<M>, radius: f32, pad: ui.Insets) -> ui.StyleId needs { UiPrefs } {
+    v.style(ui.Style {
+        bg: .Some(c_up())
+        border: .Some(c_dialog_border())
+        border_w: 1.0
+        radius: radius
+        pad: pad
+    })
+}
+
+pub fn st_menu_row<M>(mut v: ui.View<M>, selected: bool) -> ui.StyleId needs { UiPrefs } {
+    v.style(ui.Style {
+        bg: .Some(if selected { c_sel() } else { ui.Color.clear() })
+        hover_bg: .Some(c_sel())
+        radius: 5.0
+    })
+}
 
 pub fn mix_color(a: ui.Color, b: ui.Color, t_raw: f32) -> ui.Color {
     let t = clamp_f32(t_raw, 0.0, 1.0)
