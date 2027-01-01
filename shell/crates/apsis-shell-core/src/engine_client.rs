@@ -38,6 +38,9 @@ pub struct StreamCallbacks<'a> {
     /// Called for every streamed tool-call delta with the slot index and the
     /// accumulated call (id, name, raw arguments so far).
     pub on_tool_call: &'a mut dyn FnMut(usize, &ToolCall),
+    /// Live tool-call preparation progress from `apsis-core` (emitted while the
+    /// model is still generating raw tool-call arguments, before the final call).
+    pub on_tool_progress: &'a mut dyn FnMut(usize, &str, &str, &str, usize),
 }
 
 /// Final assembled response and timing metrics from `chat_stream`.
@@ -1138,6 +1141,24 @@ impl StreamAccumulator {
             ));
         }
 
+        if let Some(tp) = val.get("apsis_tool_progress") {
+            let idx = tp
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let call_id = tp.get("call_id").and_then(Value::as_str).unwrap_or("");
+            let name = tp.get("name").and_then(Value::as_str).unwrap_or("");
+            let path = tp.get("path").and_then(Value::as_str).unwrap_or("");
+            let bytes = tp
+                .get("arguments_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if !name.is_empty() {
+                self.mark_first_token();
+                (callbacks.on_tool_progress)(idx, call_id, name, path, bytes);
+            }
+        }
+
         if let Some(usage) = val.get("usage") {
             if usage.is_object() {
                 self.usage = parse_usage(usage);
@@ -1382,6 +1403,7 @@ mod tests {
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"Step 1. \"}}}}]}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning\":\"Step 2.\"}}}}]}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"   \"}},\"finish_reason\":null}}]}}\n\n\
+                 data: {{\"choices\":[{{\"index\":0,\"delta\":{{}}}}],\"apsis_tool_progress\":{{\"index\":0,\"call_id\":\"call_abc\",\"name\":\"bash\",\"path\":\"\",\"arguments_bytes\":20}}}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_abc\",\"function\":{{\"name\":\"bash\",\"arguments\":{}}}}}]}}}}]}}\n\n",
                 serde_json::to_string(&raw_args[..20]).unwrap()
             );
@@ -1404,10 +1426,14 @@ mod tests {
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut streamed_tools = 0usize;
+        let mut progress_events = Vec::new();
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |s| reasoning.push_str(s),
             on_content: &mut |s| content.push_str(s),
             on_tool_call: &mut |_, _| streamed_tools += 1,
+            on_tool_progress: &mut |idx, call_id, name, path, bytes| {
+                progress_events.push((idx, call_id.to_string(), name.to_string(), path.to_string(), bytes));
+            },
         };
         let req = ChatRequest {
             model: "qwen4-35b-a3b".into(),
@@ -1441,6 +1467,10 @@ mod tests {
         assert!(resp.message.content.is_none());
         assert_eq!(resp.message.tool_calls.len(), 1);
         assert!(streamed_tools >= 1);
+        assert_eq!(
+            progress_events,
+            vec![(0, "call_abc".to_string(), "bash".to_string(), String::new(), 20)]
+        );
         assert_eq!(resp.message.tool_calls[0].id, "call_abc");
         assert_eq!(resp.message.tool_calls[0].name, "bash");
         assert_eq!(resp.message.tool_calls[0].arguments, raw_args);
@@ -1487,6 +1517,7 @@ mod tests {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
+            on_tool_progress: &mut |_, _, _, _, _| {},
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -1543,6 +1574,7 @@ mod tests {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
+            on_tool_progress: &mut |_, _, _, _, _| {},
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -1616,6 +1648,7 @@ mod tests {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
+            on_tool_progress: &mut |_, _, _, _, _| {},
         };
         let req = ChatRequest {
             model: "m".into(),

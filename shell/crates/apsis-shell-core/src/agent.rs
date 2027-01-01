@@ -447,6 +447,7 @@ impl SubagentRunner for LocalSubagentRunner {
                 on_reasoning: &mut |_| {},
                 on_content: &mut |_| {},
                 on_tool_call: &mut |_, _| {},
+                on_tool_progress: &mut |_, _, _, _, _| {},
             };
             let resp = client
                 .chat_stream(&req, &cancel, &mut callbacks)
@@ -1286,8 +1287,9 @@ impl AgentSession {
                 };
                 let mut tool_progress: HashMap<usize, (Instant, String, String, String, usize)> =
                     HashMap::new();
+                let progress_seen = std::cell::RefCell::new(std::collections::HashSet::<usize>::new());
                 let mut on_tool_call = |idx: usize, call: &ToolCall| {
-                    if call.name.is_empty() {
+                    if call.name.is_empty() || progress_seen.borrow().contains(&idx) {
                         return;
                     }
                     let now = Instant::now();
@@ -1322,10 +1324,25 @@ impl AgentSession {
                         });
                     }
                 };
+                let mut on_tool_progress =
+                    |idx: usize, call_id: &str, name: &str, path: &str, bytes: usize| {
+                        if name.is_empty() {
+                            return;
+                        }
+                        progress_seen.borrow_mut().insert(idx);
+                        self.emit(AgentEvent::ToolCallProgress {
+                            index: idx,
+                            call_id: call_id.to_string(),
+                            name: name.to_string(),
+                            path: path.to_string(),
+                            arguments_bytes: bytes,
+                        });
+                    };
                 let mut callbacks = StreamCallbacks {
                     on_reasoning: &mut on_reasoning,
                     on_content: &mut on_content,
                     on_tool_call: &mut on_tool_call,
+                    on_tool_progress: &mut on_tool_progress,
                 };
                 self.client.chat_stream(&req, &self.cancel, &mut callbacks)
             };

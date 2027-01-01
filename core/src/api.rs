@@ -572,6 +572,109 @@ fn calls_of(done: &Json, schemas: &[(String, Json)]) -> Vec<Json> {
     calls.iter().filter_map(one).collect()
 }
 
+fn json_partial_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = raw[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        search_from = pos + needle.len();
+        let rest = &raw[search_from..];
+        let trimmed = rest.trim_start();
+        let Some(after_colon_raw) = trimmed.strip_prefix(':') else { continue };
+        let after_colon = after_colon_raw.trim_start();
+        let Some(body) = after_colon.strip_prefix('"') else { continue };
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    Some(other) => out.push(other),
+                    None => break,
+                },
+                other => out.push(other),
+            }
+        }
+        let cleaned = out.trim().to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn xml_partial_field(raw: &str, key: &str) -> Option<String> {
+    let marker = format!("<parameter={key}>");
+    let pos = raw.find(&marker)?;
+    let rest = &raw[pos + marker.len()..];
+    let end = rest.find("</parameter>").unwrap_or(rest.len());
+    let v = &rest[..end];
+    let v = v.strip_prefix("\r\n").or_else(|| v.strip_prefix('\n')).unwrap_or(v);
+    let end = v.find(['\r', '\n']).unwrap_or(v.len());
+    let path = v[..end].trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+fn patch_partial_path(raw: &str) -> Option<String> {
+    for marker in [
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ] {
+        if let Some(pos) = raw.find(marker) {
+            let tail = &raw[pos + marker.len()..];
+            let end = tail
+                .find(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                .unwrap_or(tail.len());
+            let path = tail[..end].trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn tool_stream_path(name: &str, raw: &str) -> String {
+    if matches!(name, "patch" | "apply_patch") {
+        if let Some(path) = patch_partial_path(raw) {
+            return path;
+        }
+    }
+    for key in ["path", "file_path", "target_file", "filename", "filePath"] {
+        if let Some(path) = xml_partial_field(raw, key) {
+            return path;
+        }
+    }
+    if raw.trim_start().starts_with('{') {
+        for key in ["path", "file_path", "target_file", "filename", "filePath"] {
+            if let Some(path) = json_partial_string_field(raw, key) {
+                return path;
+            }
+        }
+    }
+    String::new()
+}
+
 // ---------- reply ----------
 
 fn now() -> u64 {
@@ -615,6 +718,12 @@ fn usage_of(done: &Json) -> Json {
         .set("prompt_tokens_details", Json::obj().set("cached_tokens", cached))
 }
 
+struct ToolBlock {
+    id: String,
+    raw: String,
+    last: Option<(String, String, usize)>,
+}
+
 /// One answer, built from the engine's events: `take` each event, then `chunks`
 /// for what a stream can send now, or `whole` once `finish` is set.
 struct Reply {
@@ -634,12 +743,14 @@ struct Reply {
     usage: Json,
     schemas: Vec<(String, Json)>,
     calls: Vec<Json>,
+    tool_blocks: Vec<ToolBlock>,
+    progress_queue: Vec<Json>,
 }
 
 impl Reply {
     /// `hold`: how many tokens the engine may still take back. A stream cannot, so it waits for more.
     fn new(id: &str, model: &str, max_tokens: usize, hold: usize) -> Reply {
-        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, reasoning: String::new(), rsent: 0, role_sent: false, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new() }
+        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, reasoning: String::new(), rsent: 0, role_sent: false, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new(), tool_blocks: Vec::new(), progress_queue: Vec::new() }
     }
 
     fn take(&mut self, ev: &Json) -> Result<(), Fail> {
@@ -669,6 +780,13 @@ impl Reply {
                 }
                 let mut finish = finish_of(ev, self.max_tokens)?;
                 self.calls = calls_of(ev, &self.schemas);
+                for (i, block) in self.tool_blocks.iter().enumerate() {
+                    if let Some(Json::Obj(fields)) = self.calls.get_mut(i) {
+                        if let Some(pair) = fields.iter_mut().find(|(k, _)| k == "id") {
+                            pair.1 = Json::from(&block.id);
+                        }
+                    }
+                }
                 if !self.calls.is_empty() {
                     finish = "tool_calls";
                 } else if ev.bool_of("cut").unwrap_or(false) && finish != "length" {
@@ -676,6 +794,57 @@ impl Reply {
                 }
                 self.finish = Some(finish);
                 self.usage = usage_of(ev);
+            }
+            "tool_prep" => {
+                let state = ev.str_of("state").unwrap_or("");
+                if state == "start" {
+                    self.tool_blocks.push(ToolBlock {
+                        id: new_id("call_"),
+                        raw: String::new(),
+                        last: None,
+                    });
+                } else if state == "progress" {
+                    if self.tool_blocks.is_empty() {
+                        self.tool_blocks.push(ToolBlock {
+                            id: new_id("call_"),
+                            raw: String::new(),
+                            last: None,
+                        });
+                    }
+                    let redo = ev.bool_of("redo").unwrap_or(false);
+                    let delta = ev.str_of("delta").unwrap_or("");
+                    if let Some(block) = self.tool_blocks.last_mut() {
+                        if redo {
+                            block.raw.clear();
+                            block.last = None;
+                        }
+                        block.raw.push_str(delta);
+                    }
+                    let name = ev.str_of("name").unwrap_or("").trim().to_string();
+                    if !name.is_empty() {
+                        let idx = self.tool_blocks.len() - 1;
+                        let raw = self.tool_blocks[idx].raw.clone();
+                        let path = tool_stream_path(&name, &raw);
+                        let bytes = raw.len();
+                        let changed = self.tool_blocks[idx]
+                            .last
+                            .as_ref()
+                            .map(|(n, p, b)| n != &name || p != &path || *b != bytes)
+                            .unwrap_or(true);
+                        if changed {
+                            let id = self.tool_blocks[idx].id.clone();
+                            self.tool_blocks[idx].last = Some((name.clone(), path.clone(), bytes));
+                            self.progress_queue.push(
+                                Json::obj()
+                                    .set("index", idx)
+                                    .set("call_id", id)
+                                    .set("name", name)
+                                    .set("path", path)
+                                    .set("arguments_bytes", bytes),
+                            );
+                        }
+                    }
+                }
             }
             "error" => return Err(engine_fail(ev.str_of("message").unwrap_or("the engine failed"))),
             _ => {}
@@ -720,6 +889,25 @@ impl Reply {
             delta.push("content", &self.text[self.sent..]);
             self.sent = self.text.len();
             out.push_str(&self.chunk(delta, None));
+        }
+        for p in std::mem::take(&mut self.progress_queue) {
+            let mut delta = Json::obj();
+            if !self.role_sent {
+                delta.push("role", "assistant");
+                self.role_sent = true;
+            }
+            let choice = Json::obj()
+                .set("index", 0)
+                .set("delta", delta)
+                .set("finish_reason", Json::Null);
+            let body = Json::obj()
+                .set("id", &self.id)
+                .set("object", "chat.completion.chunk")
+                .set("created", self.created)
+                .set("model", &self.model)
+                .set("choices", vec![choice])
+                .set("apsis_tool_progress", p);
+            out.push_str(&format!("data: {body}\n\n"));
         }
         if self.finish.is_some() {
             if !self.calls.is_empty() {
@@ -1595,6 +1783,98 @@ mod tool_tests {
         assert_eq!(calls.iter().map(|c| c.num_of("index")).collect::<Vec<_>>(), [Some(0.0), Some(1.0)]);
         assert_eq!(arguments(&calls[0]), r#"{"path": "a.rs", "limit": 5}"#);
         assert_eq!(c[3].str_of("finish_reason"), Some("tool_calls"));
+    }
+
+    #[test]
+    fn tool_prep_streams_live_progress_before_done() {
+        let mut r = reply(0);
+        r.schemas = vec![(
+            "write".to_string(),
+            parse(r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}"#),
+        )];
+        r.take(&parse(r#"{"type":"tool_prep","state":"start"}"#)).unwrap();
+        r.take(&parse(r#"{"type":"tool_prep","state":"progress","name":null,"delta":"\n<function=write>\n<parameter=path>\n"}"#))
+            .unwrap();
+        assert_eq!(r.chunks(), "");
+        r.take(&parse(r#"{"type":"tool_prep","state":"progress","name":"write","delta":"src/main.rs\n</parameter>\n<parameter=content>\nhello"}"#))
+            .unwrap();
+        let s1 = r.chunks();
+        let chunk1 = parse(s1.lines().next().unwrap().strip_prefix("data: ").unwrap());
+        let tp1 = chunk1.get("apsis_tool_progress").unwrap();
+        assert_eq!(tp1.str_of("name"), Some("write"));
+        assert_eq!(tp1.str_of("path"), Some("src/main.rs"));
+        let bytes1 = tp1.num_of("arguments_bytes").unwrap() as usize;
+        let id = tp1.str_of("call_id").unwrap().to_string();
+        r.take(&parse(r#"{"type":"tool_prep","state":"progress","name":"write","delta":" world\n</parameter>\n</function>"}"#))
+            .unwrap();
+        let s2 = r.chunks();
+        let chunk2 = parse(s2.lines().next().unwrap().strip_prefix("data: ").unwrap());
+        let tp2 = chunk2.get("apsis_tool_progress").unwrap();
+        assert_eq!(tp2.str_of("name"), Some("write"));
+        assert_eq!(tp2.str_of("path"), Some("src/main.rs"));
+        assert!(tp2.num_of("arguments_bytes").unwrap() as usize > bytes1);
+        assert_eq!(tp2.str_of("call_id"), Some(id.as_str()));
+        r.take(&done(
+            r#"[{"name":"write","args":[["path","src/main.rs"],["content","hello world"]]}]"#,
+            "",
+            false,
+            42,
+        ))
+        .unwrap();
+        let s3 = r.chunks();
+        assert!(s3.ends_with("data: [DONE]\n\n"));
+        let chunks = choices(&s3);
+        let calls_chunk = chunks
+            .iter()
+            .find(|c| c.get("delta").and_then(|d| d.get("tool_calls")).is_some())
+            .unwrap();
+        let calls = calls_chunk
+            .get("delta")
+            .unwrap()
+            .get("tool_calls")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        assert_eq!(calls[0].str_of("id"), Some(id.as_str()));
+        assert_eq!(
+            arguments(&calls[0]),
+            r#"{"path": "src/main.rs", "content": "hello world"}"#
+        );
+        assert_eq!(chunks.last().unwrap().str_of("finish_reason"), Some("tool_calls"));
+    }
+
+    #[test]
+    fn stream_progress_extracts_partial_paths() {
+        assert_eq!(
+            tool_stream_path("write", "\n<function=write>\n<parameter=path>\nsrc/partial"),
+            "src/partial"
+        );
+        assert_eq!(
+            tool_stream_path(
+                "edit",
+                "\n<function=edit>\n<parameter=path>\ncrates/lib.rs\n</parameter>\n<parameter=old"
+            ),
+            "crates/lib.rs"
+        );
+        assert_eq!(
+            tool_stream_path(
+                "patch",
+                "\n<function=patch>\n<parameter=input>\n*** Begin Patch\n*** Update File: src/a.rs\n@@\n-old"
+            ),
+            "src/a.rs"
+        );
+        assert_eq!(
+            tool_stream_path("write", r#"{"path":"src/json.rs","content":"#),
+            "src/json.rs"
+        );
+        // While the closing tag is still streaming, stop at the path newline.
+        assert_eq!(
+            tool_stream_path(
+                "write",
+                "\n<function=write>\n<parameter=path>\n/tmp/x.txt\n</"
+            ),
+            "/tmp/x.txt"
+        );
     }
 
     #[test]

@@ -729,8 +729,8 @@ pub enum AgentEvent {
         text: String,
     },
     /// Live progress while the model is still generating a tool call's arguments.
-    /// `arguments_bytes` grows with the raw argument JSON; `path` is extracted
-    /// from the partial arguments when a file target is already readable.
+    /// `arguments_bytes` grows with the raw tool-call payload; `path` is extracted
+    /// from the partial payload when a file target is already readable.
     ToolCallProgress {
         index: usize,
         call_id: String,

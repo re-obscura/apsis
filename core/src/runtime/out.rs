@@ -35,6 +35,15 @@ pub(super) struct Out<'a> {
     pub(super) blocks: Vec<(String, bool)>,
 }
 
+fn call_name(lfm: bool, buf: &str) -> Option<String> {
+    if lfm {
+        let b = buf.trim_start().trim_start_matches('[').trim_start();
+        b.find('(').map(|e| b[..e].trim().to_string()).filter(|n| !n.is_empty())
+    } else {
+        buf.find("<function=").and_then(|i| buf[i + 10..].find('>').map(|e| buf[i + 10..i + 10 + e].trim().to_string())).filter(|n| !n.is_empty())
+    }
+}
+
 #[allow(dead_code)]
 impl<'a> Out<'a> {
     pub(super) fn new(id: &'a str, tok: &'a tokenizer::Tokenizer, params: &GenParams, ids: &[u32]) -> Out<'a> {
@@ -212,6 +221,18 @@ impl<'a> Out<'a> {
                 } else if let Some(c) = parse_call(&s) {
                     self.calls.push(c);
                 }
+                // Flush the bytes received since the previous progress event so
+                // streaming consumers see the complete raw call before `end`.
+                let mut from = self.call_sent.min(s.len());
+                while !s.is_char_boundary(from) {
+                    from -= 1;
+                }
+                let delta = s[from..].to_string();
+                self.call_sent = s.len();
+                let name = call_name(self.lfm, &s);
+                let count = self.n - self.told;
+                self.told = self.n;
+                ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "progress").set("chars", s.len()).set("name", name).set("delta", delta).set("count", count));
                 ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "end").set("count", self.n - self.told));
                 return;
             }
@@ -221,12 +242,7 @@ impl<'a> Out<'a> {
                 b.0.push_str(&piece);
             }
             if self.last_flush.elapsed().as_millis() >= 50 {
-                let name = if self.lfm {
-                    let b = buf.trim_start().trim_start_matches('[').trim_start();
-                    b.find('(').map(|e| b[..e].trim().to_string()).filter(|n| !n.is_empty())
-                } else {
-                    buf.find("<function=").and_then(|i| buf[i + 10..].find('>').map(|e| buf[i + 10..i + 10 + e].to_string()))
-                };
+                let name = call_name(self.lfm, buf);
                 let mut from = self.call_sent.min(buf.len());
                 while !buf.is_char_boundary(from) {
                     from -= 1;

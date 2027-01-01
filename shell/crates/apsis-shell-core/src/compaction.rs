@@ -348,6 +348,7 @@ pub fn compact_session_instructed(
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
+            on_tool_progress: &mut |_, _, _, _, _| {},
         };
 
         match client.chat_stream(&req, cancel, &mut callbacks) {
