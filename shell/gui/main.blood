@@ -241,7 +241,8 @@ priv fn nav_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, target:
         v.col("tc", ui.Box { w: .Hug, h: .Fill, justify: .Center }) { mut v =>
             let st = v.style(ui.Style {
                 color: .Some(if active { c_hi() } else { c_dim() })
-                hover_color: .Some(if active { c_hi() } else { c_text() })
+                hover_color: .Some(c_hi())
+                inherit_hover: true
                 font: f_sans(14.0, F_SANS, 22.652)
             })
             v.text("tx", label, st)
