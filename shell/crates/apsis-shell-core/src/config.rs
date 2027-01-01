@@ -139,6 +139,9 @@ pub struct Config {
     pub secondary_engine_url: Option<String>,
     pub sessions_dir: PathBuf,
     pub skills_dirs: Vec<PathBuf>,
+    /// Scan the shared `~/.agents/skills` compatibility root. Disable to keep
+    /// Apsis isolated to its own `~/.apsis/skills` and workspace roots.
+    pub skills_include_home_agents: bool,
     /// Persistent project auto-memory and automatic consolidation.
     #[serde(default = "default_true")]
     pub auto_memory: bool,
@@ -183,6 +186,7 @@ impl Default for Config {
             secondary_engine_url: None,
             sessions_dir: default_home_dir().join(".apsis").join("sessions"),
             skills_dirs: Vec::new(),
+            skills_include_home_agents: true,
             auto_memory: true,
             auto_classifier: true,
             lsp: LspConfig::default(),
@@ -222,6 +226,7 @@ struct PartialConfig {
     secondary_engine_url: Option<String>,
     sessions_dir: Option<PathBuf>,
     skills_dirs: Option<Vec<PathBuf>>,
+    skills_include_home_agents: Option<bool>,
     auto_memory: Option<bool>,
     auto_classifier: Option<bool>,
     lsp: Option<LspConfig>,
@@ -335,6 +340,9 @@ impl Config {
         }
         if let Some(v) = p.skills_dirs {
             self.skills_dirs = v.into_iter().map(|d| expand_tilde(&d)).collect();
+        }
+        if let Some(v) = p.skills_include_home_agents {
+            self.skills_include_home_agents = v;
         }
         if let Some(v) = p.auto_memory {
             self.auto_memory = v;
@@ -519,6 +527,7 @@ sandbox_mode = "read_only"
 approval_policy = "ask"
 secondary_engine_url = "http://127.0.0.1:9999"
 skills_dirs = ["~/my-skills"]
+skills_include_home_agents = false
 "#,
         )
         .unwrap();
@@ -535,6 +544,7 @@ skills_dirs = ["~/my-skills"]
             Some("http://127.0.0.1:9999")
         );
         assert_eq!(cfg.skills_dirs, vec![default_home_dir().join("my-skills")]);
+        assert!(!cfg.skills_include_home_agents);
         let _ = fs::remove_dir_all(&ws);
     }
 

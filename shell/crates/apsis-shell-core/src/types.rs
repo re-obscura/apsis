@@ -721,6 +721,8 @@ pub enum AgentEvent {
         total_tokens: usize,
         reused_tokens: usize,
         prefill_tok_s: f64,
+        #[serde(default)]
+        elapsed_ms: u64,
     },
     ReasoningDelta {
         text: String,
@@ -953,6 +955,7 @@ mod tests {
             total_tokens: 10000,
             reused_tokens: 2000,
             prefill_tok_s: 612.0,
+            elapsed_ms: 1870,
         };
         let a = serde_json::to_string(&aev).unwrap();
         let aback: AgentEvent = serde_json::from_str(&a).unwrap();

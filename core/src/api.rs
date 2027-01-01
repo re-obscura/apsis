@@ -745,17 +745,98 @@ struct Reply {
     calls: Vec<Json>,
     tool_blocks: Vec<ToolBlock>,
     progress_queue: Vec<Json>,
+    prefill_total: usize,
+    prefill_reused: usize,
+    prefill_last_read: usize,
+    prefill_started_at: Option<Instant>,
+    prefill_last_at: Option<Instant>,
+    prefill_rate: f64,
+    prefill_queue: Vec<Json>,
 }
 
 impl Reply {
     /// `hold`: how many tokens the engine may still take back. A stream cannot, so it waits for more.
     fn new(id: &str, model: &str, max_tokens: usize, hold: usize) -> Reply {
-        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, reasoning: String::new(), rsent: 0, role_sent: false, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new(), tool_blocks: Vec::new(), progress_queue: Vec::new() }
+        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, reasoning: String::new(), rsent: 0, role_sent: false, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new(), tool_blocks: Vec::new(), progress_queue: Vec::new(), prefill_total: 0, prefill_reused: 0, prefill_last_read: 0, prefill_started_at: None, prefill_last_at: None, prefill_rate: 0.0, prefill_queue: Vec::new() }
+    }
+
+    fn queue_prefill(&mut self, read: usize, total: usize, elapsed_ms: u64) {
+        if total == 0 {
+            return;
+        }
+        let reused = self.prefill_reused.min(total);
+        let new_tokens = total.saturating_sub(reused);
+        let done = read.saturating_sub(reused).min(new_tokens);
+        let percent = if new_tokens == 0 {
+            100.0
+        } else {
+            (done as f64 / new_tokens as f64 * 100.0).clamp(0.0, 100.0)
+        };
+        let rate = if self.prefill_rate > 0.0 {
+            self.prefill_rate
+        } else if elapsed_ms > 0 {
+            done as f64 * 1000.0 / elapsed_ms as f64
+        } else {
+            0.0
+        };
+        self.prefill_queue.push(
+            Json::obj()
+                .set("percent", percent)
+                .set("read_tokens", read)
+                .set("total_tokens", total)
+                .set("reused_tokens", reused)
+                .set("new_tokens", new_tokens)
+                .set("prefill_tok_s", rate)
+                .set("elapsed_ms", elapsed_ms),
+        );
     }
 
     fn take(&mut self, ev: &Json) -> Result<(), Fail> {
         match ev.str_of("type").unwrap_or("") {
-            "gen_start" => self.begun = true,
+            "gen_start" => {
+                self.begun = true;
+                let total = ev.num_of("prompt_tokens").unwrap_or(0.0) as usize;
+                let reused = (ev.num_of("prefilled_tokens").unwrap_or(0.0) as usize).min(total);
+                self.prefill_total = total;
+                self.prefill_reused = reused;
+                self.prefill_last_read = reused;
+                let at = Instant::now();
+                self.prefill_started_at = Some(at);
+                self.prefill_last_at = Some(at);
+                self.prefill_rate = 0.0;
+                self.prefill_queue.clear();
+                self.queue_prefill(reused, total, 0);
+            }
+            "gen_progress" => {
+                let read = ev.num_of("read").unwrap_or(0.0) as usize;
+                let total_raw = ev.num_of("total").unwrap_or(0.0) as usize;
+                let total = if total_raw > 0 { total_raw } else { self.prefill_total };
+                let at = Instant::now();
+                let elapsed_ms = self
+                    .prefill_started_at
+                    .map(|t| at.duration_since(t).as_millis() as u64)
+                    .unwrap_or(0);
+                if let Some(last) = self.prefill_last_at {
+                    let dt = at.duration_since(last).as_secs_f64();
+                    let delta = read.saturating_sub(self.prefill_last_read);
+                    if delta > 0 && dt > 0.0005 {
+                        let inst = delta as f64 / dt;
+                        self.prefill_rate = if self.prefill_rate > 0.0 {
+                            self.prefill_rate * 0.55 + inst * 0.45
+                        } else {
+                            inst
+                        };
+                    }
+                }
+                if read > self.prefill_last_read {
+                    self.prefill_last_read = read;
+                }
+                self.prefill_last_at = Some(at);
+                if total > self.prefill_total {
+                    self.prefill_total = total;
+                }
+                self.queue_prefill(read, total, elapsed_ms);
+            }
             "tokens" if ev.bool_of("think").unwrap_or(false) => {
                 // Thinking is streamed live as `reasoning_content` (OpenCode's reasoningField).
                 self.reasoning.push_str(ev.str_of("text").unwrap_or(""));
@@ -907,6 +988,20 @@ impl Reply {
                 .set("model", &self.model)
                 .set("choices", vec![choice])
                 .set("apsis_tool_progress", p);
+            out.push_str(&format!("data: {body}\n\n"));
+        }
+        for p in std::mem::take(&mut self.prefill_queue) {
+            let choice = Json::obj()
+                .set("index", 0)
+                .set("delta", Json::obj())
+                .set("finish_reason", Json::Null);
+            let body = Json::obj()
+                .set("id", &self.id)
+                .set("object", "chat.completion.chunk")
+                .set("created", self.created)
+                .set("model", &self.model)
+                .set("choices", vec![choice])
+                .set("apsis_prefill_progress", p);
             out.push_str(&format!("data: {body}\n\n"));
         }
         if self.finish.is_some() {
@@ -1429,6 +1524,35 @@ mod tests {
         assert!(chunks[..chunks.len() - 1].iter().all(|c| c.get("usage").is_none()));
         let whole = ev(&r.whole());
         assert_eq!(whole.get("usage").unwrap().get("prompt_tokens_details").unwrap().num_of("cached_tokens"), Some(111828.0));
+    }
+
+    #[test]
+    fn prefill_progress_is_streamed_with_new_token_percent() {
+        let mut r = Reply::new("id", "m", 1000, 0);
+        let pf = |sse: &str| -> Json {
+            let line = sse
+                .lines()
+                .find(|l| l.starts_with("data: ") && l.contains("apsis_prefill_progress"))
+                .expect("prefill chunk");
+            ev(line.strip_prefix("data: ").unwrap())
+                .get("apsis_prefill_progress")
+                .unwrap()
+                .clone()
+        };
+        r.take(&ev(r#"{"type":"gen_start","prompt_tokens":10000,"prefilled_tokens":2000}"#))
+            .unwrap();
+        let p0 = pf(&r.chunks());
+        assert_eq!(p0.num_of("percent"), Some(0.0));
+        assert_eq!(p0.num_of("new_tokens"), Some(8000.0));
+        assert_eq!(p0.num_of("elapsed_ms"), Some(0.0));
+        r.take(&ev(r#"{"type":"gen_progress","read":6000,"total":10000}"#))
+            .unwrap();
+        let p1 = pf(&r.chunks());
+        assert_eq!(p1.num_of("percent"), Some(50.0));
+        assert_eq!(p1.num_of("read_tokens"), Some(6000.0));
+        assert_eq!(p1.num_of("reused_tokens"), Some(2000.0));
+        assert!(p1.num_of("prefill_tok_s").unwrap() >= 0.0);
+        assert!(p1.num_of("elapsed_ms").is_some());
     }
 
     #[test]

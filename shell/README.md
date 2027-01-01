@@ -150,7 +150,9 @@ GUI build:
   `updatedInput`, `updatedToolOutput`, and `additionalContext` are honored; `/hooks` lists
   configured hooks.
 - **Skills**: six discovery roots, frontmatter `when_to_use`, `paths`, `context`,
-  `allowed-tools`, SHA-256 digest-gated catalog, and hot reload.
+  `allowed-tools`, SHA-256 digest-gated catalog, and hot reload. Set
+  `skills_include_home_agents = false` in `.apsis/config.toml` to hide the shared
+  `~/.agents/skills` compatibility root while keeping `~/.apsis/skills` and workspace skills.
 - **Agents and commands**: `.apsis/agents/*.md` and `.apsis/commands/*.md` join the built-in
   registries and `/api/agents`, `/api/commands`.
 - **Todo**: `active_form` and `blocked_by` fields in the checklist tool and GUI panel.

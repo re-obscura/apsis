@@ -31,6 +31,7 @@ pub struct SkillEntry {
 pub struct SkillRegistry {
     workspace: PathBuf,
     extra_dirs: Vec<PathBuf>,
+    include_home_agents: bool,
     entries: Vec<SkillEntry>,
     digest: String,
 }
@@ -39,9 +40,20 @@ impl SkillRegistry {
     /// Discover skills across all 6 canonical roots (plus `extra_dirs`).
     /// Earlier roots win on duplicate skill name; scans 1 level deep only.
     pub fn discover(workspace: &Path, extra_dirs: &[PathBuf]) -> Self {
+        Self::discover_with(workspace, extra_dirs, true)
+    }
+
+    /// Like `discover`, with control over the shared `~/.agents/skills`
+    /// compatibility root (which also holds skills installed for other agents).
+    pub fn discover_with(
+        workspace: &Path,
+        extra_dirs: &[PathBuf],
+        include_home_agents: bool,
+    ) -> Self {
         let mut reg = Self {
             workspace: workspace.to_path_buf(),
             extra_dirs: extra_dirs.to_vec(),
+            include_home_agents,
             entries: Vec::new(),
             digest: String::new(),
         };
@@ -55,6 +67,7 @@ impl SkillRegistry {
         let mut reg = Self {
             workspace: workspace.to_path_buf(),
             extra_dirs: Vec::new(),
+            include_home_agents: true,
             entries: Vec::new(),
             digest: String::new(),
         };
@@ -71,7 +84,11 @@ impl SkillRegistry {
 
     /// Re-scan all discovery roots and refresh the alphabetical entry list and digest.
     pub fn reload(&mut self) {
-        let roots = discovery_roots(&self.workspace, &self.extra_dirs);
+        let roots = discovery_roots(
+            &self.workspace,
+            &self.extra_dirs,
+            self.include_home_agents,
+        );
         self.entries = scan_roots(&roots);
         self.digest = compute_digest(&self.entries);
     }
@@ -215,7 +232,11 @@ impl SkillRegistry {
     }
 }
 
-fn discovery_roots(workspace: &Path, extra_dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+fn discovery_roots(
+    workspace: &Path,
+    extra_dirs: &[PathBuf],
+    include_home_agents: bool,
+) -> Vec<(String, PathBuf)> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -231,7 +252,9 @@ fn discovery_roots(workspace: &Path, extra_dirs: &[PathBuf]) -> Vec<(String, Pat
         roots.push((label.clone(), path.clone()));
     }
     roots.push(("home/.apsis".to_string(), home.join(".apsis/skills")));
-    roots.push(("home/.agents".to_string(), home.join(".agents/skills")));
+    if include_home_agents {
+        roots.push(("home/.agents".to_string(), home.join(".agents/skills")));
+    }
     for dir in extra_dirs {
         roots.push((format!("extra:{}", dir.display()), dir.clone()));
     }
@@ -788,4 +811,16 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
     }
 
+    #[test]
+    fn discovery_roots_skip_shared_home_agents_when_disabled() {
+        let ws = temp_dir("roots");
+        let extra = vec![PathBuf::from("/tmp/extra-skills")];
+        let with = discovery_roots(&ws, &extra, true);
+        let without = discovery_roots(&ws, &extra, false);
+        assert!(with.iter().any(|(label, _)| label == "home/.agents"));
+        assert!(!without.iter().any(|(label, _)| label == "home/.agents"));
+        assert!(without.iter().any(|(label, _)| label == "home/.apsis"));
+        assert!(without.iter().any(|(label, _)| label == "workspace/.apsis"));
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

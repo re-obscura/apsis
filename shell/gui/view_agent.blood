@@ -1010,6 +1010,41 @@ priv fn sub_view(s: State, bot_h: f32, side_w: f32, mut v: ui.View<Msg>) needs {
     }
 }
 
+// Quiet prefill strip shown only while a long prompt prefill is still running.
+// It appears near the answer position, fills in 2 px steps, then fades away
+// when the first model token arrives.
+priv fn prefill_row(mut v: ui.View<Msg>, s: State, col_w: f32) needs { UiPrefs } {
+    if s.prefill_alpha <= 0.005 { return }
+    let a = clamp_f32(s.prefill_alpha, 0.0, 1.0)
+    let bar_w = 104.0
+    let frac = clamp_f32(s.prefill_bar, 0.0, 1.0)
+    let fill_w = bar_w * frac
+    let pct_n = std.f32.round(frac * 100.0).to_u64()
+    let lbl_st = v.style(ui.Style {
+        color: .Some(c_dim().with_alpha(a))
+        font: f_mono(10.5, F_MONO, 14.0)
+    })
+    let trk_st = v.style(ui.Style { bg: .Some(c_prompt_line().with_alpha(a)) })
+    let fil_st = v.style(ui.Style { bg: .Some(c_hi().with_alpha(a)) })
+    v.col("prefill", ui.Box {
+        w: .Fill
+        max_w: col_w
+        h: .Hug
+        pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        v.row("r", ui.Box { w: .Hug, h: .Fixed { pt: 14.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("l", loc("префилл", "prefill"), lbl_st)
+            v.stack("bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 2.0 } }) { mut v =>
+                v.rect("trk", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 2.0 }, style: trk_st })
+                if fill_w > 0.5 {
+                    v.rect("fil", ui.Box { w: .Fixed { pt: fill_w }, h: .Fixed { pt: 2.0 }, style: fil_st })
+                }
+            }
+            v.text("p", "${pct_n}%", lbl_st)
+        }
+    }
+}
+
 pub fn draw_agent(s: State, vw: f32, vh: f32, mut sd: SelDraw, mut v: ui.View<Msg>) needs { UiPrefs } {
     let left_w = vw * INV_PHI
     let side_w = vw - left_w
@@ -1041,6 +1076,7 @@ pub fn draw_agent(s: State, vw: f32, vh: f32, mut sd: SelDraw, mut v: ui.View<Ms
                                 turn_view(mut v, mut sd, ti, s.turns[ti], ti == s.turns.len() - 1u64,
                                     tree_st, hi_st, spacer_st, s.spinner, col_w)
                             }
+                            prefill_row(mut v, s, col_w)
                         }
                     }
                 }

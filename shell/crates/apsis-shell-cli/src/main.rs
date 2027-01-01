@@ -708,7 +708,11 @@ fn cmd_mcp_auth(workspace: &Path, server: &str) -> Result<()> {
 }
 
 fn cmd_skills(config: &Config, workspace: &Path) -> Result<()> {
-    let reg = SkillRegistry::discover(workspace, &config.skills_dirs);
+    let reg = SkillRegistry::discover_with(
+        workspace,
+        &config.skills_dirs,
+        config.skills_include_home_agents,
+    );
     let entries = reg.entries();
     if entries.is_empty() {
         println!("No skills discovered (digest: {}).", &reg.digest()[..12.min(reg.digest().len())]);
@@ -1185,7 +1189,11 @@ fn cmd_doctor(config: &Config, workspace: &Path) -> Result<()> {
         .unwrap_or(false);
     println!("  [{}] ripgrep (rg)", if rg_ok { "ok" } else { "warn" });
 
-    let skills = SkillRegistry::discover(workspace, &config.skills_dirs);
+    let skills = SkillRegistry::discover_with(
+        workspace,
+        &config.skills_dirs,
+        config.skills_include_home_agents,
+    );
     println!("  [ok] skills: {} (digest {})", skills.entries().len(), &skills.digest()[..12.min(skills.digest().len())]);
     let cmds = apsis_shell_core::commands_catalog(workspace);
     let custom_cmds = cmds.iter().filter(|c| c.source == "custom").count();

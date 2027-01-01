@@ -8,7 +8,7 @@ use crate::cache_guard::{
 use crate::compaction::{compact_session, should_auto_compact};
 use crate::config::Config;
 use crate::custom::{commands_catalog, find_agent, find_command};
-use crate::engine_client::{ChatRequest, EngineClient, EngineError, StreamCallbacks};
+use crate::engine_client::{ChatRequest, EngineClient, EngineError, PrefillSample, StreamCallbacks};
 use crate::hooks::{HookOutcome, HookPermission, HookRunner};
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permissions::{load_saved_rules, Decision, PermissionGuard, PermissionRule, RuleEffect};
@@ -448,6 +448,7 @@ impl SubagentRunner for LocalSubagentRunner {
                 on_content: &mut |_| {},
                 on_tool_call: &mut |_, _| {},
                 on_tool_progress: &mut |_, _, _, _, _| {},
+                on_prefill_progress: &mut |_| {},
             };
             let resp = client
                 .chat_stream(&req, &cancel, &mut callbacks)
@@ -676,9 +677,10 @@ impl AgentSession {
             guard
         }));
         let mcp = Arc::new(Mutex::new(McpManager::load(&workspace)));
-        let skills = Arc::new(RwLock::new(SkillRegistry::discover(
+        let skills = Arc::new(RwLock::new(SkillRegistry::discover_with(
             &workspace,
             &config.skills_dirs,
+            config.skills_include_home_agents,
         )));
 
         let subagent_tools = Arc::new(ToolRegistry::new().with_lsp_config(config.lsp.clone()));
@@ -851,7 +853,11 @@ impl AgentSession {
         }
         {
             let mut reg = self.skills.write().expect("write skill registry");
-            *reg = SkillRegistry::discover(&ws, &self.config.skills_dirs);
+            *reg = SkillRegistry::discover_with(
+                &ws,
+                &self.config.skills_dirs,
+                self.config.skills_include_home_agents,
+            );
         }
         let hooks = Arc::new(HookRunner::load(&ws));
         let subagent_tools =
@@ -1338,11 +1344,22 @@ impl AgentSession {
                             arguments_bytes: bytes,
                         });
                     };
+                let mut on_prefill_progress = |sample: &PrefillSample| {
+                    self.emit(AgentEvent::PrefillProgress {
+                        percent: sample.percent,
+                        read_tokens: sample.read_tokens,
+                        total_tokens: sample.total_tokens,
+                        reused_tokens: sample.reused_tokens,
+                        prefill_tok_s: sample.prefill_tok_s,
+                        elapsed_ms: sample.elapsed_ms,
+                    });
+                };
                 let mut callbacks = StreamCallbacks {
                     on_reasoning: &mut on_reasoning,
                     on_content: &mut on_content,
                     on_tool_call: &mut on_tool_call,
                     on_tool_progress: &mut on_tool_progress,
+                    on_prefill_progress: &mut on_prefill_progress,
                 };
                 self.client.chat_stream(&req, &self.cancel, &mut callbacks)
             };

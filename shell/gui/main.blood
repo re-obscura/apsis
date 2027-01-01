@@ -1694,6 +1694,7 @@ priv fn start_prompt(mut s: State, text: str) needs { UiPrefs, std.sys.Threads, 
     s.turns.push(Turn { id: tid, question: text.clone(), blocks: [], streaming: true })
     s.streaming = true
     s.phase = .Thinking
+    prefill_reset(mut s)
     s.esc_armed = false
     s.slash_dismissed = false
     s.slash_sel = 0u64
@@ -2010,8 +2011,25 @@ priv fn clear_session_view(mut s: State) {
     s.telemetry.context_used = 0u64
     s.queued = []
     s.streaming = false
+    prefill_reset(mut s)
     s.history_loaded_for = ""
     sel_clear(mut s)
+}
+
+priv fn prefill_reset(mut s: State) {
+    s.prefill_active = false
+    s.prefill_show = false
+    s.prefill_pct = 0.0
+    s.prefill_bar = 0.0
+    s.prefill_alpha = 0.0
+    s.prefill_ticks = 0u64
+}
+
+priv fn prefill_done(mut s: State) {
+    if !s.prefill_active && !s.prefill_show { return }
+    s.prefill_active = false
+    s.prefill_show = false
+    s.prefill_pct = 1.0
 }
 
 priv fn start_new_session(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
@@ -2219,8 +2237,31 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                             }
                         }
                     }
+                    .SsePrefill { percent, read_tokens, total_tokens, reused_tokens, prefill_tok_s, elapsed_ms } => {
+                        if s.streaming {
+                            if !s.prefill_active {
+                                s.prefill_bar = 0.0
+                                s.prefill_alpha = 0.0
+                                s.prefill_show = false
+                                s.prefill_ticks = 0u64
+                            }
+                            s.prefill_active = true
+                            s.prefill_pct = clamp_f32(percent / 100.0, 0.0, 1.0)
+                            let new_tokens = total_tokens.saturating_sub(reused_tokens)
+                            let done = read_tokens.saturating_sub(reused_tokens)
+                            let est_ms = 0.0
+                            if elapsed_ms > 0u64 && done > 0u64 && new_tokens > 0u64 {
+                                est_ms = elapsed_ms.to_f32() * (new_tokens.to_f32() / done.to_f32())
+                            }
+                            if (elapsed_ms >= 500u64 && est_ms >= 5000.0) || elapsed_ms >= 5000u64 {
+                                s.prefill_show = true
+                            }
+                        }
+                        let _ = prefill_tok_s
+                    }
                     .SseReasoning { text } => {
                         if text.is_empty() { continue }
+                        prefill_done(mut s)
                         let ti = ensure_active_turn(mut s)
                         let bs = s.turns[ti].blocks.len()
                         let mut_append = false
@@ -2251,6 +2292,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                     }
                     .SseContent { text } => {
                         if text.is_empty() { continue }
+                        prefill_done(mut s)
                         let ti = ensure_active_turn(mut s)
                         stop_reasoning_running(mut s, ti)
                         let bs = s.turns[ti].blocks.len()
@@ -2269,6 +2311,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         s.phase = .Thinking
                     }
                     .SseToolProgress { index, call_id, name, path, arguments_bytes } => {
+                        prefill_done(mut s)
                         let ti = ensure_active_turn(mut s)
                         stop_reasoning_running(mut s, ti)
                         let found_mut = false
@@ -2302,6 +2345,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         s.phase = .Tool
                     }
                     .SseToolStart { call_id, name, args } => {
+                        prefill_done(mut s)
                         let ti = ensure_active_turn(mut s)
                         stop_reasoning_running(mut s, ti)
                         let detail = tool_args_preview(name, args)
@@ -2427,6 +2471,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         }
                     }
                     .SseStepFinish { step, ttft_ms, tok_s, hit_pct, tier, context } => {
+                        prefill_done(mut s)
                         let exists = false
                         for i in 0..s.steps.len() {
                             if s.steps[i].step_index == step.step_index { exists = true }
@@ -2459,6 +2504,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         add_notice(mut s, level, text)
                     }
                     .SseDone { error, cancelled } => {
+                        prefill_done(mut s)
                         s.streaming = false
                         if !s.turns.is_empty() {
                             let ti = s.turns.len() - 1u64
@@ -3538,6 +3584,35 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.tick_count += 1u64
             s.spinner = s.tick_count
             draft_sync(mut s)
+            if s.prefill_active && s.streaming {
+                s.prefill_ticks += 1u64
+                if s.prefill_ticks >= 63u64 { s.prefill_show = true }
+            } else if !s.streaming && s.prefill_active {
+                prefill_done(mut s)
+            }
+            let p_target = if s.prefill_active && s.prefill_show { 1.0 } else { 0.0 }
+            if s.prefill_alpha < p_target {
+                s.prefill_alpha += 0.28
+                if s.prefill_alpha > p_target { s.prefill_alpha = p_target }
+            } else if s.prefill_alpha > p_target {
+                s.prefill_alpha -= 0.28
+                if s.prefill_alpha < p_target { s.prefill_alpha = p_target }
+            }
+            if s.prefill_active || s.prefill_alpha > 0.01 {
+                let target_bar = if s.prefill_active { s.prefill_pct } else { 1.0 }
+                let diff = target_bar - s.prefill_bar
+                if diff > 0.001 || diff < -0.001 {
+                    s.prefill_bar += diff * 0.22
+                    if s.prefill_bar > target_bar { s.prefill_bar = target_bar }
+                    if s.prefill_bar < 0.0 { s.prefill_bar = 0.0 }
+                }
+            }
+            if s.prefill_alpha <= 0.001 && !s.prefill_active {
+                s.prefill_alpha = 0.0
+                s.prefill_bar = 0.0
+                s.prefill_pct = 0.0
+                s.prefill_ticks = 0u64
+            }
             if s.esc_armed && s.tick_count - s.last_esc_tick > 7u64 { s.esc_armed = false }
             if !s.demo {
                 drain_bg(mut s)

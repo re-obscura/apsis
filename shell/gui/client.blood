@@ -649,6 +649,15 @@ pub fn parse_agent_sse_line(line: str, tx: view std.sync.Sink<BgEvent>) -> bool 
             let txt = cur.str_or("text", "") catch { _ => "" }
             if !txt.is_empty() { let _ = tx.send(.SseContent { text: txt }) }
         }
+        "prefill_progress" => {
+            let pct = (cur.f64_or("percent", 0.0) catch { _ => 0.0 }).to_f32()
+            let read = cur.u64_or("read_tokens", 0u64) catch { _ => 0u64 }
+            let total = cur.u64_or("total_tokens", 0u64) catch { _ => 0u64 }
+            let reused = cur.u64_or("reused_tokens", 0u64) catch { _ => 0u64 }
+            let tok_s = (cur.f64_or("prefill_tok_s", 0.0) catch { _ => 0.0 }).to_f32()
+            let elapsed = cur.u64_or("elapsed_ms", 0u64) catch { _ => 0u64 }
+            let _ = tx.send(.SsePrefill { percent: pct, read_tokens: read, total_tokens: total, reused_tokens: reused, prefill_tok_s: tok_s, elapsed_ms: elapsed })
+        }
         "tool_call_progress" => {
             let idx = cur.u64_or("index", 0u64) catch { _ => 0u64 }
             let cid = cur.str_or("call_id", "") catch { _ => "" }

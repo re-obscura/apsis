@@ -41,6 +41,20 @@ pub struct StreamCallbacks<'a> {
     /// Live tool-call preparation progress from `apsis-core` (emitted while the
     /// model is still generating raw tool-call arguments, before the final call).
     pub on_tool_progress: &'a mut dyn FnMut(usize, &str, &str, &str, usize),
+    /// Live prompt-prefill progress from `apsis-core` (large/cold prompt chunks).
+    pub on_prefill_progress: &'a mut dyn FnMut(&PrefillSample),
+}
+
+/// One prefill-progress sample forwarded from `apsis-core`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrefillSample {
+    pub percent: f32,
+    pub read_tokens: usize,
+    pub total_tokens: usize,
+    pub reused_tokens: usize,
+    pub new_tokens: usize,
+    pub prefill_tok_s: f64,
+    pub elapsed_ms: u64,
 }
 
 /// Final assembled response and timing metrics from `chat_stream`.
@@ -1141,6 +1155,40 @@ impl StreamAccumulator {
             ));
         }
 
+        if let Some(pf) = val.get("apsis_prefill_progress") {
+            let sample = PrefillSample {
+                percent: pf
+                    .get("percent")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+                read_tokens: pf
+                    .get("read_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                total_tokens: pf
+                    .get("total_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                reused_tokens: pf
+                    .get("reused_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                new_tokens: pf
+                    .get("new_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                prefill_tok_s: pf
+                    .get("prefill_tok_s")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                elapsed_ms: pf
+                    .get("elapsed_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            };
+            (callbacks.on_prefill_progress)(&sample);
+        }
+
         if let Some(tp) = val.get("apsis_tool_progress") {
             let idx = tp
                 .get("index")
@@ -1403,6 +1451,7 @@ mod tests {
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"Step 1. \"}}}}]}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning\":\"Step 2.\"}}}}]}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"   \"}},\"finish_reason\":null}}]}}\n\n\
+                 data: {{\"choices\":[{{\"index\":0,\"delta\":{{}}}}],\"apsis_prefill_progress\":{{\"percent\":42.5,\"read_tokens\":4250,\"total_tokens\":10000,\"reused_tokens\":2000,\"new_tokens\":8000,\"prefill_tok_s\":612.0,\"elapsed_ms\":1800}}}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{}}}}],\"apsis_tool_progress\":{{\"index\":0,\"call_id\":\"call_abc\",\"name\":\"bash\",\"path\":\"\",\"arguments_bytes\":20}}}}\n\n\
                  data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_abc\",\"function\":{{\"name\":\"bash\",\"arguments\":{}}}}}]}}}}]}}\n\n",
                 serde_json::to_string(&raw_args[..20]).unwrap()
@@ -1427,6 +1476,7 @@ mod tests {
         let mut content = String::new();
         let mut streamed_tools = 0usize;
         let mut progress_events = Vec::new();
+        let mut prefill_events = Vec::new();
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |s| reasoning.push_str(s),
             on_content: &mut |s| content.push_str(s),
@@ -1434,6 +1484,7 @@ mod tests {
             on_tool_progress: &mut |idx, call_id, name, path, bytes| {
                 progress_events.push((idx, call_id.to_string(), name.to_string(), path.to_string(), bytes));
             },
+            on_prefill_progress: &mut |sample| prefill_events.push(*sample),
         };
         let req = ChatRequest {
             model: "qwen4-35b-a3b".into(),
@@ -1470,6 +1521,18 @@ mod tests {
         assert_eq!(
             progress_events,
             vec![(0, "call_abc".to_string(), "bash".to_string(), String::new(), 20)]
+        );
+        assert_eq!(
+            prefill_events,
+            vec![PrefillSample {
+                percent: 42.5,
+                read_tokens: 4250,
+                total_tokens: 10000,
+                reused_tokens: 2000,
+                new_tokens: 8000,
+                prefill_tok_s: 612.0,
+                elapsed_ms: 1800,
+            }]
         );
         assert_eq!(resp.message.tool_calls[0].id, "call_abc");
         assert_eq!(resp.message.tool_calls[0].name, "bash");
@@ -1518,6 +1581,7 @@ mod tests {
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
             on_tool_progress: &mut |_, _, _, _, _| {},
+            on_prefill_progress: &mut |_| {},
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -1575,6 +1639,7 @@ mod tests {
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
             on_tool_progress: &mut |_, _, _, _, _| {},
+            on_prefill_progress: &mut |_| {},
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -1649,6 +1714,7 @@ mod tests {
             on_content: &mut |_| {},
             on_tool_call: &mut |_, _| {},
             on_tool_progress: &mut |_, _, _, _, _| {},
+            on_prefill_progress: &mut |_| {},
         };
         let req = ChatRequest {
             model: "m".into(),

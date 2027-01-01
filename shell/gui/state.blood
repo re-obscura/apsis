@@ -276,6 +276,7 @@ pub enum BgEvent {
     HistoryOk { session_id: str, turns: Vec<Turn>, todos: Vec<TodoRow>, steps: Vec<StepRow>, context: ContextData, mode: str }
     SseReasoning { text: str }
     SseContent { text: str }
+    SsePrefill { percent: f32, read_tokens: u64, total_tokens: u64, reused_tokens: u64, prefill_tok_s: f32, elapsed_ms: u64 }
     SseToolProgress { index: u64, call_id: str, name: str, path: str, arguments_bytes: u64 }
     SseToolStart { call_id: str, name: str, args: str }
     SseToolFinish {
@@ -427,6 +428,12 @@ pub struct State {
     pub queued: Vec<QueuedRow> = []
     pub streaming: bool = false
     pub phase: SessionPhase = .Idle
+    pub prefill_active: bool = false
+    pub prefill_show: bool = false
+    pub prefill_pct: f32 = 0.0
+    pub prefill_bar: f32 = 0.0
+    pub prefill_alpha: f32 = 0.0
+    pub prefill_ticks: u64 = 0u64
     pub mode: str = "build"
     pub autonomy: bool = false
     pub autoscroll: bool = true

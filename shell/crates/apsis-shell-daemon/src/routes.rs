@@ -2805,7 +2805,11 @@ impl DaemonState {
 
     fn route_skills(&self) -> HttpResponse {
         let workspace = self.active_workspace();
-        let reg = apsis_shell_core::SkillRegistry::discover(&workspace, &self.config.skills_dirs);
+        let reg = apsis_shell_core::SkillRegistry::discover_with(
+            &workspace,
+            &self.config.skills_dirs,
+            self.config.skills_include_home_agents,
+        );
         let digest = reg.digest();
         let skills: Vec<Value> = reg
             .entries()
