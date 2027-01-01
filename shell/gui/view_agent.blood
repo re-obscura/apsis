@@ -218,7 +218,7 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
                         caret_ink: .Some(c_hi())
                         font: f_sans(13.0, F_SANS, 18.0)
                     })
-                    v.row("rej", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                    v.row("rej", ui.Box { w: .Fill, align: .Start, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                         v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hi_st })
                         v.col("rj", ui.Box {
                             w: .Fill
@@ -236,7 +236,7 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
                         }
                     }
                 } else {
-                    v.row("keys", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                    v.row("keys", ui.Box { w: .Fill, align: .Start, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                         v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hi_st })
                         v.row("btns", ui.Box {
                             w: .Fill
@@ -299,7 +299,7 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
                     font: f_mono(11.0, F_MONO, 14.0)
                 })
                 t_line(mut v, key, b, hi_st, "?", c_mute(), c_hi(), c_hi(), c_dim(), false, false, a_w)
-                v.row("qwrap", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                v.row("qwrap", ui.Box { w: .Fill, align: .Start, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.rect("bd", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hi_st })
                     v.col("qin", ui.Box {
                         w: .Fill
