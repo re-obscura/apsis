@@ -317,7 +317,7 @@ priv fn draw_autonomy_confirm(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) n
             align: .Center
             justify: .Center
         }) { mut v =>
-            let dst = st_flat_panel(mut v, 8.0, ui.Insets.all(22.0))
+            let dst = st_flat_panel(mut v, ui.Insets.all(22.0))
             v.col("dialog", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, style: dst, gap: 12.0 }) { mut v =>
                 let t_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS_SEMI, 21.0))
                 let p_st = st_font(mut v, c_text(), f_sans(13.0, F_SANS, 21.0))
@@ -402,7 +402,7 @@ priv fn draw_palette(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { Ui
             justify: .Start
             pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: 0.0 }
         }) { mut v =>
-            let dst = st_flat_panel(mut v, 8.0, ui.Insets.all(5.0))
+            let dst = st_flat_panel(mut v, ui.Insets.all(5.0))
             v.col("dialog", ui.Box { w: .Fixed { pt: dlg_w }, h: .Hug, style: dst, gap: 0.0 }) { mut v =>
                 v.on_click(.SetPaletteQuery(s.palette_query.clone()))
                 v.col("pinput", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
@@ -477,9 +477,9 @@ priv fn draw_palette(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { Ui
                     let rcol = if is_sel { c_hi() } else { c_text() }
                     let kcol = if is_sel { c_mute() } else { c_dim() }
                     let rst = v.style(ui.Style {
-                        bg: .Some(if is_sel { c_sel() } else { ui.Color.clear() })
-                        hover_bg: .Some(c_sel())
-                        radius: 5.0
+                        bg: .Some(if is_sel { c_panel_row() } else { ui.Color.clear() })
+                        hover_bg: .Some(c_panel_row_hover())
+                        radius: 0.0
                     })
                     v.row("ci${i}", ui.Box {
                         w: .Fill
@@ -535,7 +535,7 @@ priv fn draw_slash_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs {
         h: .Fill
         pad: ui.Insets { left: menu_left, top: top_pad, right: 0.0, bottom: 0.0 }
     }) { mut v =>
-        let mst = st_flat_panel(mut v, 8.0, ui.Insets.all(4.0))
+        let mst = st_flat_panel(mut v, ui.Insets.all(4.0))
         v.col("menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: mst, gap: 0.0 }) { mut v =>
             for j in 0..shown {
                 let i = start + j
@@ -600,7 +600,7 @@ priv fn draw_mention_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs
         h: .Fill
         pad: ui.Insets { left: menu_left, top: top_pad, right: 0.0, bottom: 0.0 }
     }) { mut v =>
-        let mst = st_flat_panel(mut v, 8.0, ui.Insets.all(4.0))
+        let mst = st_flat_panel(mut v, ui.Insets.all(4.0))
         v.col("mmenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: mst, gap: 0.0 }) { mut v =>
             for j in 0..shown {
                 let i = start + j
@@ -633,7 +633,7 @@ priv fn draw_sessions_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) need
     let left_pad = left_w + 1.0 + 34.0
     let top_pad = HEADER_H + 4.0
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-    let menu_st = st_flat_panel(mut v, 8.0, ui.Insets.all(4.0))
+    let menu_st = st_flat_panel(mut v, ui.Insets.all(4.0))
     let sep_st = v.style(ui.Style { bg: .Some(c_line()) })
     let title_f = f_sans(13.0, F_SANS, 18.0)
     let meta_f = f_mono(11.0, F_MONO, 14.0)
@@ -649,8 +649,8 @@ priv fn draw_sessions_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) need
                 // New session action
                 let nst = v.style(ui.Style {
                     bg: .Some(ui.Color.clear())
-                    hover_bg: .Some(c_sel())
-                    radius: 5.0
+                    hover_bg: .Some(c_panel_row_hover())
+                    radius: 0.0
                     pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 }
                 })
                 v.row("newrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 13.0, style: nst }) { mut v =>
@@ -743,11 +743,11 @@ priv fn draw_sessions_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) need
                                 let it = s.sessions[i]
                                 let active = it.id == s.active_session_id
                                 let kbsel = j == s.sessions_sel
-                                let rbg = if active || kbsel { c_sel() } else { ui.Color.clear() }
+                                let rbg = if active || kbsel { c_panel_row() } else { ui.Color.clear() }
                                 let rst = v.style(ui.Style {
                                     bg: .Some(rbg)
-                                    hover_bg: .Some(c_sel())
-                                    radius: 5.0
+                                    hover_bg: .Some(c_panel_row_hover())
+                                    radius: 0.0
                                     pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
                                 })
                                 let tcol = if active { c_hi() } else { c_text() }
@@ -822,9 +822,9 @@ priv fn draw_effort_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs 
     let left_w = vw * INV_PHI
     let col_w = if left_w - 2.0 * LOG_X < COL_MAX { left_w - 2.0 * LOG_X } else { COL_MAX }
     let menu_x = (left_w - col_w) * 0.5
-    let menu_w = 196.0
+    let menu_w = 184.0
     let dock_h = 21.0 + 1.0 + 13.0 + queue_panel_h(s) + 22.652 + 13.0 + 19.416
-    let menu_st = st_flat_panel(mut v, 8.0, ui.Insets.all(4.0))
+    let menu_st = st_flat_panel(mut v, ui.Insets.all(4.0))
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     v.stack("effortoverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: clear_st })
@@ -845,19 +845,16 @@ priv fn draw_effort_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs 
                     let lcol = if active { c_hi() } else { c_text() }
                     let face = if active { F_SANS_SEMI } else { F_SANS }
                     let st = st_font(mut v, lcol, f_sans(13.0, face, 18.0))
-                    let dot_st = st_font(mut v, c_user(), f_mono(9.0, F_MONO, 12.0))
                     v.row("eo${i}", ui.Box {
                         w: .Fill
                         h: .Fixed { pt: 32.0 }
                         align: .Center
-                        justify: .SpaceBetween
-                        gap: 10.0
+                        justify: .Start
                         style: rst
                         pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
                     }) { mut v =>
                         v.on_click(.SetEffort(lv.clone()))
                         v.text("l", lv, st)
-                        if active { v.text("k", "●", dot_st) }
                     }
                 }
             }
@@ -894,7 +891,7 @@ priv fn draw_shortcuts(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { 
         v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: bst })
         v.on_click(.CloseShortcuts)
         v.col("wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let dst = st_flat_panel(mut v, 8.0, ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 20.0 })
+            let dst = st_flat_panel(mut v, ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 20.0 })
             let sep = v.style(ui.Style { bg: .Some(c_line()) })
             v.col("dlg", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, style: dst, gap: 6.0 }) { mut v =>
                 v.on_click(.OpenShortcuts)
@@ -941,7 +938,7 @@ priv fn draw_diff_overlay(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs
         v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: bst })
         v.on_click(.CloseDiff)
         v.col("wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let dst = st_flat_panel(mut v, 8.0, ui.Insets { left: 22.0, top: 18.0, right: 22.0, bottom: 16.0 })
+            let dst = st_flat_panel(mut v, ui.Insets { left: 22.0, top: 18.0, right: 22.0, bottom: 16.0 })
             let sep = v.style(ui.Style { bg: .Some(c_line()) })
             v.col("dlg", ui.Box { w: .Fixed { pt: dlg_w }, h: .Hug, style: dst, gap: 10.0 }) { mut v =>
                 v.on_click(.Noop)
@@ -1084,11 +1081,11 @@ priv fn draw_diff_overlay(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs
                     v.row("btns", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                         let can_r = s.diff_source == 0u8 && s.diff_can_rewind && !s.diff_loading
                         let rst = v.style(ui.Style {
-                            border: .Some(if can_r { c_dialog_border() } else { c_line() })
+                            border: .Some(if can_r { c_panel_border() } else { c_line() })
                             border_w: 1.0
-                            radius: 5.0
+                            radius: 0.0
                             pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
-                            hover_bg: .Some(c_sel())
+                            hover_bg: .Some(c_panel_row_hover())
                         })
                         let rcol = if can_r { c_err() } else { c_dim() }
                         let rstt = st_font(mut v, rcol, f_sans(12.5, F_SANS_SEMI, 18.0))

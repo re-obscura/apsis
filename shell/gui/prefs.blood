@@ -128,6 +128,10 @@ pub struct Palette {
     pub chart_big: ui.Color
     pub backdrop: ui.Color
     pub code_bg: ui.Color
+    pub panel: ui.Color
+    pub panel_border: ui.Color
+    pub panel_row: ui.Color
+    pub panel_row_hover: ui.Color
 }
 
 pub fn palette_dark() -> Palette {
@@ -155,6 +159,10 @@ pub fn palette_dark() -> Palette {
         chart_big: ui.Color.srgb(240u8, 238u8, 232u8, 1.0)
         backdrop: ui.Color.srgb(0u8, 0u8, 0u8, 0.8)
         code_bg: ui.Color.srgb(18u8, 18u8, 17u8, 1.0)
+        panel: ui.Color.srgb(5u8, 5u8, 5u8, 1.0)
+        panel_border: ui.Color.srgb(60u8, 60u8, 57u8, 1.0)
+        panel_row: ui.Color.srgb(26u8, 26u8, 24u8, 1.0)
+        panel_row_hover: ui.Color.srgb(34u8, 34u8, 32u8, 1.0)
     }
 }
 
@@ -183,6 +191,10 @@ pub fn palette_light() -> Palette {
         chart_big: ui.Color.srgb(42u8, 41u8, 38u8, 1.0)
         backdrop: ui.Color.srgb(30u8, 29u8, 27u8, 0.38)
         code_bg: ui.Color.srgb(239u8, 237u8, 232u8, 1.0)
+        panel: ui.Color.srgb(247u8, 246u8, 242u8, 1.0)
+        panel_border: ui.Color.srgb(150u8, 148u8, 141u8, 1.0)
+        panel_row: ui.Color.srgb(231u8, 229u8, 223u8, 1.0)
+        panel_row_hover: ui.Color.srgb(236u8, 234u8, 228u8, 1.0)
     }
 }
 

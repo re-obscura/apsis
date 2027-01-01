@@ -72,22 +72,27 @@ pub fn c_chart_dots() -> ui.Color needs { UiPrefs } { active_palette().chart_dot
 pub fn c_chart_big() -> ui.Color needs { UiPrefs } { active_palette().chart_big }
 pub fn c_backdrop() -> ui.Color needs { UiPrefs } { active_palette().backdrop }
 pub fn c_code_bg() -> ui.Color needs { UiPrefs } { active_palette().code_bg }
-// Flat popup / modal surface matching the monochrome app design.
-pub fn st_flat_panel<M>(mut v: ui.View<M>, radius: f32, pad: ui.Insets) -> ui.StyleId needs { UiPrefs } {
+pub fn c_panel() -> ui.Color needs { UiPrefs } { active_palette().panel }
+pub fn c_panel_border() -> ui.Color needs { UiPrefs } { active_palette().panel_border }
+pub fn c_panel_row() -> ui.Color needs { UiPrefs } { active_palette().panel_row }
+pub fn c_panel_row_hover() -> ui.Color needs { UiPrefs } { active_palette().panel_row_hover }
+
+// Flat, square-cornered popup / modal surface: near-black in the dark theme.
+pub fn st_flat_panel<M>(mut v: ui.View<M>, pad: ui.Insets) -> ui.StyleId needs { UiPrefs } {
     v.style(ui.Style {
-        bg: .Some(c_up())
-        border: .Some(c_dialog_border())
+        bg: .Some(c_panel())
+        border: .Some(c_panel_border())
         border_w: 1.0
-        radius: radius
+        radius: 0.0
         pad: pad
     })
 }
 
 pub fn st_menu_row<M>(mut v: ui.View<M>, selected: bool) -> ui.StyleId needs { UiPrefs } {
     v.style(ui.Style {
-        bg: .Some(if selected { c_sel() } else { ui.Color.clear() })
-        hover_bg: .Some(c_sel())
-        radius: 5.0
+        bg: .Some(if selected { c_panel_row() } else { ui.Color.clear() })
+        hover_bg: .Some(c_panel_row_hover())
+        radius: 0.0
     })
 }
 
