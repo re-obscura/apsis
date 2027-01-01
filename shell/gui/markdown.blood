@@ -4,12 +4,14 @@ namespace apsis_shell
 pub struct MdSeg {
     pub text: str = ""
     pub kind: u8 = 0u8
+    pub url: str = ""
 }
 
 struct MdPiece {
     text: str = ""
     kind: u8 = 0u8
     spaced: bool = false
+    url: str = ""
 }
 
 struct MdItem {
@@ -53,13 +55,13 @@ priv fn md_char_len(b: u8) -> u64 {
 }
 
 // ---------- Inline markdown parser ----------
-priv fn md_append(mut segs: Vec<MdSeg>, text: str, kind: u8) {
+priv fn md_append(mut segs: Vec<MdSeg>, text: str, kind: u8, url: str) {
     if text.is_empty() { return }
     let n = segs.len()
-    if n > 0u64 && segs[n - 1u64].kind == kind {
+    if n > 0u64 && segs[n - 1u64].kind == kind && segs[n - 1u64].url == url {
         segs[n - 1u64].text.push(text)
     } else {
-        segs.push(MdSeg { text: text.clone(), kind: kind })
+        segs.push(MdSeg { text: text.clone(), kind: kind, url: url.clone() })
     }
 }
 
@@ -79,6 +81,118 @@ priv fn md_find_close(src: str, from: u64, marker: u8, double: bool) -> u64 {
         i += 1u64
     }
     n
+}
+
+priv fn md_starts_at(src: str, at: u64, lit: str) -> bool {
+    let n = src.len()
+    let m = lit.len()
+    if at + m > n { return false }
+    let i = 0u64
+    while i < m {
+        if src.byte(at + i) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn md_decode_entity_at(src: str, at: u64) -> (str, u64) {
+    if md_starts_at(src, at, "&lt;") { return ("<".clone(), 4u64) }
+    if md_starts_at(src, at, "&gt;") { return (">".clone(), 4u64) }
+    if md_starts_at(src, at, "&amp;") { return ("&".clone(), 5u64) }
+    if md_starts_at(src, at, "&quot;") { return ("\"".clone(), 6u64) }
+    if md_starts_at(src, at, "&#39;") { return ("'".clone(), 5u64) }
+    if md_starts_at(src, at, "&apos;") { return ("'".clone(), 6u64) }
+    if md_starts_at(src, at, "&nbsp;") { return (" ".clone(), 6u64) }
+    if md_starts_at(src, at, "&#x27;") { return ("'".clone(), 6u64) }
+    ("".clone(), 0u64)
+}
+
+priv fn md_decode_entities(src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i = 0u64
+    while i < n {
+        if src.byte(i) == 38u8 {
+            let (dec, adv) = md_decode_entity_at(src, i)
+            if adv > 0u64 {
+                out.push(dec)
+                i += adv
+                continue
+            }
+        }
+        let cl = md_char_len(src.byte(i))
+        let end = if i + cl <= n { i + cl } else { n }
+        out.push(src[i..end].clone())
+        i = end
+    }
+    out
+}
+
+priv fn md_url_len(t: str, at: u64) -> u64 {
+    let n = t.len()
+    let m = if md_starts_at(t, at, "https://") { 8u64 }
+        else if md_starts_at(t, at, "http://") { 7u64 }
+        else if md_starts_at(t, at, "mailto:") { 7u64 }
+        else { 0u64 }
+    if m == 0u64 { return 0u64 }
+    if at > 0u64 {
+        let pb = t.byte(at - 1u64)
+        if (pb >= 48u8 && pb <= 57u8) || (pb >= 65u8 && pb <= 90u8) || (pb >= 97u8 && pb <= 122u8) { return 0u64 }
+    }
+    let mut_j = at
+    while mut_j < n {
+        let b = t.byte(mut_j)
+        if md_is_ws(b) || b == 34u8 || b == 39u8 || b == 96u8 || b == 124u8 || b == 92u8 { break }
+        let cl = md_char_len(b)
+        mut_j += if cl < 1u64 { 1u64 } else { cl }
+    }
+    let mut_end = mut_j
+    while mut_end > at {
+        let b = t.byte(mut_end - 1u64)
+        if b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 || b == 41u8 || b == 93u8 || b == 125u8 || b == 62u8 {
+            mut_end -= 1u64
+        } else {
+            break
+        }
+    }
+    if mut_end <= at + m { return 0u64 }
+    mut_end - at
+}
+
+priv fn md_linkify(segs: Vec<MdSeg>) -> Vec<MdSeg> {
+    let out: Vec<MdSeg> = []
+    for si in 0..segs.len() {
+        let seg = segs[si]
+        if seg.kind == 5u8 || seg.kind == 4u8 {
+            md_append(mut out, seg.text.clone(), seg.kind, seg.url.clone())
+            continue
+        }
+        let t = seg.text
+        let n = t.len()
+        let mut_plain = ""
+        let i = 0u64
+        while i < n {
+            let ul = md_url_len(t, i)
+            if ul > 0u64 {
+                if !mut_plain.is_empty() {
+                    md_append(mut out, mut_plain.clone(), seg.kind, "".clone())
+                    mut_plain = ""
+                }
+                let u = t[i..i + ul].clone()
+                md_append(mut out, u.clone(), 5u8, u)
+                i += ul
+                continue
+            }
+            let cl = md_char_len(t.byte(i))
+            let end = if i + cl <= n { i + cl } else { n }
+            mut_plain.push(t[i..end].clone())
+            i = end
+        }
+        if !mut_plain.is_empty() {
+            md_append(mut out, mut_plain.clone(), seg.kind, "".clone())
+        }
+    }
+    out
 }
 
 priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
@@ -102,13 +216,13 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
         if b == 96u8 {
             let close = md_find_close(src, i + 1u64, 96u8, false)
             if close < n && close > i + 1u64 {
-                if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                 let code = src[i + 1u64..close].clone()
                 if code.len() >= 2u64 && code.byte(0u64) == 32u8 && code.byte(code.len() - 1u64) == 32u8 {
                     let inner = code.trim().clone()
                     if !inner.is_empty() { code = inner }
                 }
-                md_append(mut segs, code, 4u8)
+                md_append(mut segs, code, 4u8, "".clone())
                 i = close + 1u64
                 continue
             }
@@ -130,16 +244,20 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
                     k += 1u64
                 }
                 if rp < n {
-                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                     let label = src[link_at + 1u64..rb].clone()
+                    let target = md_decode_entities(src[rb + 2u64..rp].trim().clone())
                     let inner = md_parse_inline(label)
                     for si in 0..inner.len() {
                         let sg = inner[si]
-                        let lk = if sg.kind == 4u8 { 4u8 } else { 5u8 }
-                        md_append(mut segs, sg.text.clone(), lk)
+                        if sg.kind == 4u8 {
+                            md_append(mut segs, sg.text.clone(), 4u8, "".clone())
+                        } else {
+                            md_append(mut segs, sg.text.clone(), 5u8, target.clone())
+                        }
                     }
                     if inner.len() == 0u64 {
-                        md_append(mut segs, src[rb + 2u64..rp].clone(), 5u8)
+                        md_append(mut segs, target.clone(), 5u8, target.clone())
                     }
                     i = rp + 1u64
                     continue
@@ -150,7 +268,7 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
         if b == 42u8 || b == 95u8 {
             if i + 2u64 < n && src.byte(i + 1u64) == b && src.byte(i + 2u64) == b {
                 if (kind & 3u8) == 3u8 {
-                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                     kind = kind ^ 3u8
                     i += 3u64
                     continue
@@ -160,7 +278,7 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
                 if open3 {
                     let found3 = std.text.find_sub_in(src, i + 3u64, n, if b == 42u8 { "***" } else { "___" })
                     if found3 is .Some(pos3) && pos3 > i + 3u64 {
-                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                         kind = kind ^ 3u8
                         i += 3u64
                         continue
@@ -172,7 +290,7 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
         if b == 42u8 || b == 95u8 {
             if i + 1u64 < n && src.byte(i + 1u64) == b {
                 if (kind & 1u8) != 0u8 {
-                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                     kind = kind ^ 1u8
                     i += 2u64
                     continue
@@ -182,7 +300,7 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
                 if open_ok {
                     let close = md_find_close(src, i + 2u64, b, true)
                     if close > i + 2u64 && close < n {
-                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                         kind = kind ^ 1u8
                         i += 2u64
                         continue
@@ -193,7 +311,7 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
                     let close_ok = true
                     if b == 95u8 && i + 1u64 < n && md_is_word_byte(src.byte(i + 1u64)) { close_ok = false }
                     if close_ok {
-                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                        if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                         kind = kind ^ 2u8
                         i += 1u64
                         continue
@@ -206,7 +324,7 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
                         if close > i + 1u64 && close < n {
                             let after_ok = b == 42u8 || close + 1u64 >= n || !md_is_word_byte(src.byte(close + 1u64))
                             if after_ok {
-                                if !buf.is_empty() { md_append(mut segs, buf.clone(), kind); buf = "" }
+                                if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()); buf = "" }
                                 kind = kind ^ 2u8
                                 i += 1u64
                                 continue
@@ -216,13 +334,21 @@ priv fn md_parse_inline(src: str) -> Vec<MdSeg> {
                 }
             }
         }
+        if b == 38u8 {
+            let (dec, adv) = md_decode_entity_at(src, i)
+            if adv > 0u64 {
+                buf.push(dec)
+                i += adv
+                continue
+            }
+        }
         let cl = md_char_len(b)
         let end = if i + cl <= n { i + cl } else { n }
         buf.push(src[i..end].clone())
         i = end
     }
-    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind) }
-    segs
+    if !buf.is_empty() { md_append(mut segs, buf.clone(), kind, "".clone()) }
+    md_linkify(segs)
 }
 
 // ---------- Inline layout (greedy word wrap with per-run styles) ----------
@@ -259,7 +385,7 @@ priv fn md_pieces(segs: Vec<MdSeg>) -> Vec<MdPiece> {
             } else {
                 let j = i
                 while j < m && !md_is_ws(t.byte(j)) { j += 1u64 }
-                pieces.push(MdPiece { text: t[i..j].clone(), kind: seg.kind, spaced: saw_space })
+                pieces.push(MdPiece { text: t[i..j].clone(), kind: seg.kind, spaced: saw_space, url: seg.url.clone() })
                 saw_space = false
                 i = j
             }
@@ -293,7 +419,7 @@ priv fn md_break_word(
                 cur = []
                 cur_w = 0.0
             }
-            md_append(mut cur, ch, run.kind)
+            md_append(mut cur, ch, run.kind, run.url.clone())
             cur_w += cw
             i = end
         }
@@ -316,7 +442,7 @@ priv fn md_layout(mut v: ui.View<Msg>, segs: Vec<MdSeg>, th: MdTheme, avail: f32
         while pi < pieces.len() {
             let p = pieces[pi]
             if pi > start && p.spaced { break }
-            md_append(mut word, p.text.clone(), p.kind)
+            md_append(mut word, p.text.clone(), p.kind, p.url.clone())
             ww += v.measure_text(p.text, md_font_of(th, p.kind))
             pi += 1u64
         }
@@ -330,20 +456,20 @@ priv fn md_layout(mut v: ui.View<Msg>, segs: Vec<MdSeg>, th: MdTheme, avail: f32
             md_break_word(mut v, mut lines, mut cur, mut cur_w, word, th, width)
         } else if cur.len() == 0u64 {
             for k in 0..word.len() {
-                md_append(mut cur, word[k].text.clone(), word[k].kind)
+                md_append(mut cur, word[k].text.clone(), word[k].kind, word[k].url.clone())
             }
             cur_w = ww
         } else if cur_w + gap + ww <= width {
-            if need_space { md_append(mut cur, " ", 0u8) }
+            if need_space { md_append(mut cur, " ", 0u8, "".clone()) }
             for k in 0..word.len() {
-                md_append(mut cur, word[k].text.clone(), word[k].kind)
+                md_append(mut cur, word[k].text.clone(), word[k].kind, word[k].url.clone())
             }
             cur_w = cur_w + gap + ww
         } else {
             lines.push(move cur)
             cur = []
             for k in 0..word.len() {
-                md_append(mut cur, word[k].text.clone(), word[k].kind)
+                md_append(mut cur, word[k].text.clone(), word[k].kind, word[k].url.clone())
             }
             cur_w = ww
         }
@@ -352,27 +478,102 @@ priv fn md_layout(mut v: ui.View<Msg>, segs: Vec<MdSeg>, th: MdTheme, avail: f32
     lines
 }
 
-priv fn md_paint_lines(mut v: ui.View<Msg>, lines: Vec<Vec<MdSeg>>, th: MdTheme) {
-    for li in 0..lines.len() {
+priv fn md_piece_view(
+    mut v: ui.View<Msg>,
+    key: str,
+    txt: str,
+    st: ui.StyleId,
+    selected: bool,
+    url: str,
+    block: u64,
+    line_no: u64,
+) needs { UiPrefs } {
+    sel_text_piece(mut v, key, txt, st, selected, url, block, line_no)
+}
+
+priv fn md_paint_lines(mut v: ui.View<Msg>, mut sd: SelDraw, lines: Vec<Vec<MdSeg>>, th: MdTheme) needs { UiPrefs } {
+    let block = sd.block
+    let nlines = lines.len()
+    for li in 0..nlines {
         let runs = lines[li]
+        let line_no = sel_take_line(mut sd)
+        let text = ""
+        let starts: Vec<u32> = [0u32]
+        let xs: Vec<f32> = [0.0f32]
+        let x = 0.0f32
+        for ri in 0..runs.len() {
+            let r = runs[ri]
+            let bstart = text.len()
+            text.push(r.text.clone())
+            let f = md_font_of(th, r.kind)
+            let m = r.text.len()
+            let ci = 0u64
+            while ci < m {
+                let cl = md_char_len(r.text.byte(ci))
+                let cend = if ci + cl <= m { ci + cl } else { m }
+                let ch = r.text[ci..cend].clone()
+                x += v.measure_text(ch, f)
+                starts.push((bstart + cend).to_u32())
+                xs.push(x)
+                ci = cend
+            }
+        }
+        let row_id = v.scope_id().child("l${li}")
+        let (has_sel, lo, hi) = sel_range_for(mut sd, block, line_no, text.len())
+        let sep: u8 = if li + 1u64 < nlines { 0u8 } else { 2u8 }
+        sel_push_line(mut sd, row_id, block, line_no, text.clone(), starts, xs, sep)
         v.row("l${li}", ui.Box { w: .Fill, align: .Baseline, gap: 0.0 }) { mut v =>
+            v.on_drag({ ev => sel_drag_reply_plain(ev, block, line_no) })
+            if runs.len() == 0u64 {
+                v.text_box("empty", " ", .Hug, .Hug, md_style_of(th, 0u8))
+            }
+            let byte = 0u32
             for ri in 0..runs.len() {
                 let r = runs[ri]
-                v.text_box("r${ri}", r.text, .Hug, .Hug, md_style_of(th, r.kind))
+                let r_start = byte
+                let r_end = byte + r.text.len().to_u32()
+                byte = r_end
+                let base = md_style_of(th, r.kind)
+                let url = r.url.clone()
+                let rs = r_start.to_u64()
+                let re = r_end.to_u64()
+                let pi = 0u32
+                if has_sel && hi > rs && lo < re {
+                    let c_lo = if lo > rs { lo } else { rs }
+                    let c_hi = if hi < re { hi } else { re }
+                    if c_lo > rs {
+                        let txt = r.text[0u64..(c_lo - rs)].clone()
+                        md_piece_view(mut v, "r${ri}_${pi}", txt, base, false, url.clone(), block, line_no)
+                        pi += 1u32
+                    }
+                    if c_hi > c_lo {
+                        let txt = r.text[(c_lo - rs)..(c_hi - rs)].clone()
+                        md_piece_view(mut v, "r${ri}_${pi}", txt, base, true, url.clone(), block, line_no)
+                        pi += 1u32
+                    }
+                    if c_hi < re {
+                        let txt = r.text[(c_hi - rs)..r.text.len()].clone()
+                        md_piece_view(mut v, "r${ri}_${pi}", txt, base, false, url.clone(), block, line_no)
+                        pi += 1u32
+                    }
+                } else {
+                    let txt = r.text.clone()
+                    md_piece_view(mut v, "r${ri}_${pi}", txt, base, false, url.clone(), block, line_no)
+                }
             }
         }
     }
 }
 
 // Parse + wrap + paint inline content inside the current container.
-fn md_inline_paint(mut v: ui.View<Msg>, src: str, th: MdTheme, avail: f32) {
+fn md_inline_paint(mut v: ui.View<Msg>, mut sd: SelDraw, src: str, th: MdTheme, avail: f32) needs { UiPrefs } {
     let segs = md_parse_inline(src)
     let lines = md_layout(mut v, segs, th, avail)
     if lines.len() == 0u64 {
         v.text("empty", " ", th.normal_st)
         return
     }
-    md_paint_lines(mut v, lines, th)
+    md_paint_lines(mut v, mut sd, lines, th)
 }
 
 // ---------- Themes ----------
@@ -391,7 +592,7 @@ priv fn md_make(
     code_color: ui.Color,
     link_face: u8,
     link_color: ui.Color,
-) -> MdTheme {
+) -> MdTheme needs { UiPrefs } {
     let fn_ = f_sans(size, base_face, lh)
     let fb = f_sans(size, bold_face, lh)
     let fi = f_sans(size, italic_face, lh)
@@ -404,7 +605,7 @@ priv fn md_make(
         italic_st: v.style(ui.Style { color: .Some(color), font: fi })
         bi_st: v.style(ui.Style { color: .Some(bold_color), font: fbi })
         code_st: v.style(ui.Style { color: .Some(code_color), font: fc })
-        link_st: v.style(ui.Style { color: .Some(link_color), font: fl })
+        link_st: v.style(ui.Style { color: .Some(link_color), hover_color: .Some(c_hi()), inherit_hover: true, font: fl })
         normal_f: fn_
         bold_f: fb
         italic_f: fi
@@ -560,11 +761,13 @@ priv fn md_gap(mut v: ui.View<Msg>, key: str, h: f32) {
 }
 
 // ---------- Code block ----------
-priv fn md_code_block(mut v: ui.View<Msg>, key: str, code_lines: Vec<str>, lang: str) needs { UiPrefs } {
+priv fn md_code_block(mut v: ui.View<Msg>, mut sd: SelDraw, key: str, code_lines: Vec<str>, lang: str, a_w: f32) needs { UiPrefs } {
     let box_st = v.style(ui.Style { bg: .Some(c_up()), radius: 8.0 })
-    let tx_st = st_font(mut v, c_text(), f_mono(12.0, F_MONO, 21.85))
-    let cm_st = st_font(mut v, c_dim(), f_mono(12.0, F_MONO, 21.85))
+    let code_f = f_mono(12.0, F_MONO, 21.85)
+    let tx_st = st_font(mut v, c_text(), code_f)
+    let cm_st = st_font(mut v, c_dim(), code_f)
     let lg_st = st_font(mut v, c_dim(), f_mono(10.0, F_MONO, 14.0))
+    let code_avail = if a_w > 56.0 { a_w - 28.0 } else { 40.0 }
     v.col(key, ui.Box {
         w: .Fill
         gap: 0.0
@@ -581,15 +784,14 @@ priv fn md_code_block(mut v: ui.View<Msg>, key: str, code_lines: Vec<str>, lang:
             }
         }
         if code_lines.len() == 0u64 {
-            v.text("cl0", " ", tx_st)
+            sel_plain_line(mut v, mut sd, "cl0", "", code_f, tx_st, code_avail, 1u8)
         }
         for ci in 0..code_lines.len() {
             let raw = code_lines[ci]
-            let line = if raw.is_empty() { " " } else { raw.clone() }
             let trimmed = raw.trim_start()
             let is_comment = trimmed.starts_with("#") || trimmed.starts_with("//")
             let st = if is_comment { cm_st } else { tx_st }
-            v.text("cl${ci}", line, st)
+            sel_plain_line(mut v, mut sd, "cl${ci}", raw.clone(), code_f, st, code_avail, 1u8)
         }
     }
 }
@@ -639,7 +841,7 @@ priv fn md_longest_word_w(s: str, size: f32) -> f32 {
 }
 
 // ---------- Table ----------
-priv fn md_table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, a_w: f32) needs { UiPrefs } {
+priv fn md_table(mut v: ui.View<Msg>, mut sd: SelDraw, key: str, rows: Vec<Vec<str>>, a_w: f32) needs { UiPrefs } {
     if rows.len() == 0u64 { return }
     let ncols = rows[0u64].len()
     for r in 1..rows.len() {
@@ -712,7 +914,7 @@ priv fn md_table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, a_w: f32) n
                         w: .Fixed { pt: cw }
                         pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
                     }) { mut v =>
-                        md_inline_paint(mut v, cell, th, inner_w)
+                        md_inline_paint(mut v, mut sd, cell, th, inner_w)
                     }
                 }
             }
@@ -726,7 +928,7 @@ priv fn md_table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, a_w: f32) n
 }
 
 // ---------- List item ----------
-priv fn md_render_list_item(mut v: ui.View<Msg>, key: str, item: MdItem, th: MdTheme, a_w: f32) needs { UiPrefs } {
+priv fn md_render_list_item(mut v: ui.View<Msg>, mut sd: SelDraw, key: str, item: MdItem, th: MdTheme, a_w: f32) needs { UiPrefs } {
     let pad_l = item.level.to_f32() * 18.0
     let mw = if item.kind == 1u8 { 26.0 } else { 20.0 }
     let content_w = a_w - pad_l - mw
@@ -740,21 +942,21 @@ priv fn md_render_list_item(mut v: ui.View<Msg>, key: str, item: MdItem, th: MdT
     }) { mut v =>
         v.text_box("mk", item.marker, .Fixed { pt: mw }, .Hug, mk_st)
         v.col("c", ui.Box { w: .Fixed { pt: if content_w > 60.0 { content_w } else { 60.0 } } }) { mut v =>
-            md_inline_paint(mut v, item.text, th, content_w)
+            md_inline_paint(mut v, mut sd, item.text, th, content_w)
         }
     }
 }
 
 // ---------- Block renderer ----------
-pub fn md_render(mut v: ui.View<Msg>, src: str, a_w: f32) needs { UiPrefs } {
-    md_render_impl(mut v, src, a_w, false)
+pub fn md_render(mut v: ui.View<Msg>, mut sd: SelDraw, src: str, a_w: f32) needs { UiPrefs } {
+    md_render_impl(mut v, mut sd, src, a_w, false)
 }
 
-pub fn md_render_muted(mut v: ui.View<Msg>, src: str, a_w: f32) needs { UiPrefs } {
-    md_render_impl(mut v, src, a_w, true)
+pub fn md_render_muted(mut v: ui.View<Msg>, mut sd: SelDraw, src: str, a_w: f32) needs { UiPrefs } {
+    md_render_impl(mut v, mut sd, src, a_w, true)
 }
 
-priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) needs { UiPrefs } {
+priv fn md_render_impl(mut v: ui.View<Msg>, mut sd: SelDraw, src: str, a_w: f32, muted: bool) needs { UiPrefs } {
     if src.trim().is_empty() { return }
     let lines = std.text.lines(src)
     let n = lines.len()
@@ -778,7 +980,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -794,7 +996,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -819,7 +1021,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
                 j += 1u64
             }
             if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
-            md_code_block(mut v, "e${ei}", code_lines, lang)
+            md_code_block(mut v, mut sd, "e${ei}", code_lines, lang, a_w)
             ei += 1u64
             has_prev = true
             pending_gap = 13.0
@@ -832,7 +1034,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -846,7 +1048,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             let hth = md_head_theme(mut v, hsize, hlh)
             let htxt = ts[hl..].trim().trim_matches("#").trim().clone()
             v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                md_inline_paint(mut v, htxt, hth, a_w)
+                md_inline_paint(mut v, mut sd, htxt, hth, a_w)
             }
             ei += 1u64
             has_prev = true
@@ -859,7 +1061,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -879,7 +1081,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -897,7 +1099,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
                 j += 1u64
             }
             if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
-            md_table(mut v, "e${ei}", rows, a_w)
+            md_table(mut v, mut sd, "e${ei}", rows, a_w)
             ei += 1u64
             has_prev = true
             pending_gap = 13.0
@@ -909,7 +1111,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -934,7 +1136,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
                     w: .Fill
                     pad: ui.Insets { left: 13.0, top: 0.0, right: 0.0, bottom: 0.0 }
                 }) { mut v =>
-                    md_inline_paint(mut v, qtxt, quote_th, a_w - 15.0)
+                    md_inline_paint(mut v, mut sd, qtxt, quote_th, a_w - 15.0)
                 }
             }
             ei += 1u64
@@ -950,7 +1152,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             if !para.is_empty() {
                 if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
                 v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-                    md_inline_paint(mut v, para, th, a_w)
+                    md_inline_paint(mut v, mut sd, para, th, a_w)
                 }
                 ei += 1u64
                 has_prev = true
@@ -1004,7 +1206,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
             v.col("e${ei}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                 for iti in 0..items.len() {
                     let it = items[iti]
-                    md_render_list_item(mut v, "it${iti}", it, th, a_w)
+                    md_render_list_item(mut v, mut sd, "it${iti}", it, th, a_w)
                 }
             }
             let _ = list_kind
@@ -1022,7 +1224,7 @@ priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) nee
     if !para.is_empty() {
         if has_prev && pending_gap > 0.0 { md_gap(mut v, "g${ei}", pending_gap) }
         v.col("e${ei}", ui.Box { w: .Fill }) { mut v =>
-            md_inline_paint(mut v, para, th, a_w)
+            md_inline_paint(mut v, mut sd, para, th, a_w)
         }
         let _ = clear_st
     }

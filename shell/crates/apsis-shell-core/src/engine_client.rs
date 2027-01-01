@@ -35,6 +35,9 @@ pub struct ChatRequest {
 pub struct StreamCallbacks<'a> {
     pub on_reasoning: &'a mut dyn FnMut(&str),
     pub on_content: &'a mut dyn FnMut(&str),
+    /// Called for every streamed tool-call delta with the slot index and the
+    /// accumulated call (id, name, raw arguments so far).
+    pub on_tool_call: &'a mut dyn FnMut(usize, &ToolCall),
 }
 
 /// Final assembled response and timing metrics from `chat_stream`.
@@ -1221,6 +1224,8 @@ impl StreamAccumulator {
                 }
                 if saw_token {
                     self.mark_first_token();
+                    let call = &self.tool_calls[idx];
+                    (callbacks.on_tool_call)(idx, call);
                 }
             }
         }
@@ -1398,9 +1403,11 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut reasoning = String::new();
         let mut content = String::new();
+        let mut streamed_tools = 0usize;
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |s| reasoning.push_str(s),
             on_content: &mut |s| content.push_str(s),
+            on_tool_call: &mut |_, _| streamed_tools += 1,
         };
         let req = ChatRequest {
             model: "qwen4-35b-a3b".into(),
@@ -1433,6 +1440,7 @@ mod tests {
         // Whitespace-only content cleared when tool_calls are present.
         assert!(resp.message.content.is_none());
         assert_eq!(resp.message.tool_calls.len(), 1);
+        assert!(streamed_tools >= 1);
         assert_eq!(resp.message.tool_calls[0].id, "call_abc");
         assert_eq!(resp.message.tool_calls[0].name, "bash");
         assert_eq!(resp.message.tool_calls[0].arguments, raw_args);
@@ -1478,6 +1486,7 @@ mod tests {
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
+            on_tool_call: &mut |_, _| {},
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -1533,6 +1542,7 @@ mod tests {
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
+            on_tool_call: &mut |_, _| {},
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -1605,6 +1615,7 @@ mod tests {
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
+            on_tool_call: &mut |_, _| {},
         };
         let req = ChatRequest {
             model: "m".into(),

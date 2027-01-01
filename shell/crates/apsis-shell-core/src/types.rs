@@ -728,6 +728,16 @@ pub enum AgentEvent {
     ContentDelta {
         text: String,
     },
+    /// Live progress while the model is still generating a tool call's arguments.
+    /// `arguments_bytes` grows with the raw argument JSON; `path` is extracted
+    /// from the partial arguments when a file target is already readable.
+    ToolCallProgress {
+        index: usize,
+        call_id: String,
+        name: String,
+        path: String,
+        arguments_bytes: usize,
+    },
     ToolCallStarted {
         call: ToolCall,
     },

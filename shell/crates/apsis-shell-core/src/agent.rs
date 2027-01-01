@@ -45,6 +45,93 @@ const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 8 * 1024;
 const APPROVAL_POLL_MS: u64 = 50;
 const GIT_BRANCH_TIMEOUT: Duration = Duration::from_millis(500);
 const LOOP_GUARD_THRESHOLDS: [usize; 3] = [3, 5, 8];
+const TOOL_PROGRESS_INTERVAL: Duration = Duration::from_millis(55);
+
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = raw[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        search_from = pos + needle.len();
+        let rest = &raw[search_from..];
+        let trimmed = rest.trim_start();
+        let Some(after_colon_raw) = trimmed.strip_prefix(':') else {
+            continue;
+        };
+        let after_colon = after_colon_raw.trim_start();
+        let Some(body) = after_colon.strip_prefix('"') else {
+            continue;
+        };
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    Some(other) => out.push(other),
+                    None => break,
+                },
+                other => out.push(other),
+            }
+        }
+        let cleaned = out.trim().to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn extract_patch_path(raw: &str) -> Option<String> {
+    for marker in [
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ] {
+        if let Some(pos) = raw.find(marker) {
+            let tail = &raw[pos + marker.len()..];
+            let mut end = tail.len();
+            for (i, ch) in tail.char_indices() {
+                if ch == '\\' || ch == '"' || ch == '\n' || ch == '\r' {
+                    end = i;
+                    break;
+                }
+            }
+            let path = tail[..end].trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_stream_path(name: &str, raw_args: &str) -> String {
+    if matches!(name, "patch" | "apply_patch") {
+        return extract_patch_path(raw_args).unwrap_or_default();
+    }
+    for key in ["path", "file_path", "target_file", "filename"] {
+        if let Some(v) = extract_json_string_field(raw_args, key) {
+            return v;
+        }
+    }
+    String::new()
+}
 
 const BUILTIN_COMMANDS: &[&str] = &[
     "help",
@@ -359,6 +446,7 @@ impl SubagentRunner for LocalSubagentRunner {
             let mut callbacks = StreamCallbacks {
                 on_reasoning: &mut |_| {},
                 on_content: &mut |_| {},
+                on_tool_call: &mut |_, _| {},
             };
             let resp = client
                 .chat_stream(&req, &cancel, &mut callbacks)
@@ -1196,9 +1284,48 @@ impl AgentSession {
                         text: delta.to_string(),
                     });
                 };
+                let mut tool_progress: HashMap<usize, (Instant, String, String, String, usize)> =
+                    HashMap::new();
+                let mut on_tool_call = |idx: usize, call: &ToolCall| {
+                    if call.name.is_empty() {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let path = extract_stream_path(&call.name, &call.arguments);
+                    let bytes = call.arguments.len();
+                    let should = match tool_progress.get(&idx) {
+                        None => true,
+                        Some((at, last_id, last_name, last_path, last_bytes)) => {
+                            *last_id != call.id
+                                || *last_name != call.name
+                                || (now.duration_since(*at) >= TOOL_PROGRESS_INTERVAL
+                                    && (*last_bytes != bytes || *last_path != path))
+                        }
+                    };
+                    if should {
+                        tool_progress.insert(
+                            idx,
+                            (
+                                now,
+                                call.id.clone(),
+                                call.name.clone(),
+                                path.clone(),
+                                bytes,
+                            ),
+                        );
+                        self.emit(AgentEvent::ToolCallProgress {
+                            index: idx,
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            path,
+                            arguments_bytes: bytes,
+                        });
+                    }
+                };
                 let mut callbacks = StreamCallbacks {
                     on_reasoning: &mut on_reasoning,
                     on_content: &mut on_content,
+                    on_tool_call: &mut on_tool_call,
                 };
                 self.client.chat_stream(&req, &self.cancel, &mut callbacks)
             };
@@ -5106,6 +5233,30 @@ mod tests {
         let events: Vec<AgentEvent> = rx.try_iter().collect();
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ModeUpdated { mode: AgentMode::Build, .. })));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn stream_progress_extracts_file_targets_from_partial_arguments() {
+        assert_eq!(
+            extract_stream_path("write", r#"{"path":"src/cache/prefix.rs","content":"fn main() {}"}"#),
+            "src/cache/prefix.rs"
+        );
+        // A path that is still streaming has no closing quote yet.
+        assert_eq!(extract_stream_path("write", r#"{"path":"src/partial"#), "src/partial");
+        // Other fields may precede the path.
+        assert_eq!(
+            extract_stream_path("edit", r#"{"old_string":"a\nb","path":"crates/lib.rs","new_string":"x"}"#),
+            "crates/lib.rs"
+        );
+        // Patch headers identify the first touched file while the diff streams.
+        assert_eq!(
+            extract_stream_path(
+                "patch",
+                r#"{"diff":"*** Begin Patch\n*** Update File: src/a.rs\n@@\n-old\n+new"}"#
+            ),
+            "src/a.rs"
+        );
+        assert_eq!(extract_stream_path("bash", r#"{"command":"ls"}"#), "");
     }
 
 }

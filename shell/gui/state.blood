@@ -53,6 +53,7 @@ pub struct Block {
     pub open: bool = false
     pub tool: str = ""
     pub call_id: str = ""
+    pub stream_index: i64 = -1i64
     pub approval_id: str = ""
     pub approval_resolved: bool = false
     pub approval_choice: i32 = 0i32
@@ -275,6 +276,7 @@ pub enum BgEvent {
     HistoryOk { session_id: str, turns: Vec<Turn>, todos: Vec<TodoRow>, steps: Vec<StepRow>, context: ContextData, mode: str }
     SseReasoning { text: str }
     SseContent { text: str }
+    SseToolProgress { index: u64, call_id: str, name: str, path: str, arguments_bytes: u64 }
     SseToolStart { call_id: str, name: str, args: str }
     SseToolFinish {
         call_id: str,
@@ -389,6 +391,9 @@ pub enum Msg {
     PickMention(u64)
     PickMentionSelected
     JumpLatest
+    SelDrag(u8, u64, u64, f32, f32, str)
+    CopySel
+    OpenUrl(str)
     ToggleTheme
     ToggleLang
     Noop
@@ -477,6 +482,9 @@ pub struct State {
     pub tick_count: u64 = 0u64
     pub next_id: u64 = 1000u64
     pub history_loaded_for: str = ""
+    pub sel: SelState = SelState {}
+    pub clipboard_pending: str = ""
+    pub url_pending: str = ""
     pub stream_cancel: std.sync.Shared<std.sync.Mutex<bool>>
     pub bg_rx: std.sync.Channel<BgEvent>
     pub bg_tx: std.sync.Sink<BgEvent>

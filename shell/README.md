@@ -111,7 +111,9 @@ GUI build:
 - **Sessions**: per-session draft preservation, `Up/Down/Enter` picker navigation, search,
   rename, fork, delete, resume.
 - **Agent transcript**: streaming Markdown rendering (headings, emphasis, inline and fenced
-  code, tables, lists, blockquotes, links, rules), automatic smooth follow with a
+  code, tables, lists, blockquotes, links, rules), clickable links that open in the browser,
+  drag selection with `Ctrl+C` copy, live progress while file tool arguments stream
+  (`Write`/`Edit`/`Patch` path and size), automatic smooth follow with a
   "Jump to latest" button and pause on manual scroll.
 - **Approvals**: inline card with call details; `y` run, `a` always allow in session, `n`
   reject with optional feedback that is passed back to the model. Denied approvals are

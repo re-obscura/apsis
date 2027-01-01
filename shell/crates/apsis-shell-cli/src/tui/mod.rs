@@ -800,6 +800,7 @@ impl TuiApp {
                     }
                 }
                 AgentEvent::QueueUpdated { .. } => {}
+                AgentEvent::ToolCallProgress { .. } => {}
             }
         }
     }

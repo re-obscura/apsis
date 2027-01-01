@@ -347,6 +347,7 @@ pub fn compact_session_instructed(
         let mut callbacks = StreamCallbacks {
             on_reasoning: &mut |_| {},
             on_content: &mut |_| {},
+            on_tool_call: &mut |_, _| {},
         };
 
         match client.chat_stream(&req, cancel, &mut callbacks) {

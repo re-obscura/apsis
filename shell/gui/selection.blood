@@ -1,0 +1,448 @@
+// Apsis Shell UI — chat text selection, clipboard copy, and link hit-testing helpers.
+namespace apsis_shell
+
+pub const SEL_QUESTION_BASE: u64 = 0x4000000000000000u64
+pub struct SelPos {
+    pub block: u64 = 0u64
+    pub line: u64 = 0u64
+    pub off: u64 = 0u64
+}
+
+pub struct SelLine {
+    pub id: ui.Id = ui.Id.none()
+    pub block: u64 = 0u64
+    pub line: u64 = 0u64
+    pub text: str = ""
+    pub starts: Vec<u32> = []
+    pub xs: Vec<f32> = []
+    pub sep: u8 = 1u8
+    pub rx: f32 = 0.0
+    pub ry: f32 = 0.0
+    pub rw: f32 = 0.0
+    pub rh: f32 = 0.0
+}
+
+pub struct SelState {
+    pub active: bool = false
+    pub dragging: bool = false
+    pub anchor: SelPos = SelPos {}
+    pub focus: SelPos = SelPos {}
+    pub lines: Vec<SelLine> = []
+    pub down_x: f32 = 0.0
+    pub down_y: f32 = 0.0
+    pub moved: bool = false
+    pub pressed_url: str = ""
+}
+
+pub struct SelDraw {
+    pub lines: Vec<SelLine> = []
+    pub block: u64 = 0u64
+    pub next_line: u64 = 0u64
+    pub active: bool = false
+    pub start_block: u64 = 0u64
+    pub start_line: u64 = 0u64
+    pub start_off: u64 = 0u64
+    pub end_block: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub end_off: u64 = 0u64
+    pub seen_start: bool = false
+    pub done: bool = false
+}
+
+pub fn sel_char_len(b: u8) -> u64 {
+    if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+}
+
+pub fn sel_draw_new(s: SelState) -> SelDraw {
+    let d = SelDraw {}
+    d.active = s.active
+    let swap = sel_cmp_less(s, s.focus, s.anchor)
+    let st = if swap { s.focus } else { s.anchor }
+    let en = if swap { s.anchor } else { s.focus }
+    d.start_block = st.block
+    d.start_line = st.line
+    d.start_off = st.off
+    d.end_block = en.block
+    d.end_line = en.line
+    d.end_off = en.off
+    d
+}
+
+pub fn sel_begin_block(mut sd: SelDraw, block: u64) {
+    sd.block = block
+    sd.next_line = 0u64
+}
+
+pub fn sel_take_line(mut sd: SelDraw) -> u64 {
+    let ln = sd.next_line
+    sd.next_line += 1u64
+    ln
+}
+
+pub fn sel_range_for(mut sd: SelDraw, block: u64, line: u64, len: u64) -> (bool, u64, u64) {
+    if !sd.active || sd.done { return (false, 0u64, 0u64) }
+    let is_start = sd.start_block == block && sd.start_line == line
+    if !sd.seen_start && !is_start { return (false, 0u64, 0u64) }
+    let is_end = sd.end_block == block && sd.end_line == line
+    let mut_lo = if is_start { sd.start_off } else { 0u64 }
+    let lo = if mut_lo > len { len } else { mut_lo }
+    if is_end {
+        let raw_hi = sd.end_off
+        let hi = if raw_hi > len { len } else { raw_hi }
+        sd.seen_start = true
+        sd.done = true
+        if hi <= lo { return (false, 0u64, 0u64) }
+        return (true, lo, hi)
+    }
+    sd.seen_start = true
+    if len <= lo { return (false, 0u64, 0u64) }
+    (true, lo, len)
+}
+
+pub fn sel_push_line(
+    mut sd: SelDraw,
+    id: ui.Id,
+    block: u64,
+    line: u64,
+    text: str,
+    starts: Vec<u32>,
+    xs: Vec<f32>,
+    sep: u8,
+) {
+    sd.lines.push(SelLine {
+        id: id
+        block: block
+        line: line
+        text: text.clone()
+        starts: starts.clone()
+        xs: xs.clone()
+        sep: sep
+    })
+}
+
+pub fn sel_highlight_style(mut v: ui.View<Msg>) -> ui.StyleId needs { UiPrefs } {
+    let col = if UiPrefs.light() { ui.Color.srgb(203u8, 199u8, 190u8, 1.0) } else { ui.Color.srgb(56u8, 55u8, 51u8, 1.0) }
+    v.style(ui.Style { bg: .Some(col), hover_bg: .Some(col), pressed_bg: .Some(col) })
+}
+
+pub fn sel_text_piece(
+    mut v: ui.View<Msg>,
+    key: str,
+    txt: str,
+    base_st: ui.StyleId,
+    selected: bool,
+    url: str,
+    block: u64,
+    line_no: u64,
+) needs { UiPrefs } {
+    if txt.is_empty() { return }
+    if selected {
+        let hl = sel_highlight_style(mut v)
+        v.row(key, ui.Box { w: .Hug, h: .Hug, style: hl }) { mut v =>
+            v.text_box("t", txt.clone(), .Hug, .Hug, base_st)
+        }
+        if !url.is_empty() {
+            let u = url.clone()
+            v.on_click(.OpenUrl(url.clone()))
+            v.on_drag({ ev => sel_drag_reply(ev, block, line_no, u.clone()) })
+        }
+    } else {
+        v.text_box(key, txt, .Hug, .Hug, base_st)
+        if !url.is_empty() {
+            let u = url.clone()
+            v.on_click(.OpenUrl(url.clone()))
+            v.on_drag({ ev => sel_drag_reply(ev, block, line_no, u.clone()) })
+        }
+    }
+}
+
+pub fn sel_metrics_plain(mut v: ui.View<Msg>, text: str, font: ui.Font) -> (Vec<u32>, Vec<f32>) {
+    let starts: Vec<u32> = [0u32]
+    let xs: Vec<f32> = [0.0f32]
+    let n = text.len()
+    let i = 0u64
+    let x = 0.0f32
+    while i < n {
+        let cl = sel_char_len(text.byte(i))
+        let end = if i + cl <= n { i + cl } else { n }
+        let ch = text[i..end].clone()
+        x += v.measure_text(ch, font)
+        starts.push(end.to_u32())
+        xs.push(x)
+        i = end
+    }
+    (starts, xs)
+}
+
+pub fn sel_drag_reply(ev: ui.DragEvent, block: u64, line: u64, url: str) -> Option<Msg> {
+    let k: u8 = match ev.kind {
+        ui.DragKind.Start => 0u8
+        ui.DragKind.Move => 1u8
+        ui.DragKind.End => 2u8
+        ui.DragKind.Cancel => 3u8
+    }
+    .Some(.SelDrag(k, block, line, ev.x, ev.y, url.clone()))
+}
+
+pub fn sel_drag_reply_plain(ev: ui.DragEvent, block: u64, line: u64) -> Option<Msg> {
+    sel_drag_reply(ev, block, line, "".clone())
+}
+
+pub fn sel_wrap_chars(mut v: ui.View<Msg>, text: str, font: ui.Font, avail: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let wlimit = if avail > 20.0 { avail } else { 20.0 }
+    if v.measure_text(text.clone(), font) <= wlimit {
+        out.push(text.clone())
+        return out
+    }
+    let n = text.len()
+    let i = 0u64
+    let cur = ""
+    let cur_w = 0.0f32
+    while i < n {
+        let cl = sel_char_len(text.byte(i))
+        let end = if i + cl <= n { i + cl } else { n }
+        let ch = text[i..end].clone()
+        let cw = v.measure_text(ch.clone(), font)
+        if cur.len() > 0u64 && cur_w + cw > wlimit {
+            let last_sp = -1i64
+            for k in 0..cur.len() {
+                if cur.byte(k) == 32u8 { last_sp = k.to_i64() }
+            }
+            if last_sp > 0i64 && last_sp + 1i64 < cur.len().to_i64() && text.byte(i) != 32u8 {
+                let cut = (last_sp + 1i64).to_u64()
+                out.push(cur[0u64..cut].clone())
+                cur = cur[cut..cur.len()].clone()
+                cur_w = v.measure_text(cur.clone(), font)
+            } else {
+                out.push(cur.clone())
+                cur = ""
+                cur_w = 0.0
+            }
+        }
+        cur.push(ch)
+        cur_w += cw
+        i = end
+    }
+    if cur.len() > 0u64 || out.len() == 0u64 { out.push(cur) }
+    out
+}
+
+// Renders a plain selectable line (code line, pre output, notice body), wrapping long lines.
+pub fn sel_plain_line(
+    mut v: ui.View<Msg>,
+    mut sd: SelDraw,
+    key: str,
+    text: str,
+    font: ui.Font,
+    base_st: ui.StyleId,
+    avail: f32,
+    sep: u8,
+) needs { UiPrefs } {
+    let block = sd.block
+    let chunks = sel_wrap_chars(mut v, text.clone(), font, avail)
+    for ci in 0..chunks.len() {
+        let ct = chunks[ci]
+        let rkey = if ci == 0u64 { key.clone() } else { "${key}_w${ci}" }
+        let csep: u8 = if ci + 1u64 < chunks.len() { 3u8 } else { sep }
+        let line_no = sel_take_line(mut sd)
+        let (starts, xs) = sel_metrics_plain(mut v, ct.clone(), font)
+        let row_id = v.scope_id().child(rkey.clone())
+        let (has_sel, lo, hi) = sel_range_for(mut sd, block, line_no, ct.len())
+        sel_push_line(mut sd, row_id, block, line_no, ct.clone(), starts, xs, csep)
+        let rk = rkey.clone()
+        v.row(rk, ui.Box { w: .Fill, align: .Baseline, gap: 0.0 }) { mut v =>
+            v.on_drag({ ev => sel_drag_reply_plain(ev, block, line_no) })
+            if ct.is_empty() {
+                v.text_box("t", " ", .Hug, .Hug, base_st)
+            } else if !has_sel {
+                sel_text_piece(mut v, "t", ct.clone(), base_st, false, "", block, line_no)
+            } else {
+                if lo > 0u64 { sel_text_piece(mut v, "t0", ct[0u64..lo].clone(), base_st, false, "", block, line_no) }
+                if hi > lo { sel_text_piece(mut v, "t1", ct[lo..hi].clone(), base_st, true, "", block, line_no) }
+                if hi < ct.len() { sel_text_piece(mut v, "t2", ct[hi..ct.len()].clone(), base_st, false, "", block, line_no) }
+            }
+        }
+    }
+}
+
+pub fn sel_line_index(s: State, block: u64, line: u64) -> i64 {
+    for i in 0..s.sel.lines.len() {
+        let ln = s.sel.lines[i]
+        if ln.block == block && ln.line == line { return i.to_i64() }
+    }
+    -1i64
+}
+
+pub fn sel_line_offset(line: SelLine, local_x: f32) -> u64 {
+    let n = line.xs.len()
+    if n <= 1u64 { return 0u64 }
+    if local_x <= 0.0 { return 0u64 }
+    let last = n - 1u64
+    if local_x >= line.xs[last] { return line.starts[last].to_u64() }
+    let i = 1u64
+    while i <= last {
+        let mid = (line.xs[i - 1u64] + line.xs[i]) * 0.5
+        if local_x < mid { return line.starts[i - 1u64].to_u64() }
+        i += 1u64
+    }
+    line.starts[last].to_u64()
+}
+
+pub fn sel_pos_in_line(s: State, block: u64, line: u64, x: f32) -> SelPos {
+    let li = sel_line_index(s, block, line)
+    if li < 0i64 {
+        return SelPos { block: block, line: line, off: 0u64 }
+    }
+    let ln = s.sel.lines[li.to_u64()]
+    let off = sel_line_offset(ln, x - ln.rx)
+    SelPos { block: block, line: line, off: off }
+}
+
+pub fn sel_hit_pos(s: State, x: f32, y: f32) -> SelPos {
+    let n = s.sel.lines.len()
+    if n == 0u64 { return SelPos {} }
+    let best = 0u64
+    let best_score = 1.0e30f32
+    for i in 0..n {
+        let ln = s.sel.lines[i]
+        let dy = if y < ln.ry { ln.ry - y } else if y > ln.ry + ln.rh { y - (ln.ry + ln.rh) } else { 0.0 }
+        let dx = if x < ln.rx { ln.rx - x } else if x > ln.rx + ln.rw { x - (ln.rx + ln.rw) } else { 0.0 }
+        let score = dy * 10000.0 + dx
+        if score < best_score {
+            best_score = score
+            best = i
+        }
+    }
+    let ln = s.sel.lines[best]
+    let off = sel_line_offset(ln, x - ln.rx)
+    SelPos { block: ln.block, line: ln.line, off: off }
+}
+
+pub fn sel_line_index_in(sel: SelState, block: u64, line: u64) -> i64 {
+    for i in 0..sel.lines.len() {
+        let ln = sel.lines[i]
+        if ln.block == block && ln.line == line { return i.to_i64() }
+    }
+    -1i64
+}
+
+pub fn sel_cmp_less(sel: SelState, a: SelPos, b: SelPos) -> bool {
+    let same = a.block == b.block && a.line == b.line
+    if same { return a.off < b.off }
+    let ai = sel_line_index_in(sel, a.block, a.line)
+    let bi = sel_line_index_in(sel, b.block, b.line)
+    if ai >= 0i64 && bi >= 0i64 { return ai < bi }
+    a.block < b.block || (a.block == b.block && a.line < b.line)
+}
+
+pub fn sel_drag_update(mut s: State, kind: u8, block: u64, line: u64, x: f32, y: f32, url: str) {
+    if kind == 0u8 {
+        let pos = sel_pos_in_line(s, block, line, x)
+        s.sel.anchor = pos.clone()
+        s.sel.focus = pos
+        s.sel.down_x = x
+        s.sel.down_y = y
+        s.sel.moved = false
+        s.sel.pressed_url = url.clone()
+        s.sel.active = true
+        s.sel.dragging = true
+        return
+    }
+    if kind == 1u8 {
+        if !s.sel.dragging { return }
+        if !s.sel.moved {
+            let dx = x - s.sel.down_x
+            let dy = y - s.sel.down_y
+            let adx = if dx < 0.0 { -dx } else { dx }
+            let ady = if dy < 0.0 { -dy } else { dy }
+            if adx < 3.0 && ady < 3.0 { return }
+            s.sel.moved = true
+        }
+        if s.sel.lines.len() > 0u64 {
+            s.sel.focus = sel_hit_pos(s, x, y)
+        }
+        return
+    }
+    if kind == 2u8 {
+        if !s.sel.dragging { return }
+        if s.sel.moved && s.sel.lines.len() > 0u64 {
+            s.sel.focus = sel_hit_pos(s, x, y)
+        }
+        s.sel.dragging = false
+        if !s.sel.moved {
+            s.sel.active = false
+            if !s.sel.pressed_url.is_empty() {
+                s.url_pending = s.sel.pressed_url.clone()
+            }
+        } else if s.sel.anchor.block == s.sel.focus.block && s.sel.anchor.line == s.sel.focus.line && s.sel.anchor.off == s.sel.focus.off {
+            s.sel.active = false
+        }
+        s.sel.pressed_url = ""
+        return
+    }
+    // Cancel
+    s.sel.dragging = false
+    s.sel.pressed_url = ""
+    if s.sel.anchor.block == s.sel.focus.block && s.sel.anchor.line == s.sel.focus.line && s.sel.anchor.off == s.sel.focus.off {
+        s.sel.active = false
+    }
+}
+
+pub fn sel_clear(mut s: State) {
+    s.sel.active = false
+    s.sel.dragging = false
+    s.sel.pressed_url = ""
+    s.sel.moved = false
+    s.sel.anchor = SelPos {}
+    s.sel.focus = SelPos {}
+}
+
+pub fn sel_copy_text(s: State) -> str {
+    if !s.sel.active { return "" }
+    let swap = sel_cmp_less(s.sel, s.sel.focus, s.sel.anchor)
+    let a = if swap { s.sel.focus } else { s.sel.anchor }
+    let b = if swap { s.sel.anchor } else { s.sel.focus }
+    let si = sel_line_index(s, a.block, a.line)
+    let ei = sel_line_index(s, b.block, b.line)
+    if si < 0i64 || ei < 0i64 { return "" }
+    let i0 = si.to_u64()
+    let i1 = ei.to_u64()
+    if i0 > i1 { return "" }
+    let out = ""
+    for i in i0..i1 + 1u64 {
+        let ln = s.sel.lines[i]
+        let mut_lo = if i == i0 { a.off } else { 0u64 }
+        let mut_hi = if i == i1 { b.off } else { ln.text.len() }
+        if mut_hi > ln.text.len() { mut_hi = ln.text.len() }
+        if mut_lo > mut_hi { mut_lo = mut_hi }
+        let lo = mut_lo
+        while lo > 0u64 && !std.text.is_char_boundary(ln.text, lo) { lo -= 1u64 }
+        let hi = mut_hi
+        while hi > 0u64 && !std.text.is_char_boundary(ln.text, hi) { hi -= 1u64 }
+        if hi > lo { out.push(ln.text[lo..hi].clone()) }
+        if i < i1 {
+            if ln.sep == 0u8 { out.push(" ") }
+            else if ln.sep == 2u8 { out.push("\n\n") }
+            else if ln.sep == 3u8 { () }
+            else { out.push("\n") }
+        }
+    }
+    out
+}
+
+pub fn sel_sync_scene(mut s: State, scene: ui.Scene<Msg>, move lines: Vec<SelLine>) {
+    if !(s.tab is .Agent) {
+        s.sel.lines = []
+        return
+    }
+    for i in 0..lines.len() {
+        if ui.Scene.rect_of(scene, lines[i].id) is .Some(r) {
+            lines[i].rx = r.x
+            lines[i].ry = r.y
+            lines[i].rw = r.w
+            lines[i].rh = r.h
+        }
+    }
+    s.sel.lines = move lines
+}

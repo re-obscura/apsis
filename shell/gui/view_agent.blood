@@ -76,24 +76,33 @@ priv fn t_line(
 }
 
 // Expanded reasoning preview: muted prose aligned with the tree text column.
-priv fn t_reasoning(mut v: ui.View<Msg>, key: str, txt: str, a_w: f32) needs { UiPrefs } {
+priv fn t_reasoning(mut v: ui.View<Msg>, mut sd: SelDraw, key: str, txt: str, a_w: f32) needs { UiPrefs } {
     let w = if a_w > 100.0 { a_w - 40.0 } else { 60.0 }
     v.col(key, ui.Box {
         w: .Fill
         pad: ui.Insets { left: 40.0, top: 3.0, right: 0.0, bottom: 0.0 }
     }) { mut v =>
-        md_render_muted(mut v, txt, w)
+        md_render_muted(mut v, mut sd, txt, w)
     }
 }
 
 // `.t pre`: margin-left 22 inside `.t` (= 4 + 1 + 13 + 22 from `.a`), mb 6, mono 11.5/1.7.
-priv fn t_pre(mut v: ui.View<Msg>, key: str, txt: str) needs { UiPrefs } {
-    let st = st_font(mut v, c_mute(), f_mono(11.5, F_MONO, 21.85))
+priv fn t_pre(mut v: ui.View<Msg>, mut sd: SelDraw, key: str, txt: str, a_w: f32) needs { UiPrefs } {
+    let f = f_mono(11.5, F_MONO, 21.85)
+    let st = st_font(mut v, c_mute(), f)
+    let lines = std.text.lines(txt)
+    let avail = if a_w > 60.0 { a_w - 40.0 } else { 40.0 }
     v.col(key, ui.Box {
         w: .Fill
         pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 0.0 }
     }) { mut v =>
-        v.text("tx", txt, st)
+        if lines.len() == 0u64 {
+            sel_plain_line(mut v, mut sd, "ln0", "", f, st, avail, 2u8)
+        }
+        for li in 0..lines.len() {
+            let sep: u8 = if li + 1u64 < lines.len() { 1u8 } else { 2u8 }
+            sel_plain_line(mut v, mut sd, "ln${li}", lines[li].clone(), f, st, avail, sep)
+        }
     }
 }
 
@@ -113,19 +122,23 @@ priv fn group_head(mut v: ui.View<Msg>, key: str, title: str, meta: str, a_w: f3
     }
 }
 
-priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId, hi_st: ui.StyleId, spinner: u64, a_w: f32) needs { UiPrefs } {
+priv fn block_view(mut v: ui.View<Msg>, mut sd: SelDraw, key: str, b: Block, tree_st: ui.StyleId, hi_st: ui.StyleId, spinner: u64, a_w: f32) needs { UiPrefs } {
+    sel_begin_block(mut sd, b.id)
     match b.kind {
         .Paragraph => {
             v.col(key, ui.Box {
                 w: .Fill
                 pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
             }) { mut v =>
-                md_render(mut v, b.body, a_w)
+                md_render(mut v, mut sd, b.body, a_w)
             }
         }
         .Notice => {
             let col = if b.level == "error" { c_err() } else { c_text() }
-            let st = st_font(mut v, col, f_sans(14.0, F_SANS, 22.652))
+            let nf = f_sans(14.0, F_SANS, 22.652)
+            let st = st_font(mut v, col, nf)
+            let nlines = std.text.lines(b.body)
+            let navail = if b.level == "error" { if a_w > 40.0 { a_w - 14.0 } else { 26.0 } } else { a_w }
             if b.level == "error" {
                 let err_line = v.style(ui.Style { bg: .Some(c_err()) })
                 v.row(key, ui.Box { w: .Fill, align: .Start }) { mut v =>
@@ -134,7 +147,13 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
                         w: .Fill
                         pad: ui.Insets { left: 13.0, top: 0.0, right: 0.0, bottom: 0.0 }
                     }) { mut v =>
-                        v.text("tx", b.body, st)
+                        if nlines.len() == 0u64 {
+                            sel_plain_line(mut v, mut sd, "tx0", b.body.clone(), nf, st, navail, 2u8)
+                        }
+                        for li in 0..nlines.len() {
+                            let sep: u8 = if li + 1u64 < nlines.len() { 1u8 } else { 2u8 }
+                            sel_plain_line(mut v, mut sd, "tx${li}", nlines[li].clone(), nf, st, navail, sep)
+                        }
                     }
                 }
             } else {
@@ -142,7 +161,13 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
                     w: .Fill
                     pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
                 }) { mut v =>
-                    v.text("tx", b.body, st)
+                    if nlines.len() == 0u64 {
+                        sel_plain_line(mut v, mut sd, "tx0", b.body.clone(), nf, st, navail, 2u8)
+                    }
+                    for li in 0..nlines.len() {
+                        let sep: u8 = if li + 1u64 < nlines.len() { 1u8 } else { 2u8 }
+                        sel_plain_line(mut v, mut sd, "tx${li}", nlines[li].clone(), nf, st, navail, sep)
+                    }
                 }
             }
         }
@@ -151,7 +176,7 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
             let glyph: str = if b.status is .Run || b.status is .Err { sg } else if b.open { "▾" } else { "▸" }
             t_line(mut v, key, b, tree_st, glyph, sc, c_hi(), c_mute(), c_dim(), true, true, a_w)
             if b.open && !b.body.is_empty() {
-                t_reasoning(mut v, "pre", b.body, a_w)
+                t_reasoning(mut v, mut sd, "pre", b.body, a_w)
             }
         }
         .Tool => {
@@ -160,7 +185,7 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
             let mcol = if b.status is .Err { c_err() } else { c_dim() }
             t_line(mut v, key, b, tree_st, glyph, gcol, tcol, c_mute(), mcol, false, true, a_w)
             if b.open && !b.body.is_empty() {
-                t_pre(mut v, "pre", preview_str(b.body, 1600u64))
+                t_pre(mut v, mut sd, "pre", preview_str(b.body, 1600u64), a_w)
             }
         }
         .Diff => {
@@ -218,7 +243,7 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
                 })
                 t_line(mut v, key, b, hi_st, "?", c_mute(), c_hi(), c_hi(), c_dim(), false, false, a_w)
                 if !b.body.is_empty() {
-                    t_pre(mut v, "pre", preview_str(b.body, 240u64))
+                    t_pre(mut v, mut sd, "pre", preview_str(b.body, 240u64), a_w)
                 }
                 if b.reject_open {
                     let rfst = v.style(ui.Style {
@@ -428,10 +453,13 @@ priv fn t_gap(mut v: ui.View<Msg>, key: str, h: f32, clear_st: ui.StyleId) {
     }
 }
 
-priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui.StyleId, hi_st: ui.StyleId, spacer_st: ui.StyleId, spinner: u64, col_w: f32) needs { UiPrefs } {
+priv fn turn_view(mut v: ui.View<Msg>, mut sd: SelDraw, ti: u64, t: Turn, last: bool, tree_st: ui.StyleId, hi_st: ui.StyleId, spacer_st: ui.StyleId, spinner: u64, col_w: f32) needs { UiPrefs } {
     let a_w = col_w
-    let q_st = st_font(mut v, c_user(), f_sans(14.0, F_SANS_SEMI, 22.652))
+    let q_font = f_sans(14.0, F_SANS_SEMI, 22.652)
+    let q_st = st_font(mut v, c_user(), q_font)
     let q_cur_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
+    let q_avail = if col_w > 48.0 { col_w - 18.0 } else { 30.0 }
+    sel_begin_block(mut sd, t.id | SEL_QUESTION_BASE)
     v.col("turn${ti}", ui.Box {
         w: .Fill
         pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: if last { 21.0 } else { 0.0 } }
@@ -443,7 +471,14 @@ priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui
                 max_w: col_w - 18.0
                 pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 13.0 }
             }) { mut v =>
-                v.text("q", t.question, q_st)
+                let qlines = std.text.lines(t.question)
+                if qlines.len() == 0u64 {
+                    sel_plain_line(mut v, mut sd, "q0", "", q_font, q_st, q_avail, 2u8)
+                }
+                for li in 0..qlines.len() {
+                    let sep: u8 = if li + 1u64 < qlines.len() { 1u8 } else { 2u8 }
+                    sel_plain_line(mut v, mut sd, "q${li}", qlines[li].clone(), q_font, q_st, q_avail, sep)
+                }
             }
         }
         v.col("a", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
@@ -480,7 +515,7 @@ priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui
                             prev_margin = 0.0
                         }
                     }
-                    block_view(mut v, "b${bi}", b, tree_st, hi_st, spinner, a_w)
+                    block_view(mut v, mut sd, "b${bi}", b, tree_st, hi_st, spinner, a_w)
                     prev_margin = block_margin_bottom(b)
                     prev_prose = cur_prose
                 }
@@ -975,7 +1010,7 @@ priv fn sub_view(s: State, bot_h: f32, side_w: f32, mut v: ui.View<Msg>) needs {
     }
 }
 
-pub fn draw_agent(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+pub fn draw_agent(s: State, vw: f32, vh: f32, mut sd: SelDraw, mut v: ui.View<Msg>) needs { UiPrefs } {
     let left_w = vw * INV_PHI
     let side_w = vw - left_w
     let side_inner = side_w - 1.0
@@ -1003,7 +1038,7 @@ pub fn draw_agent(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPre
                     v.row("col_wrap", ui.Box { w: .Fill, justify: .Center }) { mut v =>
                         v.col("col", ui.Box { w: .Fill, max_w: COL_MAX }) { mut v =>
                             for ti in 0..s.turns.len() {
-                                turn_view(mut v, ti, s.turns[ti], ti == s.turns.len() - 1u64,
+                                turn_view(mut v, mut sd, ti, s.turns[ti], ti == s.turns.len() - 1u64,
                                     tree_st, hi_st, spacer_st, s.spinner, col_w)
                             }
                         }

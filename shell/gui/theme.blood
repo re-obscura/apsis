@@ -226,6 +226,12 @@ pub fn fmt_tok(n: u64) -> str {
     "${fmt_fixed1(n.to_f32() / 1000.0)}k"
 }
 
+pub fn fmt_stream_bytes(n: u64) -> str {
+    if n < 1024u64 { return "${n} B" }
+    if n < 1024u64 * 1024u64 { return "${fmt_fixed1(n.to_f32() / 1024.0)} KB" }
+    "${fmt_fixed1(n.to_f32() / (1024.0 * 1024.0))} MB"
+}
+
 pub fn fmt_ms_or_s(ms: f32) -> str {
     if ms <= 0.0 { return "0 ms" }
     if ms >= 1000.0 { return "${fmt_fixed2(ms / 1000.0)} s" }

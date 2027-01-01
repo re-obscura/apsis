@@ -1571,12 +1571,13 @@ pub fn refresh_turn_marks(mut s: State, scene: ui.Scene<Msg>) {
 }
 
 // ---------- Root draw ----------
-pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
+pub fn draw(s: State, mut v: ui.View<Msg>) -> Vec<SelLine> needs { UiPrefs, std.sys.Env } {
     let vp = v.vp()
     let vw = if vp.w > 200.0 { vp.w } else { WIN_W }
     let vh = if vp.h > 200.0 { vp.h } else { WIN_H }
     let body_h = clamp_f32(vh - HEADER_H, 160.0, 4000.0)
     let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
+    let sd = sel_draw_new(s.sel)
 
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
@@ -1594,6 +1595,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
             v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, .ToggleTheme)
             v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .ToggleLang)
             v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, .ToggleLang)
+            v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { ctrl: true }, .CopySel)
+            v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true }, .CopySel)
             if has_pending_approval(s) && !has_open_reject(s) {
                 v.key(ui.KeyIn.Char { ch: 121u32 }, ui.Mods {}, .ApproveLast(1i32))
                 v.key(ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, .ApproveLast(2i32))
@@ -1611,7 +1614,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
             draw_header(s, vw, mut v)
             v.col("body", ui.Box { w: .Fill, h: .Fixed { pt: body_h }, gap: 0.0 }) { mut v =>
                 match s.tab {
-                    .Agent => draw_agent(s, vw, body_h, mut v)
+                    .Agent => draw_agent(s, vw, body_h, mut sd, mut v)
                     .Monitor => draw_monitor(s, vw, body_h, mut v)
                     .Extensions => draw_extensions(s, vw, body_h, mut v)
                 }
@@ -1635,6 +1638,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
             if s.effort_open { draw_effort_menu(s, vw, vh, mut v) }
         }
     }
+    sd.lines
 }
 
 // ---------- State mutation helpers ----------
@@ -1906,6 +1910,7 @@ priv fn toggle_lang(mut s: State) needs { UiPrefs, std.sys.Env, std.sys.Fs, std.
     UiPrefs.set_en(!UiPrefs.en())
     save_prefs()
     if s.demo {
+        sel_clear(mut s)
         populate_demo_state(mut s)
     } else if !s.streaming {
         spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
@@ -2006,10 +2011,12 @@ priv fn clear_session_view(mut s: State) {
     s.queued = []
     s.streaming = false
     s.history_loaded_for = ""
+    sel_clear(mut s)
 }
 
 priv fn start_new_session(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
     draft_sync(mut s)
+    sel_clear(mut s)
     s.sessions_open = false
     s.rename_id = ""
     s.rename_val = ""
@@ -2027,6 +2034,7 @@ priv fn select_session(mut s: State, id: str) needs { UiPrefs, std.sys.Threads, 
     s.rename_val = ""
     s.delete_id = ""
     if id.is_empty() { return }
+    sel_clear(mut s)
     draft_sync(mut s)
     if s.demo {
         for i in 0..s.sessions.len() {
@@ -2199,6 +2207,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                                 if mut_changed { draft_restore(mut s) }
                                 s.history_loaded_for = session_id
                                 reset_follow(mut s)
+                                sel_clear(mut s)
                                 s.turns = move turns
                                 s.todos = move todos
                                 s.steps = move steps
@@ -2259,21 +2268,84 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         }
                         s.phase = .Thinking
                     }
+                    .SseToolProgress { index, call_id, name, path, arguments_bytes } => {
+                        let ti = ensure_active_turn(mut s)
+                        stop_reasoning_running(mut s, ti)
+                        let found_mut = false
+                        for bi in 0..s.turns[ti].blocks.len() {
+                            let b = s.turns[ti].blocks[bi]
+                            if b.kind is .Tool && ((!call_id.is_empty() && b.call_id == call_id) || (call_id.is_empty() && b.stream_index == index.to_i64())) {
+                                s.turns[ti].blocks[bi].status = .Run
+                                s.turns[ti].blocks[bi].title = tool_label(name.clone())
+                                if !path.is_empty() { s.turns[ti].blocks[bi].detail = path.clone() }
+                                s.turns[ti].blocks[bi].meta = fmt_stream_bytes(arguments_bytes)
+                                s.turns[ti].blocks[bi].tool = name.clone()
+                                if !call_id.is_empty() { s.turns[ti].blocks[bi].call_id = call_id.clone() }
+                                found_mut = true
+                                break
+                            }
+                        }
+                        if !found_mut {
+                            let bid = next_id(mut s)
+                            s.turns[ti].blocks.push(Block {
+                                id: bid
+                                kind: .Tool
+                                status: .Run
+                                title: tool_label(name.clone())
+                                detail: path.clone()
+                                meta: fmt_stream_bytes(arguments_bytes)
+                                tool: name.clone()
+                                call_id: call_id.clone()
+                                stream_index: index.to_i64()
+                            })
+                        }
+                        s.phase = .Tool
+                    }
                     .SseToolStart { call_id, name, args } => {
                         let ti = ensure_active_turn(mut s)
                         stop_reasoning_running(mut s, ti)
-                        let bid = next_id(mut s)
                         let detail = tool_args_preview(name, args)
-                        s.turns[ti].blocks.push(Block {
-                            id: bid
-                            kind: .Tool
-                            status: .Run
-                            title: tool_label(name)
-                            detail: detail
-                            meta: ""
-                            tool: name
-                            call_id: call_id
-                        })
+                        let found_mut = false
+                        for bi in 0..s.turns[ti].blocks.len() {
+                            let b = s.turns[ti].blocks[bi]
+                            if b.kind is .Tool && !b.call_id.is_empty() && b.call_id == call_id {
+                                s.turns[ti].blocks[bi].status = .Run
+                                s.turns[ti].blocks[bi].title = tool_label(name.clone())
+                                if !detail.is_empty() { s.turns[ti].blocks[bi].detail = detail.clone() }
+                                s.turns[ti].blocks[bi].tool = name.clone()
+                                s.turns[ti].blocks[bi].meta = ""
+                                found_mut = true
+                                break
+                            }
+                        }
+                        if !found_mut {
+                            for bi in 0..s.turns[ti].blocks.len() {
+                                let b = s.turns[ti].blocks[bi]
+                                if b.kind is .Tool && b.call_id.is_empty() && b.status is .Run && b.stream_index >= 0i64 && b.tool == name {
+                                    s.turns[ti].blocks[bi].status = .Run
+                                    s.turns[ti].blocks[bi].title = tool_label(name.clone())
+                                    if !detail.is_empty() { s.turns[ti].blocks[bi].detail = detail.clone() }
+                                    s.turns[ti].blocks[bi].tool = name.clone()
+                                    s.turns[ti].blocks[bi].call_id = call_id.clone()
+                                    s.turns[ti].blocks[bi].meta = ""
+                                    found_mut = true
+                                    break
+                                }
+                            }
+                        }
+                        if !found_mut {
+                            let bid = next_id(mut s)
+                            s.turns[ti].blocks.push(Block {
+                                id: bid
+                                kind: .Tool
+                                status: .Run
+                                title: tool_label(name.clone())
+                                detail: detail
+                                meta: ""
+                                tool: name.clone()
+                                call_id: call_id.clone()
+                            })
+                        }
                         s.phase = .Tool
                     }
                     .SseToolFinish { call_id, name, output, is_error, cancelled, duration_ms, exit_code, tokens, added, removed, diff_file, diffs } => {
@@ -2288,7 +2360,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                                     s.turns[ti].blocks[bi].tokens = tokens
                                     if is_diff {
                                         s.turns[ti].blocks[bi].kind = .Diff
-                                        s.turns[ti].blocks[bi].title = loc("Правка", "Edit")
+                                        s.turns[ti].blocks[bi].title = tool_label(name.clone())
                                         s.turns[ti].blocks[bi].detail = if diff_file.is_empty() { preview_str(output, 60u64) } else { diff_file.clone() }
                                         s.turns[ti].blocks[bi].meta = "+${added} −${removed}"
                                         s.turns[ti].blocks[bi].diff_lines = diffs.clone()
@@ -2645,7 +2717,7 @@ priv fn history_next(mut s: State) {
     s.slash_dismissed = true
 }
 
-pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { UiPrefs, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Net } {
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { UiPrefs, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Net, std.sys.Process } {
     match move msg {
         .SelectTab(t) => {
             s.tab = t
@@ -3118,6 +3190,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .ToggleReasoning(id) => {
+            sel_clear(mut s)
             for ti in 0..s.turns.len() {
                 for bi in 0..s.turns[ti].blocks.len() {
                     if s.turns[ti].blocks[bi].id == id {
@@ -3458,6 +3531,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             } else {
                 let items = slash_visible(s)
                 if items.len() > 0u64 && !s.draft.is_empty() { s.slash_dismissed = true }
+                else if s.sel.active { sel_clear(mut s) }
             }
         }
         .PollTick => {
@@ -3512,6 +3586,21 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.follow_target = s.log_off
             s.follow_seen = s.log_off
         }
+        .SelDrag(kind, block, line, x, y, url) => {
+            sel_drag_update(mut s, kind, block, line, x, y, url)
+            if !s.url_pending.is_empty() {
+                let open_u = s.url_pending.clone()
+                s.url_pending = ""
+                spawn_open_url(open_u, mut s.bg_threads)
+            }
+        }
+        .CopySel => {
+            let copied = sel_copy_text(s)
+            if !copied.is_empty() { s.clipboard_pending = copied }
+        }
+        .OpenUrl(url) => {
+            spawn_open_url(url, mut s.bg_threads)
+        }
         .ToggleTheme => {
             toggle_theme()
         }
@@ -3530,7 +3619,7 @@ pub fn bootstrap_poll_tick(mut scene: ui.Scene<Msg>, s: State) needs { UiPrefs, 
     ui.dispatch_enqueue(mut scene, move sink)
     let p = drv.after_on(mut scene)
     if p is .Draw {
-        draw(s, mut scene.draft)
+        let _ = draw(s, mut scene.draft)
         let _ = drv.after_draw(mut scene)
     }
 }
@@ -3582,16 +3671,22 @@ pub fn main() -> u8 {
                 .Draw => {
                     tick_autoscroll(mut s, mut scene)
                     refresh_turn_marks(mut s, scene)
-                    draw(s, mut scene.draft)
+                    let sel_lines = draw(s, mut scene.draft)
                     let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
                     drv = move next_d
                     pump_cur = move next_p
+                    sel_sync_scene(mut s, scene, move sel_lines)
                     tick_autoscroll(mut s, mut scene)
                 }
                 .On { msg } => {
                     let sink = ui.dispatch_prepare(mut scene)
                     let sink2 = on(mut s, move msg, move sink)
                     ui.dispatch_enqueue(mut scene, move sink2)
+                    if !s.clipboard_pending.is_empty() {
+                        let clip_txt = s.clipboard_pending.clone()
+                        let _ = sh.clipboard_write(clip_txt)
+                        s.clipboard_pending = ""
+                    }
                     pump_cur = drv.after_on(mut scene)
                     let now_light = UiPrefs.light()
                     if now_light != last_light {

@@ -70,7 +70,9 @@ pub fn tool_label_for(name: str, en: bool) -> str {
         "search" | "glob" | "grep" | "find" | "list_files" => pick(en, "Поиск", "Search")
         "bash" | "shell" | "job" | "exec" | "command" | "run" => "Shell"
         "run_code" | "code" | "ptc" => pick(en, "Код", "Code")
-        "edit" | "edit_file" | "patch" | "apply_patch" | "write" | "write_file" => pick(en, "Правка", "Edit")
+        "write" | "write_file" => pick(en, "Запись", "Write")
+        "edit" | "edit_file" => pick(en, "Правка", "Edit")
+        "patch" | "apply_patch" => pick(en, "Патч", "Patch")
         "agent" | "subagent" | "task" | "spawn" | "fork" | "delegate" => pick(en, "Агент", "Agent")
         "mcp" => "MCP"
         "skill" => pick(en, "Скилл", "Skill")
@@ -647,6 +649,16 @@ pub fn parse_agent_sse_line(line: str, tx: view std.sync.Sink<BgEvent>) -> bool 
             let txt = cur.str_or("text", "") catch { _ => "" }
             if !txt.is_empty() { let _ = tx.send(.SseContent { text: txt }) }
         }
+        "tool_call_progress" => {
+            let idx = cur.u64_or("index", 0u64) catch { _ => 0u64 }
+            let cid = cur.str_or("call_id", "") catch { _ => "" }
+            let nm = cur.str_or("name", "") catch { _ => "" }
+            let path = cur.str_or("path", "") catch { _ => "" }
+            let bytes = cur.u64_or("arguments_bytes", 0u64) catch { _ => 0u64 }
+            if !nm.is_empty() {
+                let _ = tx.send(.SseToolProgress { index: idx, call_id: cid, name: nm, path: path, arguments_bytes: bytes })
+            }
+        }
         "tool_call_started" => {
             if (cur.opt_field("call") catch { _ => .None }) is .Some(call) {
                 let cid = call.str_or("id", "") catch { _ => "" }
@@ -897,6 +909,28 @@ priv fn get_worker(move arg: GetArg) needs { std.sys.Net } {
         }
     }
     arg.tx.release()
+}
+
+priv struct OpenUrlArg { pub url: str }
+
+priv fn open_url_worker(move arg: OpenUrlArg) needs { std.sys.Process } {
+    let url = arg.url.trim().clone()
+    if url.is_empty() { return }
+    let lower_ok = url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")
+    if !lower_ok { return }
+    let cmd: std.sys.Command = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, url)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+}
+
+pub fn spawn_open_url(url: str, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Threads, std.sys.Process } {
+    let arg = OpenUrlArg { url: url.clone() }
+    match std.sys.Thread.spawn(move arg, open_url_worker) {
+        .Ok(th) => threads.push_linear(move th)
+        .Err(_) => ()
+    }
 }
 
 pub fn spawn_get(port: u16, path: str, kind: u8, tx: std.sync.Sink<BgEvent>, mut threads: Vec<std.sys.Thread<()>>) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
