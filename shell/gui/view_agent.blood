@@ -430,16 +430,21 @@ priv fn t_gap(mut v: ui.View<Msg>, key: str, h: f32, clear_st: ui.StyleId) {
 
 priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui.StyleId, hi_st: ui.StyleId, spacer_st: ui.StyleId, spinner: u64, col_w: f32) needs { UiPrefs } {
     let a_w = col_w
-    let q_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS_SEMI, 22.652))
+    let q_st = st_font(mut v, c_hi(), f_sans_align(14.0, F_SANS_SEMI, 22.652, .Right))
+    let q_cur_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
     v.col("turn${ti}", ui.Box {
         w: .Fill
         pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: if last { 21.0 } else { 0.0 } }
     }) { mut v =>
-        v.col("qc", ui.Box {
-            w: .Fill
-            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 13.0 }
-        }) { mut v =>
-            v.text("q", t.question, q_st)
+        v.row("qrow", ui.Box { w: .Fill, align: .Start, justify: .End, gap: 8.0 }) { mut v =>
+            v.text("cur", "›", q_cur_st)
+            v.col("qc", ui.Box {
+                w: .Hug
+                max_w: col_w - 18.0
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 13.0 }
+            }) { mut v =>
+                v.text("q", t.question, q_st)
+            }
         }
         v.col("a", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                 let cur_group: u64 = 0u64
