@@ -197,6 +197,12 @@ pub struct SessionItem {
     pub title: str = ""
     pub model: str = "qwen4-35b-a3b"
     pub turns: u64 = 0u64
+    pub cwd: str = ""
+}
+
+pub struct DirEntryRow {
+    pub name: str = ""
+    pub path: str = ""
 }
 
 pub struct McpServerRow {
@@ -253,6 +259,7 @@ pub struct TelemetryState {
     pub phase: str = "idle"
     pub queue_len: u64 = 0u64
     pub active_session_id: str = ""
+    pub cwd: str = ""
     pub context: ContextData = ContextData {}
     pub todos: Vec<TodoRow> = []
     pub subagents: Vec<SubagentRow> = []
@@ -293,7 +300,7 @@ pub enum BgEvent {
     SseDone { error: str, cancelled: bool }
     ActionDone { kind: u8, msg: str }
     ActionErr { kind: u8, msg: str }
-    SessionCreated { id: str, title: str }
+    SessionCreated { id: str, title: str, cwd: str }
     CommandsOk { commands: Vec<CommandRow> }
     SseQuestion { request_id: str, question: str, header: str, options: Vec<QuestionOption>, multi: bool }
     SseQuestionResolved { request_id: str, cancelled: bool }
@@ -359,6 +366,12 @@ pub enum Msg {
     CloseSessions
     NewSession
     SetSessionsQuery(str)
+    ToggleDirPicker
+    CloseDirPicker
+    SetDirInput(str)
+    SubmitDirInput
+    OpenDir(str)
+    ConfirmDir
     OpenDiff
     SetDiffSource(u8)
     ToggleDiffReviewed(u64)
@@ -430,6 +443,14 @@ pub struct State {
     pub history_draft: str = ""
     pub sessions_open: bool = false
     pub effort_open: bool = false
+    pub cwd: str = ""
+    pub dir_open: bool = false
+    pub dir_input: str = ""
+    pub dir_path: str = ""
+    pub dir_parent: str = ""
+    pub dir_entries: Vec<DirEntryRow> = []
+    pub dir_error: str = ""
+    pub dir_change_pending: bool = false
     pub sessions_query: str = ""
     pub rename_id: str = ""
     pub rename_val: str = ""
@@ -639,8 +660,9 @@ pub fn populate_demo_state(mut s: State) needs { UiPrefs } {
     s.demo = true
     s.session_title = loc("Знакомство", "Getting started")
     s.active_session_id = "sess_demo"
+    s.cwd = "~/apsis"
     s.sessions = [
-        SessionItem { id: "sess_demo", title: loc("Знакомство", "Getting started"), model: "qwen4-35b-a3b", turns: 1u64 },
+        SessionItem { id: "sess_demo", title: loc("Знакомство", "Getting started"), model: "qwen4-35b-a3b", turns: 1u64, cwd: "~/apsis" },
     ]
 
     s.context = ContextData {

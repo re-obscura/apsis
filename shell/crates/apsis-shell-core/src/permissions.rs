@@ -553,6 +553,11 @@ impl PermissionGuard {
         &self.workspace
     }
 
+    /// Rebinds workspace-bound checks (path boundary, relative rule subjects) to `workspace`.
+    pub fn set_workspace(&mut self, workspace: &Path) {
+        self.workspace = normalize_path(workspace);
+    }
+
     /// Evaluates configured rules with `deny > ask > allow` precedence.
     fn evaluate_rules(&self, tool: &str, args: &Value) -> Option<Decision> {
         let mut matched_allow: Option<&PermissionRule> = None;

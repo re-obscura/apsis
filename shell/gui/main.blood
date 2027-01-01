@@ -235,6 +235,135 @@ priv fn gui_port() -> u16 needs { std.sys.Env } {
     std.num.parse_u16(raw) catch { _ => DEFAULT_PORT }
 }
 
+// ---------- Working-directory helpers ----------
+priv fn home_dir() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("HOME") ?? "").trim().clone()
+}
+
+priv fn expand_home_path(raw: str) -> str needs { std.sys.Env } {
+    let t = raw.trim().clone()
+    if t == "~" { return home_dir() }
+    if t.starts_with("~/") {
+        let home = home_dir()
+        if !home.is_empty() {
+            return "${home}/${t[2u64..t.len()]}"
+        }
+    }
+    t
+}
+
+priv fn pretty_cwd(path: str) -> str needs { std.sys.Env } {
+    let t = path.trim().clone()
+    if t.is_empty() { return "" }
+    let home = home_dir()
+    if !home.is_empty() {
+        if t == home { return "~" }
+        let pref = "${home}/"
+        if t.starts_with(pref) {
+            return "~${t[home.len()..t.len()]}"
+        }
+    }
+    t
+}
+
+priv fn resolve_dir_path(raw: str, base: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let t = expand_home_path(raw)
+    if t.is_empty() { return "" }
+    let joined = if std.path.is_abs(t.clone()) {
+        t.clone()
+    } else if base.is_empty() {
+        t.clone()
+    } else {
+        std.path.join(base, t)
+    }
+    let resolved = std.path.resolve(joined) catch { _ => "" }
+    if resolved.is_empty() { return "" }
+    let is_dir: bool = try {
+        std.sys.Fs.stat(resolved.clone())?.kind is std.sys.FileKind.Dir
+    } catch { _ => false }
+    if !is_dir { return "" }
+    resolved
+}
+
+priv fn browse_dir(mut s: State, raw: str) needs { UiPrefs, std.sys.Env, std.sys.Fs } {
+    let base = if s.dir_path.is_empty() { home_dir() } else { s.dir_path.clone() }
+    let resolved = resolve_dir_path(raw, base)
+    if resolved.is_empty() {
+        s.dir_error = loc("Папка не найдена: ${raw.trim()}", "Folder not found: ${raw.trim()}")
+        return
+    }
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(resolved.clone())?) } catch { _ => .None }
+    let .Some(entries_raw) = listed else {
+        s.dir_error = loc("Нет доступа к папке: ${resolved}", "Cannot open folder: ${resolved}")
+        return
+    }
+    let dirs: Vec<DirEntryRow> = []
+    for i in 0..entries_raw.len() {
+        let de = entries_raw[i]
+        if de.kind is std.sys.FileKind.Dir && !de.name.starts_with(".") {
+            dirs.push(DirEntryRow {
+                name: de.name.clone()
+                path: std.path.join(resolved.clone(), de.name.clone())
+            })
+        }
+    }
+    let parent_raw = std.path.parent(resolved.clone()) catch { _ => "" }
+    let parent = if parent_raw == resolved { "" } else { parent_raw }
+    s.dir_path = resolved.clone()
+    s.dir_input = resolved.clone()
+    s.dir_parent = parent
+    s.dir_entries = move dirs
+    s.dir_error = ""
+}
+
+priv fn confirm_dir_ui(mut s: State) needs { UiPrefs, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Net } {
+    if s.dir_change_pending { return }
+    let raw = s.dir_input.trim().clone()
+    if raw.is_empty() {
+        s.dir_error = loc("Укажите путь к папке", "Enter a folder path")
+        return
+    }
+    let base = if s.dir_path.is_empty() { home_dir() } else { s.dir_path.clone() }
+    let resolved = resolve_dir_path(raw, base)
+    if resolved.is_empty() {
+        s.dir_error = loc("Папка не найдена или недоступна", "Folder not found or not accessible")
+        return
+    }
+    s.dir_error = ""
+    if resolved == s.cwd {
+        s.dir_open = false
+        s.dir_path = resolved.clone()
+        s.dir_input = resolved
+        return
+    }
+    if s.demo {
+        s.cwd = resolved.clone()
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].id == s.active_session_id {
+                s.sessions[i].cwd = resolved.clone()
+            }
+        }
+        s.dir_open = false
+        s.dir_path = resolved.clone()
+        s.dir_input = resolved
+        return
+    }
+    s.dir_change_pending = true
+    let sid = if s.active_session_id.is_empty() { "active".clone() } else { s.active_session_id.clone() }
+    let body = "{\"cwd\":\"${json_escape(resolved.clone())}\"}"
+    spawn_post(s.port, "/api/sessions/${sid}/cwd", body, 30u8, s.bg_tx, mut s.bg_threads)
+}
+
+priv fn refresh_workspace_views(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
+    if s.demo { return }
+    spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/sessions", 1u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/mcp", 2u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/skills", 3u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/commands", 5u8, s.bg_tx, mut s.bg_threads)
+    spawn_get(s.port, "/api/files", 24u8, s.bg_tx, mut s.bg_threads)
+}
+
 // ---------- Header ----------
 priv fn nav_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, target: Tab) needs { UiPrefs } {
     v.stack(key, ui.Box { w: .Hug, h: .Fill }) { mut v =>
@@ -257,7 +386,7 @@ priv fn nav_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, target:
     v.on_click(.SelectTab(target))
 }
 
-priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
+priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
     let left_w = vw * INV_PHI
     let right_w = vw - left_w
     v.col("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, gap: 0.0 }) { mut v =>
@@ -284,20 +413,51 @@ priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
                 justify: .SpaceBetween
                 pad: ui.Insets { left: 34.0, top: 0.0, right: 34.0, bottom: 0.0 }
             }) { mut v =>
-                v.row("open", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 13.0 }) { mut v =>
-                    let ot = v.style(ui.Style {
-                        color: .Some(c_hi())
-                        font: f_sans(14.0, F_SANS, 22.652)
-                    })
+                let header_inner = right_w - 1.0 - 68.0
+                v.col("open", ui.Box { w: .Hug, h: .Fill, justify: .Center, gap: 1.0 }) { mut v =>
+                    let title_f = f_sans(14.0, F_SANS, 22.652)
+                    let ot = v.style(ui.Style { color: .Some(c_hi()), font: title_f })
                     let kt = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(11.0, F_MONO, 0.0) })
-                    v.row("ttl", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                        v.on_click(.ToggleSessions)
-                        v.text("t", s.session_title, ot)
-                        v.text("c", "⌄", ot)
+                    let title_max = if header_inner - 56.0 > 80.0 { header_inner - 56.0 } else { 80.0 }
+                    let title_txt = ellipsize(mut v, s.session_title, title_f, title_max)
+                    v.row("top", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 13.0 }) { mut v =>
+                        v.row("ttl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            v.on_click(.ToggleSessions)
+                            v.text("t", title_txt, ot)
+                            v.text("c", "⌄", ot)
+                        }
+                        v.row("kb", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                            v.on_click(.OpenPalette)
+                            v.text("k", "Ctrl K", kt)
+                        }
                     }
-                    v.row("kb", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-                        v.on_click(.OpenPalette)
-                        v.text("k", "Ctrl K", kt)
+                    let dir_raw = if s.cwd.is_empty() { loc("выбрать папку", "choose folder") } else { pretty_cwd(s.cwd) }
+                    let dir_font = f_mono(11.0, F_MONO, 14.0)
+                    let dir_max = if header_inner - 50.0 > 80.0 { header_inner - 50.0 } else { 80.0 }
+                    let dir_txt = ellipsize(mut v, dir_raw, dir_font, dir_max)
+                    let dl_st = v.style(ui.Style {
+                        color: .Some(c_dim())
+                        hover_color: .Some(c_hi())
+                        inherit_hover: true
+                        font: f_mono(10.0, F_MONO, 14.0)
+                    })
+                    let dp_st = v.style(ui.Style {
+                        color: .Some(c_mute())
+                        hover_color: .Some(c_hi())
+                        inherit_hover: true
+                        font: dir_font
+                    })
+                    let dc_st = v.style(ui.Style {
+                        color: .Some(c_dim())
+                        hover_color: .Some(c_hi())
+                        inherit_hover: true
+                        font: f_mono(10.0, F_MONO, 14.0)
+                    })
+                    v.row("cwdbtn", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(.ToggleDirPicker)
+                        v.text("dl", "DIR", dl_st)
+                        v.text("dp", dir_txt, dp_st)
+                        v.text("dc", "⌄", dc_st)
                     }
                 }
             }
@@ -818,6 +978,202 @@ priv fn draw_sessions_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) need
     }
 }
 
+// ---------- Working-directory picker ----------
+priv fn dir_link(mut v: ui.View<Msg>, key: str, label: str, target: str) needs { UiPrefs } {
+    let st = v.style(ui.Style {
+        color: .Some(c_dim())
+        hover_color: .Some(c_hi())
+        inherit_hover: true
+        font: f_sans(12.0, F_SANS, 18.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        v.on_click(.OpenDir(target.clone()))
+        v.text("t", label, st)
+    }
+}
+
+priv fn draw_dir_picker(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
+    if !s.dir_open { return }
+    let left_w = vw * INV_PHI
+    let avail = vw - (left_w + 1.0) - 68.0
+    let menu_w = if avail < 420.0 { 420.0 } else { avail }
+    let desired = left_w + 1.0 + 34.0
+    let max_left = if vw - 34.0 - menu_w > 0.0 { vw - 34.0 - menu_w } else { 0.0 }
+    let menu_left = if desired > max_left { max_left } else { desired }
+    let top_pad = HEADER_H + 4.0
+    let inner_w = menu_w - 24.0
+    let n_parent = if s.dir_parent.is_empty() { 0u64 } else { 1u64 }
+    let total_rows = n_parent + s.dir_entries.len()
+    let max_rows = 8u64
+    let shown = if total_rows > max_rows { max_rows } else { total_rows }
+    let list_h = if shown > 0u64 { shown.to_f32() * 30.0 } else { 34.0 }
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let menu_st = st_flat_panel(mut v, ui.Insets.all(5.0))
+    let sep_st = v.style(ui.Style { bg: .Some(c_line()) })
+    let title_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 20.0))
+    let hint_st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    let lbl_st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(c_panel_row_hover())
+        radius: 0.0
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+    })
+    let entry_st = v.style(ui.Style {
+        color: .Some(c_text())
+        hover_color: .Some(c_hi())
+        inherit_hover: true
+        font: f_sans(12.5, F_SANS, 18.0)
+    })
+    let up_st = v.style(ui.Style {
+        color: .Some(c_mute())
+        hover_color: .Some(c_hi())
+        inherit_hover: true
+        font: f_mono(12.0, F_MONO, 18.0)
+    })
+
+    v.stack("diroverlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.rect("bd", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(.CloseDirPicker)
+        v.col("dwrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets { left: menu_left, top: top_pad, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.col("dmenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, style: menu_st, gap: 0.0 }) { mut v =>
+                v.row("hd", ui.Box {
+                    w: .Fill
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 8.0
+                    pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 5.0 }
+                }) { mut v =>
+                    v.text("t", loc("Рабочая директория", "Working directory"), title_st)
+                    v.text("h", "Esc", hint_st)
+                }
+                let fst = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(ui.Color.clear())
+                    pressed_bg: .Some(ui.Color.clear())
+                    pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 }
+                    color: .Some(c_text())
+                    caret_ink: .Some(c_hi())
+                    font: f_mono(12.0, F_MONO, 18.0)
+                })
+                v.col("dinput", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    v.field("dirpath", loc("Путь к папке…", "Folder path…"), s.dir_input, ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 22.0 }
+                        style: fst
+                    }, { move txt => .SetDirInput(move txt) })
+                    v.on_key(.Enter, ui.Mods {}, .SubmitDirInput)
+                }
+                v.rect("dsep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                if !s.dir_error.is_empty() {
+                    let err_st = st_font(mut v, c_err(), f_mono(11.0, F_MONO, 16.0))
+                    v.col("derr", ui.Box {
+                        w: .Fill
+                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 2.0 }
+                    }) { mut v =>
+                        v.text("t", s.dir_error, err_st)
+                    }
+                }
+                v.row("dquick", ui.Box {
+                    w: .Fill
+                    align: .Center
+                    gap: 18.0
+                    pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 7.0 }
+                }) { mut v =>
+                    dir_link(mut v, "home", loc("Домой", "Home"), home_dir())
+                    dir_link(mut v, "root", "/", "/".clone())
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    if !s.dir_parent.is_empty() {
+                        dir_link(mut v, "up", loc("Вверх", "Up"), s.dir_parent.clone())
+                    }
+                }
+                v.rect("dsep2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                v.row("dsubhd", ui.Box {
+                    w: .Fill
+                    align: .Center
+                    justify: .SpaceBetween
+                    pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 4.0 }
+                }) { mut v =>
+                    v.text("t", loc("Подпапки", "Subdirectories"), lbl_st)
+                }
+                if total_rows == 0u64 {
+                    let empty_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 16.0))
+                    v.col("dempty", ui.Box {
+                        w: .Fill
+                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 12.0 }
+                    }) { mut v =>
+                        v.text("t", loc("Подпапок нет", "No subdirectories"), empty_st)
+                    }
+                } else {
+                    v.scroll("dlist", ui.Box { w: .Fill, h: .Fixed { pt: list_h } }) { mut v =>
+                        v.col("dlistc", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                            if !s.dir_parent.is_empty() {
+                                v.row("dparent", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, style: row_st }) { mut v =>
+                                    v.on_click(.OpenDir(s.dir_parent.clone()))
+                                    v.text("t", "..", up_st)
+                                }
+                            }
+                            for i in 0..s.dir_entries.len() {
+                                let e = s.dir_entries[i]
+                                let label = ellipsize(mut v, e.name, f_sans(12.5, F_SANS, 18.0), inner_w - 4.0)
+                                v.row("drow${i}", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, style: row_st }) { mut v =>
+                                    v.on_click(.OpenDir(e.path.clone()))
+                                    v.text("t", label, entry_st)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.rect("dsep3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                let cur_txt = if s.cwd.is_empty() { loc("не выбрана", "none") } else { pretty_cwd(s.cwd) }
+                let cur_label = loc("Сейчас: ${cur_txt}", "Current: ${cur_txt}")
+                let cur_font = f_mono(10.5, F_MONO, 14.0)
+                let cur_max = menu_w - 24.0 - 232.0
+                let cur_short = ellipsize(mut v, cur_label, cur_font, if cur_max < 60.0 { 60.0 } else { cur_max })
+                let cur_st = st_font(mut v, c_dim(), cur_font)
+                let cancel_st = v.style(ui.Style {
+                    color: .Some(c_mute())
+                    hover_color: .Some(c_hi())
+                    inherit_hover: true
+                    font: f_sans(12.5, F_SANS, 18.0)
+                })
+                let use_txt = if s.dir_change_pending { loc("Применяю…", "Applying…") } else { loc("Выбрать папку", "Use this folder") }
+                let use_col = if s.dir_change_pending { c_dim() } else { c_hi() }
+                let use_hov = if s.dir_change_pending { c_dim() } else { c_user() }
+                let use_st = v.style(ui.Style {
+                    color: .Some(use_col)
+                    hover_color: .Some(use_hov)
+                    inherit_hover: true
+                    font: f_sans(12.5, F_SANS_SEMI, 18.0)
+                })
+                v.row("dfoot", ui.Box {
+                    w: .Fill
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 10.0
+                    pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0 }
+                }) { mut v =>
+                    v.text("cur", cur_short, cur_st)
+                    v.row("dacts", ui.Box { w: .Hug, align: .Center, gap: 18.0 }) { mut v =>
+                        v.row("dcancel", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                            v.on_click(.CloseDirPicker)
+                            v.text("t", loc("Отмена", "Cancel"), cancel_st)
+                        }
+                        v.row("duse", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                            if !s.dir_change_pending { v.on_click(.ConfirmDir) }
+                            v.text("t", use_txt, use_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------- Reasoning-effort dropdown ----------
 priv fn draw_effort_menu(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
     let left_w = vw * INV_PHI
@@ -1215,7 +1571,7 @@ pub fn refresh_turn_marks(mut s: State, scene: ui.Scene<Msg>) {
 }
 
 // ---------- Root draw ----------
-pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs, std.sys.Env } {
     let vp = v.vp()
     let vw = if vp.w > 200.0 { vp.w } else { WIN_W }
     let vh = if vp.h > 200.0 { vp.h } else { WIN_H }
@@ -1270,9 +1626,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
         } else if s.diff_open {
             draw_diff_overlay(s, vw, vh, mut v)
         } else {
-            draw_slash_menu(s, vw, vh, mut v)
-            draw_mention_menu(s, vw, vh, mut v)
+            if !s.dir_open {
+                draw_slash_menu(s, vw, vh, mut v)
+                draw_mention_menu(s, vw, vh, mut v)
+            }
             if s.sessions_open { draw_sessions_menu(s, vw, vh, mut v) }
+            if s.dir_open { draw_dir_picker(s, vw, vh, mut v) }
             if s.effort_open { draw_effort_menu(s, vw, vh, mut v) }
         }
     }
@@ -1384,6 +1743,7 @@ priv fn open_diff(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } 
     s.palette_open = false
     s.shortcuts_open = false
     s.sessions_open = false
+    s.dir_open = false
     s.rename_id = ""
     s.delete_id = ""
     if !s.demo {
@@ -1408,6 +1768,7 @@ priv fn open_worktree_diff(mut s: State) needs { UiPrefs, std.sys.Threads, std.s
     s.palette_open = false
     s.shortcuts_open = false
     s.sessions_open = false
+    s.dir_open = false
     s.rename_id = ""
     s.delete_id = ""
     if !s.demo {
@@ -1673,6 +2034,8 @@ priv fn select_session(mut s: State, id: str) needs { UiPrefs, std.sys.Threads, 
                 s.active_session_id = id.clone()
                 let t = s.sessions[i].title
                 if !t.is_empty() { s.session_title = t.clone() }
+                let c = s.sessions[i].cwd.clone()
+                if !c.is_empty() { s.cwd = c }
             }
         }
         draft_restore(mut s)
@@ -1684,6 +2047,8 @@ priv fn select_session(mut s: State, id: str) needs { UiPrefs, std.sys.Threads, 
         if s.sessions[i].id == id {
             let t = s.sessions[i].title
             if !t.is_empty() { s.session_title = t.clone() }
+            let c = s.sessions[i].cwd.clone()
+            if !c.is_empty() { s.cwd = c }
         }
     }
     clear_session_view(mut s)
@@ -1760,6 +2125,7 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                     .TelemetryOk { stats } => {
                         s.telemetry = move stats
                         if !s.demo {
+                            if !s.telemetry.cwd.is_empty() { s.cwd = s.telemetry.cwd.clone() }
                             if !s.telemetry.mode.is_empty() { s.mode = s.telemetry.mode.clone() }
                             s.autonomy = s.telemetry.autonomy
                             s.todos = s.telemetry.todos.clone()
@@ -1801,6 +2167,8 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                                         found_mut = true
                                         let t = s.sessions[i].title
                                         if !t.is_empty() { s.session_title = t.clone() }
+                                        let c = s.sessions[i].cwd.clone()
+                                        if !c.is_empty() { s.cwd = c }
                                     }
                                 }
                                 if !found_mut {
@@ -1809,6 +2177,8 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                                     draft_restore(mut s)
                                     let t0 = s.sessions[0u64].title
                                     if !t0.is_empty() { s.session_title = t0.clone() }
+                                    let c0 = s.sessions[0u64].cwd.clone()
+                                    if !c0.is_empty() { s.cwd = c0 }
                                     s.history_loaded_for = ""
                                 }
                             }
@@ -2040,7 +2410,17 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         }
                     }
                     .ActionDone { kind, msg } => {
-                        if kind == 10u8 {
+                        if kind == 30u8 {
+                            s.dir_change_pending = false
+                            s.dir_open = false
+                            s.dir_error = ""
+                            if !msg.is_empty() {
+                                s.cwd = msg.clone()
+                                s.dir_path = msg.clone()
+                                s.dir_input = msg
+                            }
+                            refresh_workspace_views(mut s)
+                        } else if kind == 10u8 {
                             if !s.streaming && s.phase is .Compacting { s.phase = .Idle }
                             spawn_get(s.port, "/api/telemetry", 0u8, s.bg_tx, mut s.bg_threads)
                         } else if kind == 11u8 {
@@ -2087,7 +2467,16 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                         }
                     }
                     .ActionErr { kind, msg } => {
-                        if !msg.is_empty() { add_notice(mut s, "error", msg) }
+                        if kind == 30u8 {
+                            s.dir_change_pending = false
+                            s.dir_error = if msg.is_empty() {
+                                loc("Не удалось сменить директорию", "Failed to change directory")
+                            } else {
+                                msg
+                            }
+                        } else if !msg.is_empty() {
+                            add_notice(mut s, "error", msg)
+                        }
                         if kind == 2u8 { s.mcp_reloading = false }
                         if kind == 7u8 { s.new_session_pending = false }
                         if kind == 10u8 && s.phase is .Compacting { s.phase = .Idle }
@@ -2166,11 +2555,12 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                     .FilesOk { files } => {
                         s.files = move files
                     }
-                    .SessionCreated { id, title } => {
+                    .SessionCreated { id, title, cwd } => {
                         s.new_session_pending = false
                         if !id.is_empty() {
                             s.active_session_id = id.clone()
                             s.session_title = if title.is_empty() { loc("Новая сессия", "New session") } else { title.clone() }
+                            if !cwd.is_empty() { s.cwd = cwd.clone() }
                             draft_restore(mut s)
                             clear_session_view(mut s)
                             s.history_loaded_for = id.clone()
@@ -2357,6 +2747,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                             title: s.sessions[i].title.clone()
                             model: s.sessions[i].model.clone()
                             turns: s.sessions[i].turns
+                            cwd: s.sessions[i].cwd.clone()
                         })
                     }
                 }
@@ -2405,6 +2796,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.palette_open = true
             s.shortcuts_open = false
             s.sessions_open = false
+            s.dir_open = false
             s.diff_open = false
             s.effort_open = false
             s.palette_query = ""
@@ -2420,6 +2812,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.shortcuts_open = true
             s.palette_open = false
             s.sessions_open = false
+            s.dir_open = false
             s.diff_open = false
             s.effort_open = false
         }
@@ -2435,6 +2828,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.delete_id = ""
             s.palette_open = false
             s.shortcuts_open = false
+            s.dir_open = false
             s.diff_open = false
             s.effort_open = false
             if s.sessions_open && !s.demo {
@@ -2451,6 +2845,58 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.rename_id = ""
             s.rename_val = ""
             s.delete_id = ""
+        }
+        .ToggleDirPicker => {
+            if s.dir_open {
+                s.dir_open = false
+                s.dir_error = ""
+            } else {
+                s.dir_open = true
+                s.sessions_open = false
+                s.palette_open = false
+                s.shortcuts_open = false
+                s.diff_open = false
+                s.effort_open = false
+                s.dir_error = ""
+                s.dir_change_pending = false
+                let start = if s.cwd.is_empty() { home_dir() } else { expand_home_path(s.cwd.clone()) }
+                s.dir_path = ""
+                s.dir_input = start.clone()
+                browse_dir(mut s, start.clone())
+                if !s.dir_error.is_empty() {
+                    s.dir_error = ""
+                    s.dir_input = home_dir()
+                    s.dir_path = ""
+                    browse_dir(mut s, s.dir_input.clone())
+                }
+                if s.dir_path.is_empty() {
+                    let home = home_dir()
+                    s.dir_path = home.clone()
+                    s.dir_input = home
+                    s.dir_parent = ""
+                    s.dir_entries = []
+                    s.dir_error = loc("Не удалось прочитать домашнюю папку", "Cannot read the home folder")
+                }
+                cmds.focus(ui.key("root").child("diroverlay").child("dwrap").child("dmenu").child("dinput").child("dirpath"))
+            }
+        }
+        .CloseDirPicker => {
+            s.dir_open = false
+            s.dir_error = ""
+        }
+        .SetDirInput(txt) => {
+            s.dir_input = move txt
+            s.dir_error = ""
+        }
+        .SubmitDirInput => {
+            let target = s.dir_input.clone()
+            browse_dir(mut s, target)
+        }
+        .OpenDir(path) => {
+            browse_dir(mut s, path)
+        }
+        .ConfirmDir => {
+            confirm_dir_ui(mut s)
         }
         .NewSession => {
             start_new_session(mut s)
@@ -2926,6 +3372,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ToggleEffortMenu => {
             s.effort_open = !s.effort_open
             s.sessions_open = false
+            s.dir_open = false
             s.palette_open = false
             s.shortcuts_open = false
             s.diff_open = false
@@ -2986,6 +3433,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.diff_open = false
             } else if s.effort_open {
                 s.effort_open = false
+            } else if s.dir_open {
+                s.dir_open = false
+                s.dir_error = ""
             } else if s.sessions_open {
                 s.sessions_open = false
             } else if s.streaming {
@@ -3073,7 +3523,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     move cmds
 }
 
-pub fn bootstrap_poll_tick(mut scene: ui.Scene<Msg>, s: State) needs { UiPrefs } {
+pub fn bootstrap_poll_tick(mut scene: ui.Scene<Msg>, s: State) needs { UiPrefs, std.sys.Env } {
     let drv = ui.engine.InputDriver.for_dispatch(0u64)
     let sink = ui.dispatch_prepare(mut scene)
     sink.after(std.time.millis(80), .PollTick)

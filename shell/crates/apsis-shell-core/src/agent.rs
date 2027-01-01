@@ -554,6 +554,7 @@ pub struct AgentSession {
     parent_session_id: Arc<RwLock<String>>,
     last_cache_audit: Option<CacheAudit>,
     pending_mode_reminder: Option<String>,
+    pending_workspace_notice: Option<String>,
     loop_guard: RepeatLoopGuard,
     auto_memory: bool,
     next_turn_id: u64,
@@ -652,6 +653,7 @@ impl AgentSession {
             parent_session_id,
             last_cache_audit: None,
             pending_mode_reminder: None,
+            pending_workspace_notice: None,
             loop_guard: RepeatLoopGuard::default(),
             auto_memory,
             next_turn_id,
@@ -733,6 +735,79 @@ impl AgentSession {
 
     pub fn workspace_path(&self) -> &Path {
         &self.workspace
+    }
+
+    /// Rebinds this session to a new working directory. Refreshes workspace-scoped
+    /// permissions, MCP servers, skills, hooks and tool bridges while preserving history.
+    pub fn set_workspace(&mut self, workspace: &Path) -> Result<()> {
+        let ws = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        if !ws.is_dir() {
+            bail!("workspace is not a directory: {}", ws.display());
+        }
+        if ws == self.workspace {
+            return Ok(());
+        }
+        self.session.set_cwd(&ws)?;
+        self.workspace = ws.clone();
+        {
+            let mut guard = self.permissions.lock().expect("lock permissions");
+            guard.set_workspace(&ws);
+            guard.add_rules(load_saved_rules(&ws));
+        }
+        {
+            let mut mgr = self.mcp.lock().expect("lock mcp manager");
+            *mgr = McpManager::load(&ws);
+        }
+        {
+            let mut reg = self.skills.write().expect("write skill registry");
+            *reg = SkillRegistry::discover(&ws, &self.config.skills_dirs);
+        }
+        let hooks = Arc::new(HookRunner::load(&ws));
+        let subagent_tools =
+            Arc::new(ToolRegistry::new().with_lsp_config(self.config.lsp.clone()));
+        let secondary_url = self.config.secondary_engine_url.clone();
+        let mut subagent_mgr = SubagentManager::new(secondary_url.is_some());
+        subagent_mgr.set_runner(Arc::new(LocalSubagentRunner {
+            config: self.config.clone(),
+            workspace: ws.clone(),
+            engine_url: secondary_url.unwrap_or_else(|| self.config.engine_url.clone()),
+            effort: self.effort,
+            temperature: self.temperature,
+            tools: subagent_tools,
+            permissions: Arc::clone(&self.permissions),
+        }));
+        let subagents = Arc::new(subagent_mgr);
+        let bridge = Arc::new(BridgeExternal {
+            mcp: Arc::clone(&self.mcp),
+            skills: Arc::clone(&self.skills),
+            subagents: Arc::clone(&subagents),
+            parent_session_id: Arc::clone(&self.parent_session_id),
+            workspace: ws.clone(),
+            permissions: Arc::clone(&self.permissions),
+            temp_allow_rules: Arc::clone(&self.temp_allow_rules),
+            hooks: Arc::clone(&hooks),
+        });
+        self.tools = Arc::new(
+            ToolRegistry::new()
+                .with_lsp_config(self.config.lsp.clone())
+                .with_external(bridge),
+        );
+        self.subagents = subagents;
+        self.hooks = hooks;
+        self.hooks_session_started = false;
+        let mut notice = String::from("<system-reminder>\n");
+        notice.push_str(&format!(
+            "Workspace changed. The working directory is now: {}\n",
+            ws.display()
+        ));
+        if let Some(branch) = detect_git_branch(&ws) {
+            notice.push_str(&format!("git_branch: {branch}\n"));
+        }
+        notice.push_str("Resolve relative paths and shell commands from this directory.\n</system-reminder>");
+        self.pending_workspace_notice = Some(notice);
+        Ok(())
     }
 
     fn has_pending_steers(&self) -> bool {
@@ -2538,6 +2613,15 @@ impl AgentSession {
             }
         }
 
+        if let Some(ws_notice) = self.pending_workspace_notice.take() {
+            if !is_first_user_turn {
+                self.session.append(SessionEventKind::MessageAdded {
+                    message: ChatMessage::user(ws_notice),
+                    transient_context: false,
+                })?;
+            }
+        }
+
         if let Some(mode_reminder) = self.pending_mode_reminder.take() {
             if is_first_user_turn {
                 body.push_str(&mode_reminder);
@@ -3822,6 +3906,29 @@ mod tests {
             }
         }
         panic!("unterminated tools JSON array");
+    }
+
+    #[test]
+    fn set_workspace_rebinds_workspace_permissions_and_session_meta() {
+        let (mut agent, ws_a) = make_agent("cwd-switch", "http://127.0.0.1:9".to_string());
+        let ws_b = std::env::temp_dir().join(format!(
+            "apsis-shell-agent-cwd-b-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&ws_b).unwrap();
+        assert_eq!(agent.workspace_path(), ws_a.as_path());
+        agent.set_workspace(&ws_b).unwrap();
+        let canonical_b = ws_b.canonicalize().unwrap();
+        assert_eq!(agent.workspace_path(), canonical_b.as_path());
+        assert_eq!(agent.session().meta().cwd, canonical_b);
+        let guard = agent.permissions_handle();
+        let guard = guard.lock().unwrap();
+        assert_eq!(guard.workspace(), canonical_b.as_path());
+        drop(guard);
+        let reopened = SessionStore::open(&agent.config.sessions_dir, agent.session().id()).unwrap();
+        assert_eq!(reopened.meta().cwd, canonical_b);
+        let _ = std::fs::remove_dir_all(&ws_b);
     }
 
     #[test]

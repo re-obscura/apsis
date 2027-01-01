@@ -215,6 +215,7 @@ pub fn parse_telemetry_json(raw: str, en: bool) -> TelemetryState {
     if t.context_max == 0u64 && cw > 0u64 { t.context_max = cw }
     t.prefix_tokens = cur.u64_or("prefix_tokens", 925u64) catch { _ => 925u64 }
     t.active_session_id = cur.str_or("active_session_id", "") catch { _ => "" }
+    t.cwd = cur.str_or("cwd", "") catch { _ => "" }
     t.mode = cur.str_or("mode", "build") catch { _ => "build" }
     t.phase = cur.str_or("phase", "idle") catch { _ => "idle" }
     let ap_s = cur.str_or("approval", "auto") catch { _ => "auto" }
@@ -308,6 +309,7 @@ pub fn parse_sessions_json(raw: str) -> Vec<SessionItem> {
             title: item.str_or("title", id.clone()) catch { _ => id.clone() }
             model: item.str_or("model", "qwen4-35b-a3b") catch { _ => "qwen4-35b-a3b" }
             turns: turns_v
+            cwd: item.str_or("cwd", "") catch { _ => "" }
         })
     }
     out
@@ -917,12 +919,18 @@ priv fn post_worker(move arg: PostArg) needs { std.sys.Net } {
                     let jc = std.json.Cursor.new(body.clone())
                     let id = (jc.str_or("id", "") catch { _ => "" }).clone()
                     let mut_title = "".clone()
+                    let mut_cwd = "".clone()
                     if (jc.opt_field("meta") catch { _ => .None }) is .Some(meta) {
                         mut_title = (meta.str_or("title", "Новая сессия") catch { _ => "Новая сессия" }).clone()
+                        mut_cwd = (meta.str_or("cwd", "") catch { _ => "" }).clone()
                     }
                     if mut_title.is_empty() { mut_title = "Новая сессия".clone() }
                     if arg.en && mut_title == "Новая сессия" { mut_title = "New session".clone() }
-                    let _ = arg.tx.send(.SessionCreated { id: id, title: mut_title })
+                    let _ = arg.tx.send(.SessionCreated { id: id, title: mut_title, cwd: mut_cwd })
+                } else if arg.kind == 30u8 {
+                    let jc = std.json.Cursor.new(body.clone())
+                    let cwd_s = (jc.str_or("cwd", "") catch { _ => "" }).clone()
+                    let _ = arg.tx.send(.ActionDone { kind: 30u8, msg: cwd_s })
                 } else {
                     let jc = std.json.Cursor.new(body.clone())
                     let msg = (jc.str_or("output", "") catch { _ => "" }).clone()

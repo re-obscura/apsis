@@ -164,6 +164,13 @@ impl SessionStore {
         }
     }
 
+    /// Updates and persists the working directory associated with this session.
+    pub fn set_cwd(&mut self, cwd: &Path) -> Result<()> {
+        self.meta.cwd = cwd.to_path_buf();
+        self.meta.updated_at_ms = Self::now_ms();
+        write_meta(&self.dir, &self.meta)
+    }
+
     /// Changes the session title when it still has the default placeholder.
     pub fn retitle_from_prompt(&mut self, user_text: &str) -> Result<()> {
         if self.meta.title != DEFAULT_TITLE {
@@ -1125,6 +1132,19 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn set_cwd_updates_and_persists_session_meta() {
+        let ws_a = temp_dir("cwd-a");
+        let ws_b = temp_dir("cwd-b");
+        let sessions = temp_dir("cwd-sessions");
+        let mut store =
+            SessionStore::create(&sessions, &ws_a, "qwen4-35b-a3b", Effort::High, None).unwrap();
+        store.set_cwd(&ws_b).unwrap();
+        assert_eq!(store.meta().cwd, ws_b);
+        let reopened = SessionStore::open(&sessions, store.id()).unwrap();
+        assert_eq!(reopened.meta().cwd, ws_b);
     }
 
     fn dummy_audit() -> CacheAudit {

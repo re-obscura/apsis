@@ -50,6 +50,40 @@ fn default_schedule_enabled() -> bool {
     true
 }
 
+/// Expands a leading `~` or `~/...` using the current user's home directory.
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Validates a workspace path from a request and resolves relative paths against `base`.
+fn resolve_workspace_path(raw: &str, base: &Path) -> std::result::Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("missing non-empty 'cwd'".to_string());
+    }
+    let mut candidate = expand_tilde(trimmed);
+    if candidate.is_relative() {
+        candidate = base.join(candidate);
+    }
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("cannot resolve directory '{}': {e}", candidate.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("not a directory: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
 
 /// Per-session durable prompt queue file (`<session_dir>/queue.json`).
 fn queue_file_path(session_dir: &Path) -> PathBuf {
@@ -316,7 +350,7 @@ pub struct SessionSlot {
     approval_meta: Arc<Mutex<HashMap<String, (String, Value)>>>,
     approval_feedback: Arc<Mutex<HashMap<String, String>>>,
     questions: Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>,
-    workspace: PathBuf,
+    workspace: Mutex<PathBuf>,
     permissions: Arc<Mutex<PermissionGuard>>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<AgentEvent>>>>,
     view: Arc<Mutex<SessionView>>,
@@ -411,7 +445,7 @@ impl SessionSlot {
             approval_meta,
             approval_feedback,
             questions,
-            workspace,
+            workspace: Mutex::new(workspace),
             permissions,
             subscribers,
             view,
@@ -568,6 +602,10 @@ impl SessionSlot {
         self.view.lock().expect("lock view").clone()
     }
 
+    fn workspace_path(&self) -> PathBuf {
+        self.workspace.lock().expect("lock workspace").clone()
+    }
+
     fn resolve_approval(
         &self,
         request_id: &str,
@@ -576,6 +614,7 @@ impl SessionSlot {
         always_tool: Option<&str>,
         feedback: &str,
     ) -> bool {
+        let workspace = self.workspace_path();
         if !approved && !feedback.trim().is_empty() {
             self.approval_feedback
                 .lock()
@@ -590,7 +629,7 @@ impl SessionSlot {
                 .get(request_id)
                 .cloned();
             let rules = if let Some((tool, args)) = meta {
-                apsis_shell_core::rules_for_always(&tool, &args, &self.workspace)
+                apsis_shell_core::rules_for_always(&tool, &args, &workspace)
             } else if let Some(tool) = always_tool {
                 vec![apsis_shell_core::PermissionRule::from_tool(
                     apsis_shell_core::RuleEffect::Allow,
@@ -605,7 +644,7 @@ impl SessionSlot {
                     .expect("lock permissions")
                     .add_rules(rules.clone());
                 for rule in &rules {
-                    let _ = apsis_shell_core::save_rule_persistent(&self.workspace, rule);
+                    let _ = apsis_shell_core::save_rule_persistent(&workspace, rule);
                 }
             }
         }
@@ -808,7 +847,13 @@ impl DaemonState {
 
         let store = SessionStore::open(&self.config.sessions_dir, &resolved_id)
             .map_err(|_| HttpResponse::error(404, format!("session '{resolved_id}' not found")))?;
-        let agent = AgentSession::new(self.config.clone(), self.workspace.clone(), store);
+        let session_cwd = store.meta().cwd.clone();
+        let workspace = if session_cwd.as_os_str().is_empty() {
+            self.workspace.clone()
+        } else {
+            session_cwd
+        };
+        let agent = AgentSession::new(self.config.clone(), workspace, store);
         let slot = SessionSlot::new(agent, Arc::clone(&self.tok_history));
         self.sessions
             .lock()
@@ -822,18 +867,34 @@ impl DaemonState {
         self.sessions.lock().expect("lock sessions").get(&id).cloned()
     }
 
-    fn create_session(&self, title: Option<&str>, effort: Option<Effort>) -> Result<SessionMeta> {
+    /// Working directory of the active session, falling back to the daemon default.
+    fn active_workspace(&self) -> PathBuf {
+        if let Some(slot) = self.active_slot() {
+            return slot.workspace_path();
+        }
+        self.workspace.clone()
+    }
+
+    fn create_session(
+        &self,
+        title: Option<&str>,
+        effort: Option<Effort>,
+        cwd: Option<&Path>,
+    ) -> Result<SessionMeta> {
         let eff = effort.unwrap_or(self.config.effort);
+        let target = cwd
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.active_workspace());
         let store = SessionStore::create(
             &self.config.sessions_dir,
-            &self.workspace,
+            &target,
             &self.config.model,
             eff,
             title,
         )?;
         let meta = store.meta().clone();
         let id = meta.id.clone();
-        let agent = AgentSession::new(self.config.clone(), self.workspace.clone(), store);
+        let agent = AgentSession::new(self.config.clone(), target, store);
         let slot = SessionSlot::new(agent, Arc::clone(&self.tok_history));
         self.sessions
             .lock()
@@ -1076,6 +1137,13 @@ impl DaemonState {
                 _ => HttpResponse::error(405, "method not allowed"),
             };
         }
+        if let Some(params) = match_route("/api/sessions/:id/cwd", path) {
+            let id = params["id"];
+            return match method {
+                "POST" => self.route_change_cwd(id, &req),
+                _ => HttpResponse::error(405, "method not allowed"),
+            };
+        }
 
         HttpResponse::error(404, format!("unknown route: {method} {path}"))
     }
@@ -1163,7 +1231,8 @@ impl DaemonState {
 
     /// `GET /api/files?q=...`: workspace file index for GUI `@` mentions.
     fn route_files(&self, query: Option<&str>) -> HttpResponse {
-        let mut files = list_workspace_files(&self.workspace, 2000);
+        let workspace = self.active_workspace();
+        let mut files = list_workspace_files(&workspace, 2000);
         if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
             let needle = q.to_ascii_lowercase();
             files.retain(|f| f.to_ascii_lowercase().contains(&needle));
@@ -1339,7 +1408,8 @@ impl DaemonState {
     }
 
     fn route_workflows_list(&self) -> HttpResponse {
-        let (wfs, errors) = apsis_shell_core::workflow::discover_workflows(&self.workspace);
+        let workspace = self.active_workspace();
+        let (wfs, errors) = apsis_shell_core::workflow::discover_workflows(&workspace);
         let list: Vec<Value> = wfs
             .iter()
             .map(|(wf, path)| {
@@ -1351,7 +1421,8 @@ impl DaemonState {
     }
 
     fn route_workflow_get(&self, name: &str) -> HttpResponse {
-        match apsis_shell_core::workflow::load_workflow(&self.workspace, name) {
+        let workspace = self.active_workspace();
+        match apsis_shell_core::workflow::load_workflow(&workspace, name) {
             Ok(wf) => HttpResponse::json(200, &json!({ "ok": true, "workflow": wf })),
             Err(e) => HttpResponse::error(404, format!("workflow '{name}': {e}")),
         }
@@ -1362,7 +1433,8 @@ impl DaemonState {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(20)
             .min(100);
-        let runs = apsis_shell_core::workflow::list_runs(&self.workspace, limit);
+        let workspace = self.active_workspace();
+        let runs = apsis_shell_core::workflow::list_runs(&workspace, limit);
         HttpResponse::json(200, &json!({ "ok": true, "runs": runs }))
     }
 
@@ -1380,7 +1452,8 @@ impl DaemonState {
                 Err(e) => return HttpResponse::error(400, format!("invalid workflow run body: {e}")),
             }
         };
-        let wf = match apsis_shell_core::workflow::load_workflow(&self.workspace, name) {
+        let workspace = self.active_workspace();
+        let wf = match apsis_shell_core::workflow::load_workflow(&workspace, name) {
             Ok(w) => w,
             Err(e) => return HttpResponse::error(404, format!("workflow '{name}': {e}")),
         };
@@ -1394,7 +1467,7 @@ impl DaemonState {
         }
         match apsis_shell_core::workflow::run_workflow(
             &wf,
-            &self.workspace,
+            &workspace,
             &args,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             None,
@@ -1536,6 +1609,10 @@ impl DaemonState {
         }
         obj.insert("effort".to_string(), json!(effort.as_str()));
         obj.insert("active_session_id".to_string(), json!(active_id));
+        obj.insert(
+            "cwd".to_string(),
+            json!(self.active_workspace().display().to_string()),
+        );
         obj.insert("tok_history".to_string(), json!(history));
         obj.insert("prefix_tokens".to_string(), json!(pstats.est_tokens));
         obj.insert("prefix_chars".to_string(), json!(pstats.total_chars));
@@ -1609,6 +1686,8 @@ impl DaemonState {
         struct Body {
             title: Option<String>,
             effort: Option<String>,
+            cwd: Option<String>,
+            workspace: Option<String>,
         }
         let parsed: Body = if req.body.is_empty() {
             Body::default()
@@ -1619,8 +1698,16 @@ impl DaemonState {
             .effort
             .as_deref()
             .and_then(|s| s.parse::<Effort>().ok());
+        let base = self.active_workspace();
+        let cwd = match parsed.cwd.or(parsed.workspace) {
+            Some(raw) => match resolve_workspace_path(&raw, &base) {
+                Ok(p) => Some(p),
+                Err(e) => return HttpResponse::error(400, e),
+            },
+            None => None,
+        };
 
-        match self.create_session(parsed.title.as_deref(), effort) {
+        match self.create_session(parsed.title.as_deref(), effort, cwd.as_deref()) {
             Ok(meta) => HttpResponse::json(
                 201,
                 &json!({
@@ -1787,6 +1874,55 @@ impl DaemonState {
             &json!({
                 "ok": true,
                 "session_id": slot.id,
+            }),
+        )
+    }
+
+    /// `POST /api/sessions/:id/cwd {cwd}`: rebind the session to another working directory.
+    fn route_change_cwd(&self, id: &str, req: &HttpRequest) -> HttpResponse {
+        #[derive(Default, Deserialize)]
+        struct Body {
+            cwd: Option<String>,
+            path: Option<String>,
+            workspace: Option<String>,
+        }
+        let parsed: Body = if req.body.is_empty() {
+            Body::default()
+        } else {
+            match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            }
+        };
+        let raw = parsed
+            .cwd
+            .or(parsed.path)
+            .or(parsed.workspace)
+            .unwrap_or_default();
+        let slot = match self.get_or_open_session(id) {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let base = slot.workspace_path();
+        let target = match resolve_workspace_path(&raw, &base) {
+            Ok(p) => p,
+            Err(e) => return HttpResponse::error(400, e),
+        };
+        let mut agent = match slot.agent.try_lock() {
+            Ok(a) => a,
+            Err(_) => return HttpResponse::error(409, "session is busy running a turn"),
+        };
+        if let Err(e) = agent.set_workspace(&target) {
+            return HttpResponse::error(400, format!("failed to switch workspace: {e}"));
+        }
+        *slot.workspace.lock().expect("lock workspace") = target.clone();
+        slot.refresh_view(&agent);
+        HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "session_id": slot.id,
+                "cwd": target.display().to_string(),
             }),
         )
     }
@@ -2240,7 +2376,12 @@ impl DaemonState {
 
         let meta = forked_store.meta().clone();
         let new_id = meta.id.clone();
-        let new_agent = AgentSession::new(self.config.clone(), self.workspace.clone(), forked_store);
+        let fork_cwd = if meta.cwd.as_os_str().is_empty() {
+            self.workspace.clone()
+        } else {
+            meta.cwd.clone()
+        };
+        let new_agent = AgentSession::new(self.config.clone(), fork_cwd, forked_store);
         let new_slot = SessionSlot::new(new_agent, Arc::clone(&self.tok_history));
         self.sessions
             .lock()
@@ -2354,9 +2495,10 @@ impl DaemonState {
     /// `GET /api/vcs/diff`: unified git working-tree diff parsed into the same
     /// `{files:[{path,status,added,removed,hunks:[{old_start,new_start,lines}]}]}` shape.
     fn route_vcs_diff(&self) -> HttpResponse {
+        let workspace = self.active_workspace();
         let output = Command::new("git")
             .args(["diff", "--no-color", "--unified=3", "HEAD"])
-            .current_dir(&self.workspace)
+            .current_dir(&workspace)
             .output();
         let output = match output {
             Ok(o) if o.status.success() || !o.stdout.is_empty() => o,
@@ -2627,8 +2769,9 @@ impl DaemonState {
     }
 
     fn route_plugins(&self) -> HttpResponse {
-        let (plugins, errors) = apsis_shell_core::plugins::summaries(&self.workspace);
-        let marketplace = apsis_shell_core::plugins::marketplace_entries(&self.workspace);
+        let workspace = self.active_workspace();
+        let (plugins, errors) = apsis_shell_core::plugins::summaries(&workspace);
+        let marketplace = apsis_shell_core::plugins::marketplace_entries(&workspace);
         HttpResponse::json(
             200,
             &json!({
@@ -2641,8 +2784,9 @@ impl DaemonState {
     }
 
     fn route_commands(&self) -> HttpResponse {
-        let commands = apsis_shell_core::commands_catalog(&self.workspace);
-        let agents = apsis_shell_core::discover_agents(&self.workspace);
+        let workspace = self.active_workspace();
+        let commands = apsis_shell_core::commands_catalog(&workspace);
+        let agents = apsis_shell_core::discover_agents(&workspace);
         HttpResponse::json(
             200,
             &json!({
@@ -2654,12 +2798,14 @@ impl DaemonState {
     }
 
     fn route_agents(&self) -> HttpResponse {
-        let agents = apsis_shell_core::discover_agents(&self.workspace);
+        let workspace = self.active_workspace();
+        let agents = apsis_shell_core::discover_agents(&workspace);
         HttpResponse::json(200, &json!({ "ok": true, "agents": agents }))
     }
 
     fn route_skills(&self) -> HttpResponse {
-        let reg = apsis_shell_core::SkillRegistry::discover(&self.workspace, &self.config.skills_dirs);
+        let workspace = self.active_workspace();
+        let reg = apsis_shell_core::SkillRegistry::discover(&workspace, &self.config.skills_dirs);
         let digest = reg.digest();
         let skills: Vec<Value> = reg
             .entries()
@@ -3434,6 +3580,100 @@ mod tests {
         let _ = engine_handle.join();
         drop(server);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[test]
+    fn session_cwd_switch_rebinds_active_workspace() {
+        let ws_a = temp_dir("cwd-a");
+        let ws_b = temp_dir("cwd-b");
+        let sessions_dir = temp_dir("cwd-sessions");
+        let (engine_url, engine_stop, engine_handle) = start_mock_engine();
+        let mut cfg = Config::default();
+        cfg.engine_url = engine_url;
+        cfg.sessions_dir = sessions_dir;
+        let mut server = start_daemon(cfg, ws_a.clone(), "127.0.0.1:0").unwrap();
+        let addr = server.local_addr();
+
+        std::fs::write(ws_a.join("only-a.txt"), "a").unwrap();
+        std::fs::write(ws_b.join("only-b.txt"), "b").unwrap();
+        let canon_b = ws_b.canonicalize().unwrap();
+
+        let (_, body) = http_call(addr, "GET", "/api/sessions", None);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let sid = list["sessions"][0]["id"].as_str().unwrap().to_string();
+
+        let body_req = serde_json::json!({ "cwd": ws_b.to_string_lossy() }).to_string();
+        let (st, body) = http_call(
+            addr,
+            "POST",
+            &format!("/api/sessions/{sid}/cwd"),
+            Some(&body_req),
+        );
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["cwd"].as_str(), Some(canon_b.to_string_lossy().as_ref()));
+
+        let (_, body) = http_call(addr, "GET", "/api/telemetry", None);
+        let tel: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(tel["cwd"].as_str(), Some(canon_b.to_string_lossy().as_ref()));
+
+        let (_, body) = http_call(addr, "GET", "/api/sessions", None);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let row = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == sid)
+            .unwrap();
+        assert_eq!(row["cwd"].as_str(), Some(canon_b.to_string_lossy().as_ref()));
+
+        let (_, body) = http_call(addr, "GET", "/api/files", None);
+        let files: Value = serde_json::from_str(&body).unwrap();
+        let names: Vec<&str> = files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.as_str())
+            .collect();
+        assert!(names.contains(&"only-b.txt"), "{names:?}");
+        assert!(!names.contains(&"only-a.txt"), "{names:?}");
+
+        // Invalid target rejected without disturbing the active workspace.
+        let (st, _) = http_call(
+            addr,
+            "POST",
+            &format!("/api/sessions/{sid}/cwd"),
+            Some(r#"{"cwd":"/definitely/not/a/real/dir"}"#),
+        );
+        assert_eq!(st, 400);
+
+        // New sessions inherit the active workspace, and can pass an explicit cwd.
+        let (st, body) = http_call(addr, "POST", "/api/sessions", Some(r#"{"title":"inherit"}"#));
+        assert_eq!(st, 201, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            created["meta"]["cwd"].as_str(),
+            Some(canon_b.to_string_lossy().as_ref())
+        );
+        let canon_a = ws_a.canonicalize().unwrap();
+        let body_req = serde_json::json!({
+            "title": "explicit",
+            "cwd": ws_a.to_string_lossy(),
+        })
+        .to_string();
+        let (st, body) = http_call(addr, "POST", "/api/sessions", Some(&body_req));
+        assert_eq!(st, 201, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            created["meta"]["cwd"].as_str(),
+            Some(canon_a.to_string_lossy().as_ref())
+        );
+
+        engine_stop.store(true, Ordering::Relaxed);
+        let _ = engine_handle.join();
+        server.shutdown();
     }
 
     #[test]
