@@ -314,6 +314,7 @@ pub enum Msg {
     SendSteer
     CancelTurn
     ToggleReasoning(u64)
+    JumpToTurn(u64)
     ResolveApproval(u64, i32)
     CompactNow
     ReloadMcp
@@ -411,6 +412,8 @@ pub struct State {
     pub log_max: f32 = 0.0
     pub follow_target: f32 = -1.0
     pub follow_seen: f32 = -1.0
+    pub turn_tops: Vec<f32> = []
+    pub jump_turn: i64 = -1i64
     pub slash_dismissed: bool = false
     pub slash_sel: u64 = 0u64
     pub palette_open: bool = false

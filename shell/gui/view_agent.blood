@@ -1032,6 +1032,83 @@ pub fn draw_agent(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPre
                         }
                     }
                 }
+                if s.turns.len() > 0u64 {
+                    let nav_top = 28.0
+                    let nav_bot = if log_h - 28.0 > nav_top { log_h - 28.0 } else { nav_top }
+                    let span = nav_bot - nav_top
+                    let tick_st_in = v.style(ui.Style { bg: .Some(c_code_dim()), hover_bg: .Some(c_hi()), inherit_hover: true })
+                    let tick_st_act = v.style(ui.Style { bg: .Some(c_user()), hover_bg: .Some(c_hi()), inherit_hover: true })
+                    let tick_turns: Vec<u64> = []
+                    let tick_raw: Vec<f32> = []
+                    let content_h = log_h + if s.log_max > 0.0 { s.log_max } else { 0.0 }
+                    let active_ti: i64 = -1i64
+                    for ti in 0..s.turns.len() {
+                        if s.turns[ti].question.trim().is_empty() { continue }
+                        let top_c = if ti < s.turn_tops.len() { s.turn_tops[ti] } else { 0.0 }
+                        let frac = if content_h > 0.0 { top_c / content_h } else { 0.0 }
+                        let f = clamp_f32(frac, 0.0, 1.0)
+                        tick_turns.push(ti)
+                        tick_raw.push(nav_top + f * span)
+                        if top_c <= s.log_off + 8.0 { active_ti = ti.to_i64() }
+                    }
+                    let n = tick_turns.len()
+                    if n > 0u64 {
+                        if active_ti < 0i64 { active_ti = tick_turns[0u64].to_i64() }
+                        let gap = 0.0
+                        if n > 1u64 {
+                            gap = span / (n - 1u64).to_f32()
+                            if gap > 16.0 { gap = 16.0 }
+                        }
+                        let ys: Vec<f32> = []
+                        let prev_y = nav_top - gap
+                        for k in 0..n {
+                            let yy = tick_raw[k]
+                            if k > 0u64 && yy < prev_y + gap { yy = prev_y + gap }
+                            ys.push(yy)
+                            prev_y = yy
+                        }
+                        let last_y = ys[n - 1u64]
+                        if last_y > nav_bot {
+                            let shift = last_y - nav_bot
+                            for k in 0..n { ys[k] -= shift }
+                            for k in 1..n {
+                                let min_y = ys[k - 1u64] + gap
+                                if ys[k] < min_y { ys[k] = min_y }
+                            }
+                            if ys[n - 1u64] > nav_bot {
+                                ys[n - 1u64] = nav_bot
+                                let kk = n
+                                while kk > 1u64 {
+                                    kk -= 1u64
+                                    let max_y = ys[kk] - gap
+                                    if ys[kk - 1u64] > max_y { ys[kk - 1u64] = max_y }
+                                }
+                            }
+                        }
+                        v.col("navrail", ui.Box {
+                            w: .Fixed { pt: 54.0 }
+                            h: .Fixed { pt: log_h }
+                            pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        }) { mut v =>
+                            let cur_y = 0.0
+                            for k in 0..n {
+                                let target_top = ys[k] - 7.0
+                                if target_top > cur_y {
+                                    v.rect("gap${k}", ui.Box { w: .Fill, h: .Fixed { pt: target_top - cur_y } })
+                                    cur_y = target_top
+                                }
+                                let ti = tick_turns[k]
+                                let active = ti.to_i64() == active_ti
+                                let tst = if active { tick_st_act } else { tick_st_in }
+                                v.row("tick${k}", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Start }) { mut v =>
+                                    v.on_click(.JumpToTurn(ti))
+                                    v.rect("ln", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 1.0 }, style: tst })
+                                }
+                                cur_y += 14.0
+                            }
+                        }
+                    }
+                }
             }
             dock_view(s, mut v)
         }

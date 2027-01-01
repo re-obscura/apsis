@@ -1157,6 +1157,19 @@ pub fn reset_follow(mut s: State) {
 pub fn tick_autoscroll(mut s: State, mut scene: ui.Scene<Msg>) {
     if !(s.tab is .Agent) { return }
     let id = log_scroll_id()
+    if s.jump_turn >= 0i64 {
+        let j = s.jump_turn.to_u64()
+        s.jump_turn = -1i64
+        s.autoscroll = false
+        let target = if j < s.turn_tops.len() { s.turn_tops[j] } else { 0.0 }
+        let spring = motion.Spring { duration: 0.24, bounce: 0.0 }
+        if ui.Scene.scroll_smooth(mut scene, id, target, .Some(spring)) {
+            s.follow_target = target
+            s.follow_seen = ui.Scene.scroll_of(scene, id)
+            s.log_off = s.follow_seen
+        }
+        return
+    }
     let .Some(info) = ui.Scene.scroll_info(scene, id) else { return }
     s.log_off = info.offset
     s.log_max = info.max
@@ -1185,6 +1198,50 @@ pub fn tick_autoscroll(mut s: State, mut scene: ui.Scene<Msg>) {
             s.log_off = s.follow_seen
         }
     }
+}
+
+// Cached content-space top offset of each turn, measured from the last laid-out frame.
+pub fn refresh_turn_marks(mut s: State, scene: ui.Scene<Msg>) {
+    if !(s.tab is .Agent) { return }
+    let n = s.turns.len()
+    if n == 0u64 { s.turn_tops = []; return }
+    let id = log_scroll_id()
+    let .Some(info) = ui.Scene.scroll_info(scene, id) else { return }
+    let extent = info.max + info.view_h
+    if !(extent > 0.0) { return }
+    // Only differences between turn bottoms are used, so the result is invariant
+    // under scrolling and scroll animation frames (common translation cancels).
+    let bottoms: Vec<f32> = []
+    for ti in 0..n {
+        let tid = id.child("col_wrap").child("col").child("turn${ti}")
+        if ui.Scene.rect_of(scene, tid) is .Some(r) {
+            let b = ui.Rect.bottom(r)
+            bottoms.push(if bottoms.len() > 0u64 && b < bottoms[bottoms.len() - 1u64] { bottoms[bottoms.len() - 1u64] } else { b })
+        } else {
+            bottoms.push(if bottoms.len() > 0u64 { bottoms[bottoms.len() - 1u64] } else { 0.0 })
+        }
+    }
+    let heights: Vec<f32> = []
+    let sum_rest = 0.0
+    for ti in 0..n {
+        if ti == 0u64 {
+            heights.push(0.0)
+        } else {
+            let h = bottoms[ti] - bottoms[ti - 1u64]
+            let hh = if h > 0.0 { h } else { 0.0 }
+            heights.push(hh)
+            sum_rest += hh
+        }
+    }
+    let h0 = extent - sum_rest
+    heights[0u64] = if h0 > 0.0 { h0 } else { 0.0 }
+    let tops: Vec<f32> = []
+    let acc = 0.0
+    for ti in 0..n {
+        tops.push(acc)
+        acc += heights[ti]
+    }
+    s.turn_tops = move tops
 }
 
 // ---------- Root draw ----------
@@ -3024,6 +3081,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
             cmds.after(std.time.millis(80), .PollTick)
         }
+        .JumpToTurn(idx) => {
+            s.autoscroll = false
+            s.jump_turn = idx.to_i64()
+            s.follow_target = s.log_off
+            s.follow_seen = s.log_off
+        }
         .JumpLatest => {
             s.autoscroll = true
             s.follow_target = s.log_off
@@ -3098,6 +3161,7 @@ pub fn main() -> u8 {
                 .Done => break
                 .Draw => {
                     tick_autoscroll(mut s, mut scene)
+                    refresh_turn_marks(mut s, scene)
                     draw(s, mut scene.draft)
                     let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
                     drv = move next_d
