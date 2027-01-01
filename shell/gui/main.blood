@@ -3040,19 +3040,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     move cmds
 }
 
-priv fn dock_control_hovered(mut v: ui.View<Msg>) -> bool {
-    let tools = ui.key("root").child("main").child("body").child("agent").child("chat").child("dock").child("prompt_wrap").child("prompt").child("pin").child("tools")
-    let left = tools.child("left")
-    if v.hover_within(left.child("effortbtn")) { return true }
-    let mode = left.child("mode")
-    if v.hover_within(mode.child("build")) { return true }
-    if v.hover_within(mode.child("plan")) { return true }
-    let right = tools.child("rightcol")
-    if v.hover_within(right.child("autonomy")) { return true }
-    if v.hover_within(right.child("send")) { return true }
-    false
-}
-
 pub fn bootstrap_poll_tick(mut scene: ui.Scene<Msg>, s: State) needs { UiPrefs } {
     let drv = ui.engine.InputDriver.for_dispatch(0u64)
     let sink = ui.dispatch_prepare(mut scene)
@@ -3112,8 +3099,6 @@ pub fn main() -> u8 {
                 .Draw => {
                     tick_autoscroll(mut s, mut scene)
                     draw(s, mut scene.draft)
-                    let over_par = dock_control_hovered(mut scene.draft)
-                    let _ = sh.set_cursor(if over_par { ui.PointerCursor.Pointer } else { ui.PointerCursor.Default })
                     let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
                     drv = move next_d
                     pump_cur = move next_p
