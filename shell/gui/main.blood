@@ -1227,6 +1227,8 @@ priv fn stop_reasoning_running(mut s: State, ti: u64) {
     if bs > 0u64 {
         let bi = bs - 1u64
         if s.turns[ti].blocks[bi].kind is .Reasoning && s.turns[ti].blocks[bi].status is .Run {
+            let head = preview_str(s.turns[ti].blocks[bi].body, 320u64)
+            s.turns[ti].blocks[bi].detail = reasoning_preview(head, 60u64)
             s.turns[ti].blocks[bi].status = .Ok
         }
     }
@@ -1769,12 +1771,15 @@ pub fn drain_bg(mut s: State) needs { UiPrefs, std.sys.Threads, std.sys.Net } {
                             let bi = bs - 1u64
                             if s.turns[ti].blocks[bi].kind is .Reasoning {
                                 s.turns[ti].blocks[bi].body.push(text)
+                                let head = preview_str(s.turns[ti].blocks[bi].body, 320u64)
+                                s.turns[ti].blocks[bi].detail = reasoning_preview(head, 60u64)
+                                s.turns[ti].blocks[bi].status = .Run
                                 mut_append = true
                             }
                         }
                         if !mut_append {
                             let bid = next_id(mut s)
-                            let d = preview_str(text, 48u64)
+                            let d = reasoning_preview(text, 60u64)
                             s.turns[ti].blocks.push(Block {
                                 id: bid
                                 kind: .Reasoning

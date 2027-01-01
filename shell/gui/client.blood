@@ -10,6 +10,53 @@ pub fn preview_str(s: str, max_bytes: u64) -> str {
     "${s[0u64..i]}…"
 }
 
+// Collapse whitespace and strip light markdown decoration for a single-line reasoning preview.
+pub fn reasoning_preview(s: str, max_bytes: u64) -> str {
+    let out = ""
+    let pending_space = false
+    let started = false
+    let i = 0u64
+    let n = s.len()
+    while i < n && out.len() <= max_bytes + 96u64 {
+        let b = s.byte(i)
+        let ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if ws {
+            if started { pending_space = true }
+            i += 1u64
+            continue
+        }
+        let lead_md = !started && (b == 35u8 || b == 42u8 || b == 62u8 || b == 45u8 || b == 43u8 || b == 96u8)
+        if lead_md || b == 42u8 || b == 96u8 {
+            i += 1u64
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        started = true
+        let cl = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+        let j = i + cl
+        if j > n { j = n }
+        out.push(s[i..j].clone())
+        i = j
+    }
+    if out.len() <= max_bytes { return out }
+    let lim = if max_bytes > out.len() { out.len() } else { max_bytes }
+    while lim > 0u64 && !std.text.is_char_boundary(out, lim) { lim -= 1u64 }
+    let cut_at = lim
+    let search = lim
+    while search > 0u64 {
+        if out.byte(search - 1u64) == 32u8 {
+            if search - 1u64 > 24u64 { cut_at = search - 1u64 }
+            break
+        }
+        search -= 1u64
+    }
+    let head = out[0u64..cut_at].trim_end().clone()
+    "${head}…"
+}
+
 priv fn pick(en: bool, ru: str, en_s: str) -> str {
     if en { en_s.clone() } else { ru.clone() }
 }
@@ -465,7 +512,7 @@ pub fn parse_history_json(raw: str, en: bool) -> BgEvent {
                     let ttft = (it.f64_or("ttft_ms", 0.0) catch { _ => 0.0 }).to_f32()
                     turns[ti].blocks.push(Block {
                         id: mut_bid, kind: .Reasoning, status: .Ok, title: pick(en, "Размышление", "Reasoning"),
-                        detail: preview_str(reasoning, 60u64), meta: if ttft > 0.0 { fmt_ms_or_s(ttft) } else { "" },
+                        detail: reasoning_preview(reasoning, 60u64), meta: if ttft > 0.0 { fmt_ms_or_s(ttft) } else { "" },
                         body: reasoning, open: false
                     })
                 }

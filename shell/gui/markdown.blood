@@ -421,6 +421,12 @@ priv fn md_body_theme(mut v: ui.View<Msg>) -> MdTheme needs { UiPrefs } {
         F_MONO, 12.5, c_hi(), F_SANS_SEMI, c_add())
 }
 
+priv fn md_reasoning_theme(mut v: ui.View<Msg>) -> MdTheme needs { UiPrefs } {
+    md_make(mut v, 13.0, 21.0, c_mute(), c_text(),
+        F_SANS, F_SANS_SEMI, F_SANS_ITALIC, F_SANS_SEMI_ITALIC,
+        F_MONO, 11.8, c_dim(), F_SANS_SEMI, c_text())
+}
+
 priv fn md_cell_theme(mut v: ui.View<Msg>, header: bool) -> MdTheme needs { UiPrefs } {
     let col = if header { c_mute() } else { c_text() }
     let base_face = if header { F_SANS_SEMI } else { F_SANS }
@@ -728,11 +734,19 @@ priv fn md_render_list_item(mut v: ui.View<Msg>, key: str, item: MdItem, th: MdT
 
 // ---------- Block renderer ----------
 pub fn md_render(mut v: ui.View<Msg>, src: str, a_w: f32) needs { UiPrefs } {
+    md_render_impl(mut v, src, a_w, false)
+}
+
+pub fn md_render_muted(mut v: ui.View<Msg>, src: str, a_w: f32) needs { UiPrefs } {
+    md_render_impl(mut v, src, a_w, true)
+}
+
+priv fn md_render_impl(mut v: ui.View<Msg>, src: str, a_w: f32, muted: bool) needs { UiPrefs } {
     if src.trim().is_empty() { return }
     let lines = std.text.lines(src)
     let n = lines.len()
-    let th = md_body_theme(mut v)
-    let quote_th = md_quote_theme(mut v)
+    let th = if muted { md_reasoning_theme(mut v) } else { md_body_theme(mut v) }
+    let quote_th = if muted { md_reasoning_theme(mut v) } else { md_quote_theme(mut v) }
     let bar_st = v.style(ui.Style { bg: .Some(c_tree_line()) })
     let hr_st = v.style(ui.Style { bg: .Some(c_line()) })
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })

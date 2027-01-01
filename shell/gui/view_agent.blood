@@ -75,6 +75,17 @@ priv fn t_line(
     }
 }
 
+// Expanded reasoning preview: muted prose aligned with the tree text column.
+priv fn t_reasoning(mut v: ui.View<Msg>, key: str, txt: str, a_w: f32) needs { UiPrefs } {
+    let w = if a_w > 100.0 { a_w - 40.0 } else { 60.0 }
+    v.col(key, ui.Box {
+        w: .Fill
+        pad: ui.Insets { left: 40.0, top: 3.0, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        md_render_muted(mut v, txt, w)
+    }
+}
+
 // `.t pre`: margin-left 22 inside `.t` (= 4 + 1 + 13 + 22 from `.a`), mb 6, mono 11.5/1.7.
 priv fn t_pre(mut v: ui.View<Msg>, key: str, txt: str) needs { UiPrefs } {
     let st = st_font(mut v, c_mute(), f_mono(11.5, F_MONO, 21.85))
@@ -136,10 +147,11 @@ priv fn block_view(mut v: ui.View<Msg>, key: str, b: Block, tree_st: ui.StyleId,
             }
         }
         .Reasoning => {
-            let (glyph, gcol) = status_glyph(b.status, spinner)
-            t_line(mut v, key, b, tree_st, glyph, gcol, c_hi(), c_mute(), c_dim(), true, true, a_w)
+            let (sg, sc) = status_glyph(b.status, spinner)
+            let glyph: str = if b.status is .Run || b.status is .Err { sg } else if b.open { "▾" } else { "▸" }
+            t_line(mut v, key, b, tree_st, glyph, sc, c_hi(), c_mute(), c_dim(), true, true, a_w)
             if b.open && !b.body.is_empty() {
-                t_pre(mut v, "pre", b.body)
+                t_reasoning(mut v, "pre", b.body, a_w)
             }
         }
         .Tool => {
@@ -438,33 +450,40 @@ priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui
             v.col("a", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                 let cur_group: u64 = 0u64
                 let prev_margin: f32 = 0.0
+                let prev_prose = false
                 for bi in 0..t.blocks.len() {
                     let b = t.blocks[bi]
                     let gid = b.group_id
+                    // Prose (agent text) gets a fixed 24px bridge to and from tool-tree blocks,
+                    // 13px between consecutive prose blocks.
+                    let cur_prose = b.kind is .Paragraph || b.kind is .Notice
+                    let prose_gap: f32 = if bi == 0u64 { 0.0 } else if cur_prose && prev_prose { 13.0 } else if cur_prose || prev_prose { 24.0 } else { 0.0 }
+                    let gap: f32 = if prev_margin > prose_gap { prev_margin } else { prose_gap }
                     if gid != 0u64 {
                         if gid != cur_group {
-                            let gap = if prev_margin > 21.0 { prev_margin } else { 21.0 }
-                            t_gap(mut v, "gs${bi}", gap, spacer_st)
+                            let gap_g: f32 = if gap > 21.0 { gap } else { 21.0 }
+                            t_gap(mut v, "gs${bi}", gap_g, spacer_st)
                             cur_group = gid
                             prev_margin = 0.0
                             group_head(mut v, "gh${bi}", b.group_title, b.group_meta, a_w)
-                        } else if prev_margin > 0.0 {
-                            t_gap(mut v, "bg${bi}", prev_margin, spacer_st)
+                        } else if gap > 0.0 {
+                            t_gap(mut v, "bg${bi}", gap, spacer_st)
                             prev_margin = 0.0
                         }
                     } else {
                         if cur_group != 0u64 {
-                            let gap = if prev_margin > 21.0 { prev_margin } else { 21.0 }
-                            t_gap(mut v, "ge${bi}", gap, spacer_st)
+                            let gap_g: f32 = if gap > 21.0 { gap } else { 21.0 }
+                            t_gap(mut v, "ge${bi}", gap_g, spacer_st)
                             cur_group = 0u64
                             prev_margin = 0.0
-                        } else if prev_margin > 0.0 {
-                            t_gap(mut v, "bg${bi}", prev_margin, spacer_st)
+                        } else if gap > 0.0 {
+                            t_gap(mut v, "bg${bi}", gap, spacer_st)
                             prev_margin = 0.0
                         }
                     }
                     block_view(mut v, "b${bi}", b, tree_st, hi_st, spinner, a_w)
                     prev_margin = block_margin_bottom(b)
+                    prev_prose = cur_prose
                 }
                 if cur_group != 0u64 {
                     let gap = if prev_margin > 21.0 { prev_margin } else { 21.0 }
