@@ -1,179 +1,349 @@
-// Apsis Shell GUI — Tab 3: MCP и скиллы (1:1 to apsis-shell-ui-mockup.html #v3).
+// Apsis Shell GUI — Tab 3: MCP servers and skills.
 namespace apsis_shell
 
-priv fn ext_h2(mut v: ui.View<Msg>, key: str, title: str, right: str) needs { UiPrefs } {
-    let t_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.034))
-    let r_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
-    v.row(key, ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-        v.text("l", title, t_st)
-        v.text("r", right, r_st)
+priv const EXT_STATS_H: f32 = 118.0
+
+priv fn ext_cell_style(mut v: ui.View<Msg>, col: ui.Color, font: ui.Font, pad: ui.Insets, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(col), font: font, text_align: .Some(align), pad: pad })
+}
+
+priv fn ext_stat_cell(mut v: ui.View<Msg>, key: str, title: str, big: str, note: str, w: f32) needs { UiPrefs } {
+    let t_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.0))
+    let b_st = st_font(mut v, c_hi(), f_mono(34.0, F_MONO_LIGHT, 40.8))
+    let n_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+    v.col(key, ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: EXT_STATS_H }
+        pad: ui.Insets { left: PAD_X, top: 19.0, right: 28.0, bottom: 0.0 }
+        gap: 0.0
+    }) { mut v =>
+        v.text("t", title, t_st)
+        if w < 300.0 {
+            v.text("b", big, b_st)
+            v.text("n", note, n_st)
+        } else {
+            v.row("v", ui.Box { w: .Fill, align: .Baseline, gap: 9.0 }) { mut v =>
+                v.text("b", big, b_st)
+                v.text("n", note, n_st)
+            }
+        }
     }
 }
 
-priv fn ext_pre(mut v: ui.View<Msg>, key: str, txt: str) needs { UiPrefs } {
+priv fn ext_code_box(mut v: ui.View<Msg>, key: str, code: str, w: f32) needs { UiPrefs } {
     let box_st = v.style(ui.Style {
-        bg: .Some(c_up())
-        radius: 8.0
-        pad: ui.Insets.all(13.0)
+        bg: .Some(c_bg())
+        border: .Some(c_line())
+        border_w: 1.0
+        radius: 0.0
+        pad: ui.Insets.all(12.0)
     })
-    let txt_st = st_font(mut v, c_text(), f_mono(12.0, F_MONO, 22.8))
-    v.col(key, ui.Box { style: box_st, w: .Fill }) { mut v =>
-        v.text("t", txt, txt_st)
+    let txt_st = st_font(mut v, c_text(), f_mono(11.2, F_MONO, 17.5))
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, style: box_st }) { mut v =>
+        v.text("c", code, txt_st)
     }
 }
 
-priv fn reload_link(mut v: ui.View<Msg>, key: str) needs { UiPrefs } {
-    let txt_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS, 22.65))
-    let ul_st = v.style(ui.Style { bg: .Some(c_hi()) })
-    v.col(key, ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: 13.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.on_click(.ReloadMcp)
-        v.text("t", loc("Перезагрузить MCP", "Reload MCP"), txt_st)
+priv fn ext_reload_link(mut v: ui.View<Msg>, key: str, reloading: bool) needs { UiPrefs } {
+    let txt = if reloading {
+        loc("Перезагрузка…", "Reloading…")
+    } else {
+        loc("Перезагрузить MCP", "Reload MCP")
+    }
+    let col = if reloading { c_dim() } else { c_text() }
+    let hov = if reloading { c_dim() } else { c_hi() }
+    let st = v.style(ui.Style {
+        color: .Some(col)
+        hover_color: .Some(hov)
+        inherit_hover: true
+        font: f_sans(12.0, F_SANS, 18.0)
+    })
+    let ul_col = if reloading { c_line() } else { c_dim() }
+    let ul_st = v.style(ui.Style { bg: .Some(ul_col) })
+    v.col(key, ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        if !reloading { v.on_click(.ReloadMcp) }
+        v.text("t", txt, st)
         v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st })
     }
 }
 
-priv fn mcp_server_row(mut v: ui.View<Msg>, key: str, srv: McpServerRow, line_st: ui.StyleId) needs { UiPrefs } {
-    let (st_txt, st_col) = if srv.connected {
-        (loc("подключён", "connected"), c_hi())
-    } else if !srv.error.is_empty() {
-        (loc("ошибка", "error"), c_err())
-    } else {
-        (loc("не подключён", "disconnected"), c_dim())
-    }
-    let nm_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 18.0))
-    let status_st = st_font(mut v, st_col, f_mono(11.0, F_MONO, 16.0))
-    let ep_st = st_font(mut v, c_mute(), f_mono(12.0, F_MONO, 18.0))
-    let cnt_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 16.0))
-    let ep = if srv.endpoint.is_empty() || srv.endpoint == srv.transport {
-        srv.transport.clone()
-    } else {
-        "${srv.transport} · ${srv.endpoint}"
-    }
-    let cnt = "${srv.tools_count} tools · ${srv.resources_count} res"
-    v.col(key, ui.Box {
-        w: .Fill
-        gap: 4.0
-        pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 }
-    }) { mut v =>
-        v.row("hd", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.text("nm", srv.name, nm_st)
-            v.text("st", st_txt, status_st)
+// ---------- Empty MCP onboarding ----------
+priv fn ext_mcp_empty(mut v: ui.View<Msg>, inner_w: f32) needs { UiPrefs } {
+    let panel_st = st_flat_panel(mut v, ui.Insets.all(20.0))
+    let title_st = st_font(mut v, c_hi(), f_sans(15.0, F_SANS_SEMI, 22.0))
+    let body_st = st_font(mut v, c_text(), f_sans(13.0, F_SANS, 20.5))
+    let cap_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 16.0))
+    let lbl_st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    let col_w = (inner_w - 40.0 - 16.0) * 0.5
+    let stdio_code = "{\n  \"mcpServers\": {\n    \"filesystem\": {\n      \"command\": \"npx\",\n      \"args\": [\n        \"-y\",\n        \"@modelcontextprotocol/server-filesystem\",\n        \".\"\n      ]\n    }\n  }\n}"
+    let http_code = "{\n  \"mcpServers\": {\n    \"docs\": {\n      \"url\": \"https://example.com/mcp\"\n    }\n  }\n}"
+    v.col("empty", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 0.0 }) { mut v =>
+        v.text("t", loc("MCP-серверы не настроены", "No MCP servers configured"), title_st)
+        v.spacer("g1", .Fill, .Fixed { pt: 8.0 })
+        v.text("b", loc("MCP даёт агенту внешние инструменты. Схемы не попадают в промпт заранее — агент запрашивает их только в момент вызова, поэтому кэш префикса остаётся целым.", "MCP adds external tools to the agent. Schemas are not injected into the prompt upfront — the agent fetches them only when it calls a tool, so the prefix cache stays intact."), body_st)
+        v.spacer("g2", .Fill, .Fixed { pt: 10.0 })
+        v.text("f", loc("Файлы конфигурации: .apsis/mcp.json · ~/.apsis/mcp.json · .mcp.json", "Config files: .apsis/mcp.json · ~/.apsis/mcp.json · .mcp.json"), cap_st)
+        v.spacer("g3", .Fill, .Fixed { pt: 14.0 })
+        v.row("snippets", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+            v.col("c0", ui.Box { w: .Fixed { pt: col_w }, gap: 0.0 }) { mut v =>
+                v.text("l", loc("STDIO · ЛОКАЛЬНЫЙ ПРОЦЕСС", "STDIO · LOCAL PROCESS"), lbl_st)
+                v.spacer("gs", .Fill, .Fixed { pt: 6.0 })
+                ext_code_box(mut v, "cb0", stdio_code, col_w)
+            }
+            v.col("c1", ui.Box { w: .Fixed { pt: col_w }, gap: 0.0 }) { mut v =>
+                v.text("l", loc("HTTP · УДАЛЁННЫЙ URL", "HTTP · REMOTE URL"), lbl_st)
+                v.spacer("gs", .Fill, .Fixed { pt: 6.0 })
+                ext_code_box(mut v, "cb1", http_code, col_w)
+            }
         }
-        v.row("mt", ui.Box { w: .Fill, align: .Baseline, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.text("ep", ep, ep_st)
-            v.text("ct", cnt, cnt_st)
+    }
+}
+
+// ---------- MCP server row ----------
+priv fn ext_mcp_row(mut v: ui.View<Msg>, key: str, srv: McpServerRow, inner_w: f32, line_st: ui.StyleId) needs { UiPrefs } {
+    let w_name = inner_w * 0.34
+    let w_status = inner_w * 0.20
+    let w_tools = inner_w * 0.11
+    let w_res = inner_w * 0.14
+    let w_saved = inner_w - w_name - w_status - w_tools - w_res
+    let is_err = !srv.error.is_empty()
+    let status_txt = if srv.connected {
+        loc("подключён", "connected")
+    } else if is_err {
+        loc("ошибка", "error")
+    } else {
+        loc("не подключён", "disconnected")
+    }
+    let status_col = if srv.connected { c_add() } else if is_err { c_err() } else { c_dim() }
+    let nm_f = f_sans(13.5, F_SANS_SEMI, 18.0)
+    let nm_st = st_font(mut v, c_hi(), nm_f)
+    let tr_st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    let status_st = st_font(mut v, status_col, f_mono(11.0, F_MONO, 15.0))
+    let marker_st = v.style(ui.Style { bg: .Some(status_col) })
+    let val_st = ext_cell_style(mut v, c_text(), f_mono(12.5, F_MONO, 16.0), ui.Insets.zero(), .Right)
+    let val_dim = ext_cell_style(mut v, c_dim(), f_mono(12.5, F_MONO, 16.0), ui.Insets.zero(), .Right)
+    let nm_txt = ellipsize(mut v, srv.name, nm_f, w_name - 6.0)
+    let tr_txt = if srv.transport.is_empty() { loc("неизвестный транспорт", "unknown transport") } else { srv.transport.clone() }
+    let tools_txt = if srv.connected { "${srv.tools_count}" } else { "—" }
+    let res_txt = if srv.connected { "${srv.resources_count}" } else { "—" }
+    let saved_txt = if srv.connected && srv.saved_tokens > 0u64 { "~${fmt_tok(srv.saved_tokens)}" } else { "—" }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("r", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center }) { mut v =>
+            v.col("nm", ui.Box { w: .Fixed { pt: w_name }, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("n", nm_txt, nm_st)
+                v.text("tr", tr_txt, tr_st)
+            }
+            v.row("st", ui.Box { w: .Fixed { pt: w_status }, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: marker_st })
+                v.text("s", status_txt, status_st)
+            }
+            v.text_box("tl", tools_txt, .Fixed { pt: w_tools }, .Hug, if srv.connected { val_st } else { val_dim })
+            v.text_box("rs", res_txt, .Fixed { pt: w_res }, .Hug, if srv.connected { val_st } else { val_dim })
+            v.text_box("sv", saved_txt, .Fixed { pt: w_saved }, .Hug, if srv.saved_tokens > 0u64 { val_st } else { val_dim })
         }
-        if !srv.error.is_empty() {
-            let err_st = st_font(mut v, c_err(), f_mono(11.0, F_MONO, 15.0))
-            v.text("err", srv.error, err_st)
+        if is_err {
+            let err_prefix = if is_en() { "error: " } else { "ошибка: " }
+            let err_st = st_font(mut v, c_err(), f_mono(11.0, F_MONO, 16.0))
+            v.col("err", ui.Box {
+                w: .Fill
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 }
+            }) { mut v =>
+                v.text("t", "${err_prefix}${srv.error}", err_st)
+            }
         }
         v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
     }
 }
 
-priv fn skill_row(mut v: ui.View<Msg>, key: str, sk: SkillRow, a_w: f32, line_st: ui.StyleId, tree_st: ui.StyleId) needs { UiPrefs } {
-    let nm_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 18.0))
-    let path_f = f_mono(11.0, F_MONO, 16.0)
-    let ds_f = f_sans(12.0, F_SANS, 19.4)
-    let path_st = st_font(mut v, c_dim(), path_f)
-    let ds_st = st_font(mut v, c_mute(), ds_f)
-    let where_raw = if sk.path.is_empty() { sk.root.clone() } else { sk.path.clone() }
-    let where_txt = ellipsize(mut v, where_raw, path_f, a_w - 14.0)
-    v.row(key, ui.Box { w: .Fill, align: .Start }) { mut v =>
-        v.rect("ln", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: tree_st })
+// ---------- Empty skills onboarding ----------
+priv fn ext_skills_empty(mut v: ui.View<Msg>, inner_w: f32) needs { UiPrefs } {
+    let panel_st = st_flat_panel(mut v, ui.Insets.all(20.0))
+    let title_st = st_font(mut v, c_hi(), f_sans(15.0, F_SANS_SEMI, 22.0))
+    let body_st = st_font(mut v, c_text(), f_sans(13.0, F_SANS, 20.5))
+    let cap_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 16.0))
+    let lbl_st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    let code_w = inner_w - 40.0
+    let paths = loc(".apsis/skills/<имя>/SKILL.md\n.agents/skills/<имя>/SKILL.md\n~/.apsis/skills/<имя>/SKILL.md\n~/.agents/skills/<имя>/SKILL.md", ".apsis/skills/<name>/SKILL.md\n.agents/skills/<name>/SKILL.md\n~/.apsis/skills/<name>/SKILL.md\n~/.agents/skills/<name>/SKILL.md")
+    let example = "---\nname: review\ndescription: Review a change for bugs\n---\nCheck tests, edge cases, and regressions."
+    v.col("empty", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 0.0 }) { mut v =>
+        v.text("t", loc("Скиллы не найдены", "No skills found"), title_st)
+        v.spacer("g1", .Fill, .Fixed { pt: 8.0 })
+        v.text("b", loc("Навык — это папка с файлом SKILL.md. Агент видит имя и описание в каталоге и читает полные инструкции только при необходимости. Пользовательские навыки можно вызывать командой /имя.", "A skill is a folder with a SKILL.md file. The agent sees its name and description in the catalog and loads the full instructions only when needed. You can also invoke user skills with /name."), body_st)
+        v.spacer("g2", .Fill, .Fixed { pt: 12.0 })
+        v.text("pl", loc("Куда положить SKILL.md", "Where to place SKILL.md"), lbl_st)
+        v.spacer("g3", .Fill, .Fixed { pt: 6.0 })
+        ext_code_box(mut v, "paths", paths, code_w)
+        v.spacer("g4", .Fill, .Fixed { pt: 8.0 })
+        v.text("h", loc("Также сканируются: .opencode/skills, .dsh/skills и плагины.", "Also scanned: .opencode/skills, .dsh/skills, and plugin roots."), cap_st)
+        v.spacer("g5", .Fill, .Fixed { pt: 12.0 })
+        v.text("el", loc("Минимальный SKILL.md", "Minimal SKILL.md"), lbl_st)
+        v.spacer("g6", .Fill, .Fixed { pt: 6.0 })
+        ext_code_box(mut v, "example", example, code_w)
+    }
+}
+
+// ---------- Skill row ----------
+priv fn ext_skill_row(mut v: ui.View<Msg>, key: str, sk: SkillRow, inner_w: f32, line_st: ui.StyleId) needs { UiPrefs } {
+    let root_w = 150.0
+    let nm_f = f_sans(13.5, F_SANS_SEMI, 18.0)
+    let root_f = f_mono(10.5, F_MONO, 14.0)
+    let nm_st = st_font(mut v, c_hi(), nm_f)
+    let root_st = ext_cell_style(mut v, c_dim(), root_f, ui.Insets.zero(), .Right)
+    let desc_st = st_font(mut v, c_text(), f_sans(12.5, F_SANS, 19.5))
+    let when_st = st_font(mut v, c_mute(), f_sans(12.0, F_SANS_ITALIC, 18.5))
+    let flag_st = st_font(mut v, c_dim(), f_mono(10.5, F_MONO, 14.0))
+    let nm_txt = ellipsize(mut v, sk.name, nm_f, inner_w - root_w - 12.0)
+    let root_txt = ellipsize(mut v, sk.root, root_f, root_w)
+    let desc = sk.description
+    let when_raw = sk.when_to_use
+    let has_when = !when_raw.is_empty()
+    let when_txt = if is_en() { "When: ${when_raw}" } else { "Когда: ${when_raw}" }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
         v.col("in", ui.Box {
             w: .Fill
-            gap: 2.0
-            pad: ui.Insets { left: 13.0, top: 8.0, right: 0.0, bottom: 8.0 }
+            h: .Hug
+            gap: 4.0
+            pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 }
         }) { mut v =>
-            v.text("nm", sk.name, nm_st)
-            v.text("pt", where_txt, path_st)
-            if !sk.description.is_empty() {
-                v.text("ds", sk.description, ds_st)
+            v.row("top", ui.Box { w: .Fill, align: .Baseline, gap: 10.0 }) { mut v =>
+                v.text("nm", nm_txt, nm_st)
+                v.text_box("rt", root_txt, .Fixed { pt: root_w }, .Hug, root_st)
             }
-            v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            if !desc.is_empty() {
+                v.text("ds", desc, desc_st)
+            }
+            if has_when {
+                v.text("wu", when_txt, when_st)
+            }
+            if !sk.model_invocable {
+                v.text("mi", loc("не вызывается моделью автоматически", "not auto-invoked by the model"), flag_st)
+            }
+            if !sk.user_invocable {
+                v.text("ui", loc("вызов командой /имя отключён", "slash invocation disabled"), flag_st)
+            }
         }
+        v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
     }
 }
 
 pub fn draw_extensions(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
     let col1_w = vw * INV_PHI
-    let col2_w = vw - col1_w
+    let col2_w = vw - col1_w - 1.0
     let line_st = v.style(ui.Style { bg: .Some(c_line()) })
-    let tree_st = v.style(ui.Style { bg: .Some(c_tree_line()) })
+    let mcp_inner = col1_w - 2.0 * PAD_X
+    let sk_inner = col2_w - 2.0 * PAD_X
 
-    v.row("ext_root", ui.Box { w: .Fill, h: .Fixed { pt: vh } }) { mut v =>
-        v.col("mcp_cell", ui.Box {
-            w: .Fixed { pt: col1_w }
-            h: .Fixed { pt: vh }
-            pad: ui.Insets.xy(PAD_X, 21.0)
-            gap: 13.0
-        }) { mut v =>
-            ext_h2(mut v, "h2", loc("MCP-серверы", "MCP servers"), "stdio / http")
-            if s.mcp_servers.len() == 0u64 {
-                let p_st = st_font(mut v, c_text(), f_sans(14.0, F_SANS, 22.65))
-                let code_st = st_font(mut v, c_hi(), f_mono(12.5, F_MONO, 22.65))
-                v.col("mcp_empty", ui.Box { w: .Fill, gap: 13.0 }) { mut v =>
-                    if s.demo {
-                        v.row("p", ui.Box { w: .Fill, align: .Baseline }) { mut v =>
-                            v.text("a", loc("Пока не подключены. Схемы грузятся только при вызове и не сбивают кэш префикса. Добавьте сервер в ", "Not connected yet. Schemas load only on call and don't invalidate the prefix cache. Add a server in "), p_st)
-                            v.text("c", "config.toml", code_st)
-                            v.text("b", ":", p_st)
-                        }
-                        ext_pre(mut v, "pre", "[mcp.servers.filesystem]\ncommand = \"npx\"\nargs = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]")
-                    } else {
-                        v.row("p", ui.Box { w: .Fill, align: .Baseline }) { mut v =>
-                            v.text("a", loc("Пока не подключены. Добавьте сервер в ", "Not connected yet. Add a server in "), p_st)
-                            v.text("c", ".mcp.json", code_st)
-                            v.text("b", " (mcpServers):", p_st)
-                        }
-                        ext_pre(mut v, "pre", "{\"mcpServers\": {\"filesystem\": {\"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]}}}")
+    let total_servers = s.mcp_servers.len()
+    let connected = 0u64
+    let tools_total = 0u64
+    let saved_total = 0u64
+    for i in 0..total_servers {
+        let srv = s.mcp_servers[i]
+        if srv.connected {
+            connected += 1u64
+            tools_total += srv.tools_count
+            saved_total += srv.saved_tokens
+        }
+    }
+    let mcp_note = if total_servers == 0u64 {
+        loc("не настроены", "not configured")
+    } else {
+        loc("из ${total_servers} подключено", "of ${total_servers} connected")
+    }
+    let tools_note = loc("лениво, при вызове", "lazy on call")
+    let skills_note = loc("обнаружено", "discovered")
+    let saved_big = if saved_total > 0u64 { "~${fmt_tok(saved_total)}" } else { "0" }
+    let saved_note = loc("вне префикс-кэша", "kept out of prefix")
+
+    let stat_w = (vw - 3.0) * 0.25
+
+    v.col("v3", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh } }) { mut v =>
+        v.row("stats", ui.Box { w: .Fill, h: .Fixed { pt: EXT_STATS_H } }) { mut v =>
+            ext_stat_cell(mut v, "st0", loc("MCP-серверы", "MCP servers"), "${connected}", mcp_note, stat_w)
+            v.rect("sd0", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+            ext_stat_cell(mut v, "st1", loc("Инструменты", "Tools"), "${tools_total}", tools_note, stat_w)
+            v.rect("sd1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+            ext_stat_cell(mut v, "st2", loc("Скиллы", "Skills"), "${s.skills.len()}", skills_note, stat_w)
+            v.rect("sd2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+            ext_stat_cell(mut v, "st3", loc("Токены схем", "Schema tokens"), saved_big, saved_note, stat_w)
+        }
+        v.rect("stats_bb", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+        v.row("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // ── Left: MCP servers ──
+            v.col("mcp_cell", ui.Box {
+                w: .Fixed { pt: col1_w }
+                h: .Fill
+                pad: ui.Insets { left: PAD_X, top: 19.0, right: PAD_X, bottom: 21.0 }
+                gap: 0.0
+            }) { mut v =>
+                let sec_t = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.0))
+                let meta_t = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                let icon_t = st_font(mut v, c_mute(), f_sans(12.5, F_SANS, 19.5))
+                v.row("hd", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.row("hl", ui.Box { w: .Hug, align: .Baseline, gap: 10.0 }) { mut v =>
+                        v.text("t", loc("MCP-серверы", "MCP servers"), sec_t)
+                        v.text("m", loc("${total_servers} настроено", "${total_servers} configured"), meta_t)
                     }
-                    reload_link(mut v, "reload")
+                    ext_reload_link(mut v, "reload", s.mcp_reloading)
                 }
-            } else {
-                v.scroll("mcp_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.col("mcp_list", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
-                        for i in 0..s.mcp_servers.len() {
-                            mcp_server_row(mut v, "srv${i}", s.mcp_servers[i], line_st)
-                        }
-                        v.col("rl_wrap", ui.Box {
-                            w: .Fill
-                            pad: ui.Insets { left: 0.0, top: 13.0, right: 0.0, bottom: 0.0 }
-                        }) { mut v =>
-                            reload_link(mut v, "reload")
+                v.spacer("g1", .Fill, .Fixed { pt: 8.0 })
+                v.text("intro", loc("Внешние инструменты, которые вызывает агент. Схемы хранятся лениво: они загружаются только в момент вызова, поэтому кэш префикса не сбрасывается.", "External tools the agent can call. Tool schemas stay lazy: they load only when a tool is invoked, so the prompt prefix cache is never invalidated."), icon_t)
+                v.spacer("g2", .Fill, .Fixed { pt: 16.0 })
+                if total_servers == 0u64 {
+                    ext_mcp_empty(mut v, mcp_inner)
+                } else {
+                    let w_name = mcp_inner * 0.34
+                    let w_status = mcp_inner * 0.20
+                    let w_tools = mcp_inner * 0.11
+                    let w_res = mcp_inner * 0.14
+                    let w_saved = mcp_inner - w_name - w_status - w_tools - w_res
+                    let th_f = f_mono(10.5, F_MONO, 14.0)
+                    let th_l = ext_cell_style(mut v, c_dim(), th_f, ui.Insets.zero(), .Left)
+                    let th_r = ext_cell_style(mut v, c_dim(), th_f, ui.Insets.zero(), .Right)
+                    v.row("thead", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+                        v.text_box("h0", loc("Сервер", "Server"), .Fixed { pt: w_name }, .Hug, th_l)
+                        v.text_box("h1", loc("Статус", "Status"), .Fixed { pt: w_status }, .Hug, th_l)
+                        v.text_box("h2", loc("Инструменты", "Tools"), .Fixed { pt: w_tools }, .Hug, th_r)
+                        v.text_box("h3", loc("Ресурсы", "Resources"), .Fixed { pt: w_res }, .Hug, th_r)
+                        v.text_box("h4", loc("Сэкономлено", "Tokens saved"), .Fixed { pt: w_saved }, .Hug, th_r)
+                    }
+                    v.rect("thead_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                    v.scroll("mcp_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("mcp_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                            for i in 0..total_servers {
+                                ext_mcp_row(mut v, "srv${i}", s.mcp_servers[i], mcp_inner, line_st)
+                            }
                         }
                     }
                 }
             }
-        }
-
-        v.rect("divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: vh }, style: line_st })
-
-        v.col("skills_cell", ui.Box {
-            w: .Fixed { pt: col2_w - 1.0 }
-            h: .Fixed { pt: vh }
-            pad: ui.Insets.xy(PAD_X, 21.0)
-            gap: 13.0
-        }) { mut v =>
-            ext_h2(mut v, "h2", loc("Скиллы", "Skills"), if is_en() { "${s.skills.len()} found" } else { "${s.skills.len()} найдено" })
-            if s.skills.len() == 0u64 {
-                let p_st = st_font(mut v, c_text(), f_sans(14.0, F_SANS, 22.65))
-                let code_st = st_font(mut v, c_hi(), f_mono(12.5, F_MONO, 22.65))
-                v.col("skills_empty", ui.Box { w: .Fill, gap: 13.0 }) { mut v =>
-                    v.row("p", ui.Box { w: .Fill, align: .Baseline }) { mut v =>
-                        v.text("a", loc("Положите папку с файлом ", "Place a folder with "), p_st)
-                        v.text("c", "SKILL.md", code_st)
-                        v.text("b", loc(" в один из каталогов:", " in one of the directories:"), p_st)
-                    }
-                    ext_pre(mut v, "pre", loc(".apsis/skills/<имя>/SKILL.md\n.agents/skills/<имя>/SKILL.md", ".apsis/skills/<name>/SKILL.md\n.agents/skills/<name>/SKILL.md"))
+            v.rect("vdiv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+            // ── Right: Skills ──
+            v.col("skills_cell", ui.Box {
+                w: .Fixed { pt: col2_w }
+                h: .Fill
+                pad: ui.Insets { left: PAD_X, top: 19.0, right: PAD_X, bottom: 21.0 }
+                gap: 0.0
+            }) { mut v =>
+                let sec_t = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.0))
+                let meta_t = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
+                let icon_t = st_font(mut v, c_mute(), f_sans(12.5, F_SANS, 19.5))
+                let sk_n = s.skills.len()
+                v.row("hd", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.text("t", loc("Скиллы", "Skills"), sec_t)
+                    v.text("m", if is_en() { "${sk_n} found" } else { "${sk_n} найдено" }, meta_t)
                 }
-            } else {
-                v.scroll("skills_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.col("skills_list", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
-                        let sk_w = col2_w - 1.0 - 68.0
-                        for i in 0..s.skills.len() {
-                            skill_row(mut v, "sk${i}", s.skills[i], sk_w, line_st, tree_st)
+                v.spacer("g1", .Fill, .Fixed { pt: 8.0 })
+                v.text("intro", loc("Переиспользуемые инструкции из SKILL.md. Вызывайте навык командой /имя или доверьте выбор агенту.", "Reusable instructions from SKILL.md. Call a skill with /name or let the agent load it automatically."), icon_t)
+                v.spacer("g2", .Fill, .Fixed { pt: 16.0 })
+                if sk_n == 0u64 {
+                    ext_skills_empty(mut v, sk_inner)
+                } else {
+                    v.scroll("skills_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("skills_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                            for i in 0..sk_n {
+                                ext_skill_row(mut v, "sk${i}", s.skills[i], sk_inner, line_st)
+                            }
                         }
                     }
                 }

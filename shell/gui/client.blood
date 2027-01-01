@@ -381,6 +381,8 @@ pub fn parse_mcp_json(raw: str) -> Vec<McpServerRow> {
         let mut_rc = item.u64_or("resources_count", 0u64) catch { _ => 0u64 }
         if mut_rc == 0u64 { mut_rc = item.u64_or("resource_count", 0u64) catch { _ => 0u64 } }
         let err_s = item.str_or("error", "") catch { _ => "" }
+        let mut_saved = item.u64_or("eager_est_tokens", 0u64) catch { _ => 0u64 }
+        if mut_saved == 0u64 { mut_saved = item.u64_or("eager_tokens_saved", 0u64) catch { _ => 0u64 } }
         out.push(McpServerRow {
             name: name
             transport: transport.clone()
@@ -388,6 +390,7 @@ pub fn parse_mcp_json(raw: str) -> Vec<McpServerRow> {
             connected: item.bool_or("connected", false) catch { _ => false }
             tools_count: mut_tc
             resources_count: mut_rc
+            saved_tokens: mut_saved
             error: err_s
             note: item.str_or("note", "") catch { _ => "" }
         })
@@ -408,6 +411,9 @@ pub fn parse_skills_json(raw: str) -> Vec<SkillRow> {
             root: item.str_or("root_label", ".apsis") catch { _ => ".apsis" }
             description: item.str_or("description", "") catch { _ => "" }
             path: item.str_or("path", "") catch { _ => "" }
+            when_to_use: item.str_or("when_to_use", "") catch { _ => "" }
+            user_invocable: item.bool_or("user_invocable", true) catch { _ => true }
+            model_invocable: item.bool_or("model_invocable", true) catch { _ => true }
         })
     }
     out

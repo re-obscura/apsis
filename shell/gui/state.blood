@@ -206,6 +206,7 @@ pub struct McpServerRow {
     pub connected: bool = false
     pub tools_count: u64 = 0u64
     pub resources_count: u64 = 0u64
+    pub saved_tokens: u64 = 0u64
     pub error: str = ""
     pub note: str = ""
 }
@@ -215,6 +216,9 @@ pub struct SkillRow {
     pub root: str = ".apsis"
     pub description: str = ""
     pub path: str = ""
+    pub when_to_use: str = ""
+    pub user_invocable: bool = true
+    pub model_invocable: bool = true
 }
 
 pub struct TelemetryState {
