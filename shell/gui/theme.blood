@@ -58,6 +58,7 @@ pub fn c_line() -> ui.Color needs { UiPrefs } { active_palette().line }
 pub fn c_up() -> ui.Color needs { UiPrefs } { active_palette().up }
 pub fn c_err() -> ui.Color needs { UiPrefs } { active_palette().err }
 pub fn c_add() -> ui.Color needs { UiPrefs } { active_palette().add }
+pub fn c_user() -> ui.Color needs { UiPrefs } { active_palette().user }
 pub fn c_prompt_line() -> ui.Color needs { UiPrefs } { active_palette().prompt_line }
 pub fn c_sel() -> ui.Color needs { UiPrefs } { active_palette().sel }
 pub fn c_dialog_border() -> ui.Color needs { UiPrefs } { active_palette().dialog_border }

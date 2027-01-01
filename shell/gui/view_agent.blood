@@ -430,7 +430,7 @@ priv fn t_gap(mut v: ui.View<Msg>, key: str, h: f32, clear_st: ui.StyleId) {
 
 priv fn turn_view(mut v: ui.View<Msg>, ti: u64, t: Turn, last: bool, tree_st: ui.StyleId, hi_st: ui.StyleId, spacer_st: ui.StyleId, spinner: u64, col_w: f32) needs { UiPrefs } {
     let a_w = col_w
-    let q_st = st_font(mut v, c_hi(), f_sans(14.0, F_SANS_SEMI, 22.652))
+    let q_st = st_font(mut v, c_user(), f_sans(14.0, F_SANS_SEMI, 22.652))
     let q_cur_st = st_font(mut v, c_dim(), f_mono(14.0, F_MONO, 22.652))
     v.col("turn${ti}", ui.Box {
         w: .Fill

@@ -114,6 +114,7 @@ pub struct Palette {
     pub up: ui.Color
     pub err: ui.Color
     pub add: ui.Color
+    pub user: ui.Color
     pub prompt_line: ui.Color
     pub sel: ui.Color
     pub dialog_border: ui.Color
@@ -140,6 +141,7 @@ pub fn palette_dark() -> Palette {
         up: ui.Color.srgb(18u8, 18u8, 17u8, 1.0)
         err: ui.Color.srgb(238u8, 123u8, 99u8, 1.0)
         add: ui.Color.srgb(134u8, 196u8, 134u8, 1.0)
+        user: ui.Color.srgb(169u8, 205u8, 164u8, 1.0)
         prompt_line: ui.Color.srgb(58u8, 58u8, 55u8, 1.0)
         sel: ui.Color.srgb(36u8, 36u8, 34u8, 1.0)
         dialog_border: ui.Color.srgb(51u8, 51u8, 51u8, 1.0)
@@ -167,6 +169,7 @@ pub fn palette_light() -> Palette {
         up: ui.Color.srgb(239u8, 237u8, 232u8, 1.0)
         err: ui.Color.srgb(190u8, 68u8, 48u8, 1.0)
         add: ui.Color.srgb(47u8, 125u8, 58u8, 1.0)
+        user: ui.Color.srgb(64u8, 122u8, 70u8, 1.0)
         prompt_line: ui.Color.srgb(201u8, 198u8, 190u8, 1.0)
         sel: ui.Color.srgb(233u8, 231u8, 225u8, 1.0)
         dialog_border: ui.Color.srgb(205u8, 202u8, 193u8, 1.0)
