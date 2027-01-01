@@ -594,6 +594,50 @@ priv fn md_code_block(mut v: ui.View<Msg>, key: str, code_lines: Vec<str>, lang:
     }
 }
 
+// Estimate rendered width of inline text without relying on host font metrics.
+// Uses character counts (UTF-8 aware) with a conservative sans-serif advance.
+priv fn md_est_text_w(s: str, size: f32) -> f32 {
+    let n = s.len()
+    let i = 0u64
+    let count = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 42u8 || b == 96u8 || b == 95u8 {
+            i += 1u64
+            continue
+        }
+        let cl = md_char_len(b)
+        i += cl
+        count += 1u64
+    }
+    count.to_f32() * size * 0.56
+}
+
+priv fn md_longest_word_w(s: str, size: f32) -> f32 {
+    let n = s.len()
+    let i = 0u64
+    let cur = 0u64
+    let best = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if md_is_ws(b) {
+            if cur > best { best = cur }
+            cur = 0u64
+            i += 1u64
+            continue
+        }
+        if b == 42u8 || b == 96u8 || b == 95u8 {
+            i += 1u64
+            continue
+        }
+        let cl = md_char_len(b)
+        i += cl
+        cur += 1u64
+    }
+    if cur > best { best = cur }
+    best.to_f32() * size * 0.58
+}
+
 // ---------- Table ----------
 priv fn md_table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, a_w: f32) needs { UiPrefs } {
     if rows.len() == 0u64 { return }
@@ -604,82 +648,51 @@ priv fn md_table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, a_w: f32) n
     if ncols == 0u64 { return }
     let body_th = md_cell_theme(mut v, false)
     let head_th = md_cell_theme(mut v, true)
-    // Natural width per column from measured inline runs.
+    // Natural width and longest-word minimum per column.
     let weights: Vec<f32> = []
-    for c in 0..ncols { weights.push(0.0) }
+    let mins: Vec<f32> = []
+    for c in 0..ncols { weights.push(0.0); mins.push(0.0) }
     for r in 0..rows.len() {
         for c in 0..ncols {
             let cell = if c < rows[r].len() { rows[r][c] } else { "" }
-            let segs = md_parse_inline(cell)
-            let th = if r == 0u64 { head_th } else { body_th }
-            let w = 0.0
-            for si in 0..segs.len() {
-                let sg = segs[si]
-                if sg.kind == 4u8 { w += v.measure_text(sg.text, th.code_f) }
-                else if sg.kind == 5u8 { w += v.measure_text(sg.text, th.link_f) }
-                else if sg.kind == 1u8 || sg.kind == 3u8 { w += v.measure_text(sg.text, th.bold_f) }
-                else if sg.kind == 2u8 { w += v.measure_text(sg.text, th.italic_f) }
-                else { w += v.measure_text(sg.text, th.normal_f) }
-            }
-            let need = w + 22.0
-            if need > weights[c] { weights[c] = need }
+            let w = md_est_text_w(cell, 13.0) + 22.0
+            if w > weights[c] { weights[c] = w }
+            let mw = md_longest_word_w(cell, 13.0) + 22.0
+            if mw > mins[c] { mins[c] = mw }
         }
     }
-    let total: f32 = 0.0
     for c in 0..ncols {
         if weights[c] < 52.0 { weights[c] = 52.0 }
-        total += weights[c]
+        if mins[c] < 46.0 { mins[c] = 46.0 }
+        if weights[c] < mins[c] { weights[c] = mins[c] }
     }
+    // Allocate: every column gets its longest-word minimum first, then the
+    // remaining width is shared by how much extra space each column wants.
     let widths: Vec<f32> = []
-    let fixed: Vec<bool> = []
-    for c in 0..ncols { widths.push(0.0); fixed.push(false) }
-    let min_w = if a_w / ncols.to_f32() >= 46.0 { 46.0 } else { a_w / ncols.to_f32() }
-    let remaining = a_w
-    let rem_w = total
-    for pass in 0..4u64 {
-        let changed = false
+    for c in 0..ncols { widths.push(0.0) }
+    let minsum = 0.0
+    for c in 0..ncols { minsum += mins[c] }
+    if minsum >= a_w {
         for c in 0..ncols {
-            if fixed[c] { continue }
-            let w = if rem_w > 0.0 { remaining * weights[c] / rem_w } else { remaining / ncols.to_f32() }
-            if w < min_w {
-                widths[c] = min_w
-                fixed[c] = true
-                changed = true
-            }
+            widths[c] = if minsum > 0.0 { a_w * mins[c] / minsum } else { a_w / ncols.to_f32() }
         }
-        if changed {
-            let used = 0.0
+    } else {
+        let rem = a_w - minsum
+        let el_sum = 0.0
+        for c in 0..ncols {
+            if weights[c] > mins[c] { el_sum += weights[c] - mins[c] }
+        }
+        if el_sum > 0.01 {
+            for c in 0..ncols {
+                let el = if weights[c] > mins[c] { weights[c] - mins[c] } else { 0.0 }
+                widths[c] = mins[c] + rem * el / el_sum
+            }
+        } else {
             let wsum = 0.0
+            for c in 0..ncols { wsum += weights[c] }
             for c in 0..ncols {
-                if fixed[c] { used += widths[c] } else { wsum += weights[c] }
+                widths[c] = mins[c] + if wsum > 0.0 { rem * weights[c] / wsum } else { rem / ncols.to_f32() }
             }
-            let next_remaining = a_w - used
-            if next_remaining < 20.0 {
-                // Too narrow: just distribute evenly.
-                for c in 0..ncols { widths[c] = a_w / ncols.to_f32(); fixed[c] = true }
-                break
-            }
-            // Update running values for next pass.
-            // (Blood has no closure capture mutation, so recompute inline below.)
-            let rem_pass = next_remaining
-            let w_pass = wsum
-            let rw = if w_pass > 0.0 { w_pass } else { 1.0 }
-            for c in 0..ncols {
-                if !fixed[c] { widths[c] = rem_pass * weights[c] / rw }
-            }
-            break
-        }
-    }
-    // Re-normalize non-fixed columns to fill the available width exactly.
-    let fixed_sum = 0.0
-    let free_sum = 0.0
-    for c in 0..ncols {
-        if fixed[c] { fixed_sum += widths[c] } else { free_sum += weights[c] }
-    }
-    let free_space = a_w - fixed_sum
-    if free_space > 0.0 && free_sum > 0.0 {
-        for c in 0..ncols {
-            if !fixed[c] { widths[c] = free_space * weights[c] / free_sum }
         }
     }
     let head_st = v.style(ui.Style { bg: .Some(c_up()), radius: 6.0 })
