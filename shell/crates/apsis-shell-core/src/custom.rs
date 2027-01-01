@@ -101,6 +101,7 @@ pub const BUILTIN_COMMAND_META: &[(&str, &str, Option<&str>, &str)] = &[
     ("context", "Разбивка контекста", None, "local"),
     ("doctor", "Диагностика окружения", None, "local"),
     ("stats", "Статистика сессии", None, "local"),
+    ("tasks", "Доска задач сессии", None, "local"),
     ("exit", "Выход", None, "local"),
 ];
 

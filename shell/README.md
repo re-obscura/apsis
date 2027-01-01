@@ -5,8 +5,8 @@ A lightweight, KV-cache-first agent harness for the local single-slot `apsis-cor
 (`apsis-shell-core`), an HTTP/1.1 + SSE daemon (`apsis-shelld`), a CLI/TUI (`apsis-shell`),
 and a native GPU desktop console built with Blood (`gui/`).
 
-The immutable static prefix (system prompt + 19 canonical tool schemas) is **7,333 chars
-(~1,834 estimated tokens)**, keeping cold prefill short and warm KV-cache reuse high.
+The immutable static prefix (system prompt + 20 canonical tool schemas) is **7,927 chars
+(~1,982 estimated tokens)**, keeping cold prefill short and warm KV-cache reuse high.
 
 ## One-click launcher
 
@@ -80,7 +80,7 @@ daemon API.
 ```text
 shell/
 ├── crates/
-│   ├── apsis-shell-core/     # Static prefix (19 tools), CacheGuard, EngineClient, sessions, permissions,
+│   ├── apsis-shell-core/     # Static prefix (20 tools), CacheGuard, EngineClient, sessions, permissions,
 │   │                         # hooks, MCP, skills, plugins, memory, code mode, LSP, CUA, workflows, agent
 │   ├── apsis-shell-daemon/   # `apsis-shelld`: REST + SSE API on 127.0.0.1:8790
 │   └── apsis-shell-cli/      # `apsis-shell`: CLI, TUI, ACP stdio, daemon/GUI launch, bench-prefix
@@ -152,6 +152,9 @@ GUI build:
 - **Agents and commands**: `.apsis/agents/*.md` and `.apsis/commands/*.md` join the built-in
   registries and `/api/agents`, `/api/commands`.
 - **Todo**: `active_form` and `blocked_by` fields in the checklist tool and GUI panel.
+- **Task board**: `task` tool with `create|update|get|list|delete` actions, persistent
+  `<session_dir>/tasks.json`, owner/dependency fields (`blocks`, `blocked_by`), statuses
+  `pending|in_progress|completed|cancelled`, and `/tasks` to print the board.
 - **CLI run**: `--output-format text|json|stream-json`, `--mode build|plan|goal`, `--effort`,
   `--permission-mode safe|default|auto|never|yolo`; JSON modes end with a single
   `{"type":"result","ok":...}` line.
@@ -163,9 +166,9 @@ GUI build:
 
 ## Six KV-cache invariants
 
-1. **Stable leading prefix** — fixed `STATIC_SYSTEM_PROMPT` (852 chars) and 19 canonical tools
+1. **Stable leading prefix** — fixed `STATIC_SYSTEM_PROMPT` (852 chars) and 20 canonical tools
    (`agent`, `bash`, `edit`, `exit_plan_mode`, `job`, `lsp`, `mcp`, `patch`, `question`, `read`,
-   `run_code`, `search`, `skill`, `todo`, `view_image`, `web_fetch`, `web_search`, `workflow`,
+   `run_code`, `search`, `skill`, `task`, `todo`, `view_image`, `web_fetch`, `web_search`, `workflow`,
    `write`) in strict alphabetical order; dynamic context (`cwd`, git branch, `AGENTS.md` up to
    8 KiB, skills catalog, memory) is injected only into the first user message.
 2. **Verbatim round-trip** — `reasoning_content` and raw `tool_calls[].function.arguments` are
@@ -193,6 +196,7 @@ GUI build:
 | `/permissions [list\|add\|remove ...]` | Manage wildcard permission rules |
 | `/autonomy [on\|off\|status]` | Full autonomy: FullAccess + Unattended |
 | `/hooks` | List configured hook events and counts |
+| `/tasks` | Show the persisted task board |
 | `/mcp`, `/skills` | Show/reload MCP servers and discovered skills |
 | `/sessions`, `/resume`, `/fork` (`/branch`) | Session management and branching |
 | `/undo`, `/rewind [N]`, `/diff` | Rewind turns and inspect/compare changes |

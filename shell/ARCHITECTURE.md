@@ -17,8 +17,8 @@ apsis-core (OpenAI-compatible API, 127.0.0.1:8789)
 
 ## 1. KV-cache-first invariants
 
-1. **Immutable leading prefix** — `STATIC_SYSTEM_PROMPT` (852 chars) and 19 canonical tool
-   schemas serialized in strict alphabetical order (7,333 chars total, ~1,834 estimated
+1. **Immutable leading prefix** — `STATIC_SYSTEM_PROMPT` (852 chars) and 20 canonical tool
+   schemas serialized in strict alphabetical order (7,927 chars total, ~1,982 estimated
    tokens). Session-specific data (`cwd`, git branch, `AGENTS.md`/`CLAUDE.md`, skills catalog,
    memory) is injected only into the first user message.
 2. **Verbatim round-trip** — `reasoning_content` and raw `tool_calls[].function.arguments`
@@ -53,11 +53,11 @@ Requests include `model`, `messages`, `tools`, `reasoning_effort`, `temperature`
 
 ## 3. Canonical tools
 
-The 19 tools exposed to the model:
+The 20 tools exposed to the model:
 
 `agent`, `bash`, `edit`, `exit_plan_mode`, `job`, `lsp`, `mcp`, `patch`, `question`, `read`,
-`run_code`, `search`, `skill`, `todo`, `view_image`, `web_fetch`, `web_search`, `workflow`,
-`write`.
+`run_code`, `search`, `skill`, `task`, `todo`, `view_image`, `web_fetch`, `web_search`,
+`workflow`, `write`.
 
 Key implementation details:
 
@@ -78,6 +78,8 @@ Key implementation details:
 - **`question`** — blocking multiple-choice questions surfaced to UI/ACP clients.
 - **`skill`** — skills listing and loading; `allowed-tools` frontmatter grants temporary
   allow rules for the loaded skill.
+- **`task`** — persistent per-session task board (`create`, `update`, `get`, `list`, `delete`)
+  stored in `<session_dir>/tasks.json` with owner, active form, status, and dependency fields.
 - **`todo`** — per-session checklist with `active_form` and `blocked_by`.
 - **`workflow`** — local DAG workflow execution (`.apsis/workflows/*.toml|json`).
 - **`exit_plan_mode`** — plan-mode tool that submits the plan for approval and switches the
@@ -120,6 +122,7 @@ Each session directory (`~/.apsis/sessions/<session-id>/`) holds:
 - `plan.md` — persisted plan artifact.
 - `queue.json` — durable prompt queue (`manual` items stay owned by the client).
 - `approvals.jsonl` — approval audit records (`asked`/`decided`, mode `0600`).
+- `tasks.json` — persistent task board state.
 
 Forking copies the event lineage with a new root pointer; undo/rewind uses recorded file
 snapshots and marks events undone without deleting history.

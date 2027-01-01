@@ -77,6 +77,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "doctor",
     "stats",
     "hooks",
+    "tasks",
     "exit",
 ];
 
@@ -2163,6 +2164,7 @@ impl AgentSession {
                 ));
                 Ok(lines.join("\n"))
             }
+            "tasks" => Ok(crate::tools::task::render_board(&self.session.dir())),
             "hooks" => {
                 let events = self.hooks.events_summary();
                 if events.is_empty() {
@@ -3571,6 +3573,7 @@ Commands:
   /doctor                                Check workspace/engine/tools readiness
   /stats                                 Show session & cache stats
   /hooks                                 List configured hook events
+  /tasks                                 Show the persisted task board
   /exit                                  Exit
 Custom commands: .apsis/commands/*.md (invoked as /name args)"
         .to_string()

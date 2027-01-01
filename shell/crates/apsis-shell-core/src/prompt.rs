@@ -1,4 +1,4 @@
-//! KV-cache-safe static system prompt and canonical 19-tool schema definitions.
+//! KV-cache-safe static system prompt and canonical 20-tool schema definitions.
 //!
 //! INVARIANT: `STATIC_SYSTEM_PROMPT` and `canonical_tools()` MUST contain zero dynamic
 //! values (no cwd, no date/time, no skills list, no MCP server names) so the engine's
@@ -36,7 +36,7 @@ pub struct PrefixStats {
     pub tool_count: usize,
 }
 
-/// Canonical 19 tools in strict alphabetical order with streaming-friendly field ordering.
+/// Canonical 20 tools in strict alphabetical order with streaming-friendly field ordering.
 /// Key order is preserved by `serde_json`'s `preserve_order` feature.
 pub fn canonical_tools() -> Vec<Value> {
     vec![
@@ -285,6 +285,28 @@ pub fn canonical_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "task",
+                "description": "Persistent task board: create|update|get|list|delete.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["create", "update", "get", "list", "delete"] },
+                        "id": { "type": "string" },
+                        "subject": { "type": "string" },
+                        "description": { "type": "string" },
+                        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"] },
+                        "owner": { "type": "string" },
+                        "active_form": { "type": "string" },
+                        "blocks": { "type": "array", "items": { "type": "string" } },
+                        "blocked_by": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "todo",
                 "description": "Replace task checklist.",
                 "parameters": {
@@ -449,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tools_alphabetical_and_count_19() {
+    fn test_tools_alphabetical_and_count_20() {
         let tools = canonical_tools();
         let names: Vec<&str> = tools
             .iter()
@@ -459,11 +481,11 @@ mod tests {
             names,
             vec![
                 "agent", "bash", "edit", "exit_plan_mode", "job", "lsp", "mcp", "patch",
-                "question", "read", "run_code", "search", "skill", "todo", "view_image",
-                "web_fetch", "web_search", "workflow", "write"
+                "question", "read", "run_code", "search", "skill", "task", "todo",
+                "view_image", "web_fetch", "web_search", "workflow", "write"
             ]
         );
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
 
         // Verify streaming-friendly parameter field ordering.
         let bash_keys: Vec<&str> = tools[1]["function"]["parameters"]["properties"]
@@ -498,17 +520,17 @@ mod tests {
     #[test]
     fn test_prefix_budget_under_ceiling() {
         let stats = prefix_stats();
-        assert_eq!(stats.tool_count, 19);
+        assert_eq!(stats.tool_count, 20);
         assert!(
-            stats.total_chars <= 7350,
-            "prefix total_chars {} exceeded 7350 (system={}, tools={})",
+            stats.total_chars <= 8000,
+            "prefix total_chars {} exceeded 8000 (system={}, tools={})",
             stats.total_chars,
             stats.system_chars,
             stats.tools_chars
         );
         assert!(
-            stats.est_tokens <= 1850,
-            "prefix est_tokens {} exceeded 1850",
+            stats.est_tokens <= 2000,
+            "prefix est_tokens {} exceeded 2000",
             stats.est_tokens
         );
     }

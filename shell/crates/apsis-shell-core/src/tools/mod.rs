@@ -5,6 +5,7 @@ pub mod image;
 pub mod patch;
 pub mod search;
 pub mod shell;
+pub mod task;
 pub mod todo;
 pub mod web;
 
@@ -28,6 +29,10 @@ pub fn classify_concurrency(tool_name: &str, args: &Value) -> ToolConcurrency {
         "read" | "view_image" | "search" | "skill" | "todo" | "web_fetch" | "web_search" | "lsp" => {
             ToolConcurrency::ReadOnly
         }
+        "task" => match args["action"].as_str() {
+            Some("list") | Some("get") => ToolConcurrency::ReadOnly,
+            _ => ToolConcurrency::Exclusive,
+        },
         "question" => ToolConcurrency::Exclusive,
         "job" => match args["action"].as_str() {
             Some("list") | Some("output") | Some("status") => ToolConcurrency::ReadOnly,
@@ -174,6 +179,7 @@ impl ToolRegistry {
             "lsp" => crate::lsp::execute(args, ctx, &self.lsp),
             "workflow" => crate::workflow::tool_execute(args, ctx),
             "todo" => todo::todo(args),
+            "task" => task::task(args, ctx),
             "web_fetch" => web::web_fetch(args, ctx),
             "web_search" => web::web_search(args, ctx),
             "question" => ToolOutput::err(
@@ -252,6 +258,10 @@ mod tests {
         assert_eq!(classify_concurrency("search", &json!({})), ToolConcurrency::ReadOnly);
         assert_eq!(classify_concurrency("skill", &json!({})), ToolConcurrency::ReadOnly);
         assert_eq!(classify_concurrency("todo", &json!({})), ToolConcurrency::ReadOnly);
+        assert_eq!(classify_concurrency("task", &json!({"action": "list"})), ToolConcurrency::ReadOnly);
+        assert_eq!(classify_concurrency("task", &json!({"action": "get"})), ToolConcurrency::ReadOnly);
+        assert_eq!(classify_concurrency("task", &json!({"action": "create"})), ToolConcurrency::Exclusive);
+        assert_eq!(classify_concurrency("task", &json!({"action": "update"})), ToolConcurrency::Exclusive);
         assert_eq!(classify_concurrency("job", &json!({"action": "list"})), ToolConcurrency::ReadOnly);
         assert_eq!(classify_concurrency("job", &json!({"action": "output"})), ToolConcurrency::ReadOnly);
         assert_eq!(classify_concurrency("job", &json!({"action": "kill"})), ToolConcurrency::Exclusive);
