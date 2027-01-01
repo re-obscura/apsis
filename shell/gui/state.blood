@@ -4,7 +4,7 @@ namespace apsis_shell
 pub const DEFAULT_PORT: u16 = 8790u16
 
 @derive(Copy, Eq, Show)
-pub enum Tab { Agent, Monitor, Extensions, States }
+pub enum Tab { Agent, Monitor, Extensions }
 
 @derive(Copy, Eq, Show)
 pub enum BlockStatus { Ok, Err, Run, Wait, Queue, Stop }
@@ -476,7 +476,7 @@ pub fn next_id(mut s: State) -> u64 {
 
 pub fn phase_label(p: SessionPhase) -> str needs { UiPrefs } {
     match p {
-        .Idle => loc("● ожидает", "● idle")
+        .Idle => ""
         .Thinking => loc("думает", "thinking")
         .Tool => loc("выполняет команду", "running tool")
         .Approval => loc("? ждёт разрешения", "? awaiting approval")

@@ -84,7 +84,7 @@ shell/
 │   │                         # hooks, MCP, skills, plugins, memory, code mode, LSP, CUA, workflows, agent
 │   ├── apsis-shell-daemon/   # `apsis-shelld`: REST + SSE API on 127.0.0.1:8790
 │   └── apsis-shell-cli/      # `apsis-shell`: CLI, TUI, ACP stdio, daemon/GUI launch, bench-prefix
-└── gui/                      # Native Blood GPU console (Agent / Monitor / MCP & Skills / States)
+└── gui/                      # Native Blood GPU console (Agent / Monitor / MCP & Skills)
 ```
 
 GUI build:

@@ -12,7 +12,7 @@ apsis-core (OpenAI-compatible API, 127.0.0.1:8789)
         │        ├── apsis-shell-daemon   HTTP/1.1 + SSE API on 127.0.0.1:8790
         │        └── apsis-shell-cli      TUI, headless run, ACP stdio, CLI utilities
         │
-        └── apsis-shell-gui (Blood)       desktop console: Agent, Monitor, MCP & Skills, States
+        └── apsis-shell-gui (Blood)       desktop console: Agent, Monitor, MCP & Skills
 ```
 
 ## 1. KV-cache-first invariants
@@ -208,8 +208,8 @@ bearer token from `remote.token` or `remote.token_file` (mode `0600`) for non-lo
 - **ACP** — Agent Client Protocol v1 over stdio (initialize, new session, prompt, cancel,
   set mode, streaming session updates, permission requests).
 - **Blood GUI** — fixed monochrome layout with golden-ratio split (`1.618fr 1fr`), header
-  height 55, content max width 680, IBM Plex fonts. Screens: Agent, Monitor, MCP & Skills,
-  States. Agent features: palette with fuzzy search and scope tabs, per-session drafts,
+  height 55, content max width 680, IBM Plex fonts. Screens: Agent, Monitor, MCP & Skills.
+  Agent features: palette with fuzzy search and scope tabs, per-session drafts,
   double-Esc stop, approval card with reject feedback, multi-select questions, queue editing,
   steering, two-source diff overlay with reviewed markers, context usage meter, autonomy
   confirmation, grouped shortcut help, Markdown rendering, and smooth auto-follow.

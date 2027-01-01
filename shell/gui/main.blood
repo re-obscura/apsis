@@ -48,7 +48,6 @@ priv fn palette_entries(s: State) -> Vec<PalEntry> needs { UiPrefs } {
         PalEntry { idx: 0u64, name: loc("Открыть агента", "Open Agent"), key: "Alt 1" },
         PalEntry { idx: 1u64, name: loc("Открыть мониторинг", "Open Monitor"), key: "Alt 2" },
         PalEntry { idx: 2u64, name: loc("MCP и скиллы", "MCP & Skills"), key: "Alt 3" },
-        PalEntry { idx: 3u64, name: loc("Состояния", "States"), key: "Alt 4" },
         PalEntry { idx: 4u64, name: loc("Новая сессия", "New session"), key: "Ctrl N" },
         PalEntry { idx: 5u64, name: loc("Сжать контекст", "Compact context"), key: "/compact" },
         PalEntry { idx: 6u64, name: loc("Отменить последний ход", "Undo last turn"), key: "/undo" },
@@ -82,7 +81,7 @@ priv fn palette_entries(s: State) -> Vec<PalEntry> needs { UiPrefs } {
     out.push(PalEntry { idx: 23u64, name: loc("Изменения рабочего дерева", "Working tree changes"), key: "git diff", group: "Actions" })
     for i in 0..out.len() {
         let idx = out[i].idx
-        if idx <= 3u64 { out[i].group = "Navigation" }
+        if idx <= 2u64 { out[i].group = "Navigation" }
         else if idx >= 20u64 { out[i].group = "Settings" }
     }
     for i in 0..s.commands.len() {
@@ -216,7 +215,6 @@ priv fn tab_from_env() -> Tab needs { std.sys.Env } {
         "extensions" => .Extensions
         "mcp" => .Extensions
         "skills" => .Extensions
-        "states" => .States
         _ => .Agent
     }
 }
@@ -274,7 +272,6 @@ priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
                     nav_tab(mut v, "t0", loc("Агент", "Agent"), s.tab is .Agent, .Agent)
                     nav_tab(mut v, "t1", loc("Мониторинг", "Monitor"), s.tab is .Monitor, .Monitor)
                     nav_tab(mut v, "t2", loc("MCP и скиллы", "MCP & Skills"), s.tab is .Extensions, .Extensions)
-                    nav_tab(mut v, "t3", loc("Состояния", "States"), s.tab is .States, .States)
                 }
             }
             let vline = v.style(ui.Style { bg: .Some(c_line()) })
@@ -284,7 +281,7 @@ priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
                 h: .Fill
                 align: .Center
                 justify: .SpaceBetween
-                pad: ui.Insets { left: 34.0, top: 0.0, right: 8.0, bottom: 0.0 }
+                pad: ui.Insets { left: 34.0, top: 0.0, right: 34.0, bottom: 0.0 }
             }) { mut v =>
                 v.row("open", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 13.0 }) { mut v =>
                     let ot = v.style(ui.Style {
@@ -300,19 +297,6 @@ priv fn draw_header(s: State, vw: f32, mut v: ui.View<Msg>) needs { UiPrefs } {
                     v.row("kb", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
                         v.on_click(.OpenPalette)
                         v.text("k", "Ctrl K", kt)
-                    }
-                }
-                v.row("win", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
-                    v.row("bmin", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
-                        v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon_min(mut c) }
-                    }
-                    v.row("bmax", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
-                        v.on_click(.ToggleFullscreen)
-                        v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon_max(mut c) }
-                    }
-                    v.row("bcls", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
-                        v.on_click(.Quit)
-                        v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon_close(mut c) }
                     }
                 }
             }
@@ -897,7 +881,7 @@ priv fn draw_shortcuts(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { 
                 shortcut_row(mut v, "r0", "Ctrl K", loc("Палитра команд: вкладки, сессии, режимы, действия", "Command palette: tabs, sessions, modes, actions"))
                 shortcut_row(mut v, "r1", "Ctrl N", loc("Новая сессия", "New session"))
                 shortcut_row(mut v, "r2", "Ctrl /", loc("Эта справка", "This help"))
-                shortcut_row(mut v, "r3", "Alt 1..4", loc("Агент · Мониторинг · MCP и скиллы · Состояния", "Agent · Monitor · MCP & Skills · States"))
+                shortcut_row(mut v, "r3", "Alt 1..3", loc("Агент · Мониторинг · MCP и скиллы", "Agent · Monitor · MCP & Skills"))
                 shortcut_section(mut v, "sin", loc("ВВОД И РЕЖИМЫ", "INPUT & MODES"))
                 shortcut_row(mut v, "r4", "Shift Tab", loc("Переключить режим: действие ↔ план", "Switch mode: act ↔ plan"))
                 shortcut_row(mut v, "r5", "Enter", loc("Отправить сообщение или выполнить команду", "Send a message or run a command"))
@@ -1170,7 +1154,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
             v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { opt: true }, .SelectTab(.Agent))
             v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { opt: true }, .SelectTab(.Monitor))
             v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { opt: true }, .SelectTab(.Extensions))
-            v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { opt: true }, .SelectTab(.States))
             v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .CycleMode)
             v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods { ctrl: true }, .OpenShortcuts)
             v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods { cmd: true }, .OpenShortcuts)
@@ -1198,7 +1181,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                     .Agent => draw_agent(s, vw, body_h, mut v)
                     .Monitor => draw_monitor(s, vw, body_h, mut v)
                     .Extensions => draw_extensions(s, vw, body_h, mut v)
-                    .States => draw_states(s, vw, body_h, mut v)
                 }
             }
         }
@@ -1504,7 +1486,6 @@ priv fn palette_exec(mut s: State, idx: u64) needs { UiPrefs, std.sys.Env, std.s
     if idx == 0u64 { s.tab = .Agent }
     else if idx == 1u64 { s.tab = .Monitor }
     else if idx == 2u64 { s.tab = .Extensions }
-    else if idx == 3u64 { s.tab = .States }
     else if idx == 4u64 { start_new_session(mut s) }
     else if idx == 5u64 { do_compact(mut s) }
     else if idx == 6u64 { s.slash_dismissed = true; if !s.demo { run_command_text(mut s, "/undo", 13u8) } }

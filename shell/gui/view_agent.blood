@@ -646,7 +646,7 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
                                 v.text("t", loc("Вмешаться", "Steer"), steer_st)
                             }
                         }
-                        v.text("state", state_txt, m_st)
+                        if !state_txt.is_empty() { v.text("state", state_txt, m_st) }
                         v.row("send", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             v.on_click(if s.streaming { .CancelTurn } else { .SendPrompt })
                             v.text("t", send_txt, send_st)

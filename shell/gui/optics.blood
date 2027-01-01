@@ -197,23 +197,3 @@ pub fn paint_chart(mut c: ui.canvas.Ctx, steps: [StepRow]) needs { UiPrefs } {
         c.line(ui.canvas.Pt.new(x, by), ui.canvas.Pt.new(x + 0.01, by), big_st)
     }
 }
-
-// ---------- Window control glyphs (16x16, stroke 1.4) ----------
-pub fn paint_icon_min(mut c: ui.canvas.Ctx) needs { UiPrefs } {
-    let st = ui.canvas.StrokeStyle { width: 1.4, ink: c_mute(), caps: 0u32 }
-    c.line(ui.canvas.Pt.new(4.0, 8.0), ui.canvas.Pt.new(12.0, 8.0), st)
-}
-
-pub fn paint_icon_max(mut c: ui.canvas.Ctx) needs { UiPrefs } {
-    let st = ui.canvas.StrokeStyle { width: 1.4, ink: c_mute(), caps: 0u32 }
-    c.line(ui.canvas.Pt.new(4.0, 4.0), ui.canvas.Pt.new(12.0, 4.0), st)
-    c.line(ui.canvas.Pt.new(12.0, 4.0), ui.canvas.Pt.new(12.0, 12.0), st)
-    c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(4.0, 12.0), st)
-    c.line(ui.canvas.Pt.new(4.0, 12.0), ui.canvas.Pt.new(4.0, 4.0), st)
-}
-
-pub fn paint_icon_close(mut c: ui.canvas.Ctx) needs { UiPrefs } {
-    let st = ui.canvas.StrokeStyle { width: 1.4, ink: c_mute(), caps: 0u32 }
-    c.line(ui.canvas.Pt.new(4.0, 4.0), ui.canvas.Pt.new(12.0, 12.0), st)
-    c.line(ui.canvas.Pt.new(12.0, 4.0), ui.canvas.Pt.new(4.0, 12.0), st)
-}

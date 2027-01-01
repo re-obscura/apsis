@@ -141,7 +141,7 @@ pub fn draw_monitor(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiP
         v.row("r2", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: row2_h } }) { mut v =>
             v.col("c3", ui.Box { w: .Fixed { pt: col1_w }, h: .Fixed { pt: row2_h } }) { mut v =>
                 v.col("c3_body", ui.Box { w: .Fill, h: .Fixed { pt: row2_h - 1.0 }, pad: pad_cell }) { mut v =>
-                    h2(mut v, "h", loc("Журнал шагов", "Step log"), loc("красным: промахи кэша", "red: cache misses"))
+                    h2(mut v, "h", loc("Журнал шагов", "Step log"), "")
                     let left_pad = ui.Insets { left: 0.0, top: 5.0, right: 6.0, bottom: 5.0 }
                     let cell_pad = ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 }
                     let th_l = cell_style(mut v, c_dim(), mono_12, left_pad, .Left)
@@ -199,7 +199,7 @@ pub fn draw_monitor(s: State, vw: f32, vh: f32, mut v: ui.View<Msg>) needs { UiP
                             }
                             v.row("hw2", ui.Box { w: .Fill, gap: 21.0 }) { mut v =>
                                 hw_block(mut v, "gpu", t.gpu_name, "${fmt_int(t.gpu_power_w)} W", fmt_int(t.gpu_temp_c), "°C", hw_cell_w, gpu_frac)
-                                hw_block(mut v, "ram", "RAM", "OOM guard", fmt_fixed1(t.ram_used_gb), "/ ${fmt_fixed1(t.ram_total_gb)}", hw_cell_w, ram_frac)
+                                hw_block(mut v, "ram", "RAM", "", fmt_fixed1(t.ram_used_gb), "/ ${fmt_fixed1(t.ram_total_gb)}", hw_cell_w, ram_frac)
                             }
                         }
                     }
