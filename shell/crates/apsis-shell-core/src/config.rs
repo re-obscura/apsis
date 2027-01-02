@@ -163,7 +163,7 @@ impl Default for Config {
         Self {
             engine_url: "http://127.0.0.1:8789".to_string(),
             model: "qwen4-35b-a3b".to_string(),
-            profile: "256k-zs".to_string(),
+            profile: "256k-turbo".to_string(),
             effort: Effort::High,
             temperature: 0.0,
             max_tokens: None,
@@ -500,7 +500,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.engine_url, "http://127.0.0.1:8789");
         assert_eq!(cfg.model, "qwen4-35b-a3b");
-        assert_eq!(cfg.profile, "256k-zs");
+        assert_eq!(cfg.profile, "256k-turbo");
         assert_eq!(cfg.effort, Effort::High);
         assert_eq!(cfg.temperature, 0.0);
         assert_eq!(cfg.context_window, 262_144);

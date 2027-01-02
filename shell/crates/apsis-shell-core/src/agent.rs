@@ -211,7 +211,8 @@ fn map_skill_tool_name(name: &str) -> String {
         "webfetch" | "web_fetch" | "fetch" => "web_fetch".to_string(),
         "websearch" | "web_search" => "web_search".to_string(),
         "todowrite" | "todo" => "todo".to_string(),
-        "task" | "agent" | "subagent" => "agent".to_string(),
+        "agent" | "subagent" => "agent".to_string(),
+        "task" => "task".to_string(),
         "askuserquestion" | "ask_user_question" | "question" => "question".to_string(),
         "skill" => "skill".to_string(),
         "mcp" => "mcp".to_string(),
@@ -5291,6 +5292,15 @@ mod tests {
             "src/a.rs"
         );
         assert_eq!(extract_stream_path("bash", r#"{"command":"ls"}"#), "");
+    }
+
+    #[test]
+    fn skill_tool_name_keeps_task_distinct_from_agent() {
+        assert_eq!(map_skill_tool_name("task"), "task");
+        assert_eq!(map_skill_tool_name("Task"), "task");
+        assert_eq!(normalize_skill_tool_pattern("task(list)"), "task(list)");
+        assert_eq!(map_skill_tool_name("agent"), "agent");
+        assert_eq!(map_skill_tool_name("subagent"), "agent");
     }
 
 }

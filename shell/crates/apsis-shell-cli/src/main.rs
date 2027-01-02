@@ -615,7 +615,10 @@ fn cmd_gui(config: Config, workspace: PathBuf, demo: bool, bind: &str) -> Result
     } else {
         let build_sh = Path::new("./gui/build.sh");
         if build_sh.is_file() {
-            let status = Command::new("bash").arg(build_sh).status()?;
+            let status = Command::new("bash")
+                .arg(build_sh)
+                .args(["build", "apsis_shell.main", "-o", FALLBACK_GUI_BIN])
+                .status()?;
             if !status.success() {
                 bail!("gui/build.sh failed with status {status}");
             }
@@ -626,8 +629,21 @@ fn cmd_gui(config: Config, workspace: PathBuf, demo: bool, bind: &str) -> Result
     };
 
     let mut cmd = Command::new(&gui_bin);
-    cmd.env("WGPU_ADAPTER_NAME", "AMD Radeon")
-        .stdin(Stdio::inherit())
+    if std::env::var_os("WGPU_ADAPTER_NAME").is_none() {
+        cmd.env("WGPU_ADAPTER_NAME", "AMD Radeon");
+    }
+    let port = daemon_guard
+        .as_ref()
+        .map(|srv| srv.local_addr().port())
+        .or_else(|| {
+            bind.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+        });
+    if let Some(port) = port {
+        cmd.env("APSIS_SHELL_PORT", port.to_string());
+    }
+    cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     if demo {

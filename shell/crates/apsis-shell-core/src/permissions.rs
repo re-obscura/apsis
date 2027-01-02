@@ -911,6 +911,13 @@ fn is_read_only_tool(tool: &str, args: &Value) -> bool {
             Some("list") | Some("output") | Some("status")
         ),
         "agent" => matches!(args["action"].as_str(), Some("list") | Some("wait")),
+        "task" => matches!(
+            args["action"]
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("list") | Some("get")
+        ),
         "workflow" => matches!(args["action"].as_str(), Some("list") | Some("validate")),
         "mcp" => matches!(
             args["action"].as_str(),
@@ -2570,6 +2577,55 @@ mod tests {
         assert_eq!(load_saved_rules(&ws).len(), 1);
         assert!(remove_rule_persistent(&ws, RuleEffect::Allow, "Bash(git status)").unwrap());
         assert!(load_saved_rules(&ws).is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn task_read_only_vs_mutating_permissions() {
+        let ws = std::env::temp_dir().join(format!(
+            "apsis-perm-task-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&ws).unwrap();
+
+        let ro = PermissionGuard::new(SandboxMode::ReadOnly, ApprovalPolicy::Ask, ws.clone());
+        let ww = PermissionGuard::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Ask, ws.clone());
+
+        // Read-only actions are allowed in Plan mode, ReadOnly sandbox, and Ask without prompting.
+        for action in ["list", "get", " LIST "] {
+            let args = json!({"action": action, "id": "T1"});
+            assert_eq!(ro.check("task", &args, false), Decision::Allow);
+            assert_eq!(ro.check("task", &args, true), Decision::Allow);
+            assert_eq!(ww.check("task", &args, false), Decision::Allow);
+            assert_eq!(ww.check("task", &args, true), Decision::Allow);
+        }
+
+        // Mutating, unknown, or missing actions are denied in Plan/ReadOnly and ask in WorkspaceWrite Ask.
+        for args in [
+            json!({"action": "create", "subject": "x"}),
+            json!({"action": "update", "id": "T1", "status": "done"}),
+            json!({"action": "delete", "id": "T1"}),
+            json!({"action": "explode"}),
+            json!({}),
+        ] {
+            assert!(
+                matches!(ro.check("task", &args, false), Decision::Deny { .. }),
+                "expected deny for read-only sandbox: {args}"
+            );
+            assert!(
+                matches!(ww.check("task", &args, true), Decision::Deny { .. }),
+                "expected deny in plan mode: {args}"
+            );
+            assert!(
+                matches!(ww.check("task", &args, false), Decision::Ask { .. }),
+                "expected ask in workspace-write ask mode: {args}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&ws);
     }
 

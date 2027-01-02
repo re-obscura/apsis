@@ -250,8 +250,9 @@ pub fn fmt_int(f: f32) -> str {
     "${std.f32.round(f).to_u64()}"
 }
 
-pub fn fmt_ctx_used(tokens: u64) -> str {
-    let pct = tokens.to_f32() / 2621.44
+pub fn fmt_ctx_used(tokens: u64, context_max: u64) -> str {
+    let max_f = if context_max > 0u64 { context_max.to_f32() } else { 262144.0 }
+    let pct = tokens.to_f32() / max_f * 100.0
     "${fmt_fixed1(pct)}% · ${fmt_u_sp(tokens)}"
 }
 

@@ -52,7 +52,7 @@ fn tool_output_category(name: &str) -> &'static str {
         "read" | "read_file" | "write" | "write_file" | "edit" | "edit_file" | "patch"
         | "apply_patch" | "search" | "glob" | "grep" | "find" | "list_files" => "files",
         "bash" | "shell" | "job" | "exec" | "command" | "run" => "shell",
-        "agent" | "subagent" | "task" | "spawn" | "fork" | "delegate" => "subagents",
+        "agent" | "subagent" | "spawn" | "fork" | "delegate" => "subagents",
         _ => "tools",
     }
 }
@@ -421,5 +421,19 @@ mod tests {
         assert!(b.subagents > 0);
         let total = b.system + b.tools + b.messages + b.reasoning + b.files + b.shell + b.subagents;
         assert!(total > 0);
+    }
+
+    #[test]
+    fn tool_output_category_places_task_under_tools_not_subagents() {
+        assert_eq!(tool_output_category("task"), "tools");
+        assert_eq!(tool_output_category("todo"), "tools");
+        assert_eq!(tool_output_category("agent"), "subagents");
+        assert_eq!(tool_output_category("subagent"), "subagents");
+
+        let tools = canonical_tools_json();
+        let messages = vec![ChatMessage::tool("c1", "task", "T1 [pending] Fix bug")];
+        let b = context_breakdown_from_messages(&messages, STATIC_SYSTEM_PROMPT, &tools);
+        assert_eq!(b.subagents, 0);
+        assert!(b.tools > estimate_tokens(&tools));
     }
 }

@@ -257,7 +257,13 @@ pub fn task(args: &Value, ctx: &ToolContext) -> ToolOutput {
             }
         }
         "list" => {
-            let status_filter = opt_str(args, &["status"]).filter(|s| !s.is_empty());
+            let status_filter = match opt_str(args, &["status"]).filter(|s| !s.is_empty()) {
+                Some(s) => match clean_status(&s) {
+                    Ok(v) => Some(v),
+                    Err(e) => return ToolOutput::err(e),
+                },
+                None => None,
+            };
             let owner_filter = opt_str(args, &["owner"]).filter(|s| !s.is_empty());
             let mut lines = Vec::new();
             for task in &board.tasks {
@@ -396,6 +402,30 @@ mod tests {
         let listed = task(&serde_json::json!({"action":"list"}), &ctx);
         assert!(listed.content.contains("T2 [pending] B"), "{}", listed.content);
         assert!(!listed.content.contains("blocked_by=T1"), "{}", listed.content);
+        let _ = fs::remove_dir_all(&ctx.workspace);
+    }
+
+    #[test]
+    fn list_normalizes_status_filter_aliases() {
+        let ctx = temp_ctx("filter-alias");
+        task(&serde_json::json!({"action":"create","subject":"Open item","status":"pending"}), &ctx);
+        task(&serde_json::json!({"action":"create","subject":"Active item","status":"in_progress"}), &ctx);
+        task(&serde_json::json!({"action":"create","subject":"Done item","status":"completed"}), &ctx);
+        task(&serde_json::json!({"action":"create","subject":"Canceled item","status":"cancelled"}), &ctx);
+
+        let open = task(&serde_json::json!({"action":"list","status":"open"}), &ctx);
+        assert!(!open.is_error && open.content.contains("Open item") && !open.content.contains("Done item"), "{}", open.content);
+        let todo = task(&serde_json::json!({"action":"list","status":"TODO"}), &ctx);
+        assert!(!todo.is_error && todo.content.contains("Open item"), "{}", todo.content);
+        let doing = task(&serde_json::json!({"action":"list","status":"doing"}), &ctx);
+        assert!(!doing.is_error && doing.content.contains("Active item") && !doing.content.contains("Open item"), "{}", doing.content);
+        let done = task(&serde_json::json!({"action":"list","status":"done"}), &ctx);
+        assert!(!done.is_error && done.content.contains("Done item") && !done.content.contains("Open item"), "{}", done.content);
+        let canceled = task(&serde_json::json!({"action":"list","status":"canceled"}), &ctx);
+        assert!(!canceled.is_error && canceled.content.contains("Canceled item") && !canceled.content.contains("Done item"), "{}", canceled.content);
+
+        let invalid = task(&serde_json::json!({"action":"list","status":"bogus"}), &ctx);
+        assert!(invalid.is_error, "expected error for invalid status filter");
         let _ = fs::remove_dir_all(&ctx.workspace);
     }
 }

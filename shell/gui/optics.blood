@@ -39,15 +39,16 @@ priv fn push_square(mut out: Vec<ui.engine.TriInst>, x: f32, y: f32, s: f32, col
     out.push(ui.engine.tri_solid(x, y, x + s, y + s, x, y + s, col, 1.0, ui.engine.NO_CLIP, 0u32))
 }
 
-pub fn build_spiral_tris(w: f32, h: f32, ctx: ContextData, hl: i32) -> Vec<ui.engine.TriInst> needs { UiPrefs } {
+pub fn build_spiral_tris(w: f32, h: f32, ctx: ContextData, hl: i32, context_max: u64) -> Vec<ui.engine.TriInst> needs { UiPrefs } {
     let out = Vec.with_capacity<ui.engine.TriInst>(19000u64)
     if w < 20.0 || h < 20.0 { return out }
+    let max_f = if context_max > 0u64 { context_max.to_f32() } else { 262144.0 }
     let r = Rng { s: 7u64 }
     let acc: u64 = 0u64
     for j in 0..7u64 {
         let tok = ctx_at(ctx, j)
-        let a = acc.to_f32() / 262144.0
-        let len = tok.to_f32() / 262144.0
+        let a = acc.to_f32() / max_f
+        let len = tok.to_f32() / max_f
         acc += tok
         let count = (tok + 13u64) / 14u64
         for _ in 0..count {
@@ -60,7 +61,7 @@ pub fn build_spiral_tris(w: f32, h: f32, ctx: ContextData, hl: i32) -> Vec<ui.en
             push_square(mut out, x, y, size, c_spiral().with_alpha(spiral_alpha(al)))
         }
     }
-    let t = acc.to_f32() / 262144.0
+    let t = acc.to_f32() / max_f
     while t < 1.0 {
         let tt = t + rng_next(mut r) * 0.002
         let al = if hl < 0i32 { 0.24 } else { 0.1 }
@@ -71,14 +72,15 @@ pub fn build_spiral_tris(w: f32, h: f32, ctx: ContextData, hl: i32) -> Vec<ui.en
     out
 }
 
-pub fn spiral_hit(w: f32, h: f32, ctx: ContextData, px: f32, py: f32) -> i32 {
+pub fn spiral_hit(w: f32, h: f32, ctx: ContextData, px: f32, py: f32, context_max: u64) -> i32 {
     if w < 20.0 || h < 20.0 { return -1i32 }
+    let max_f = if context_max > 0u64 { context_max.to_f32() } else { 262144.0 }
     let r = Rng { s: 7u64 }
     let acc: u64 = 0u64
     for j in 0..7u64 {
         let tok = ctx_at(ctx, j)
-        let a = acc.to_f32() / 262144.0
-        let len = tok.to_f32() / 262144.0
+        let a = acc.to_f32() / max_f
+        let len = tok.to_f32() / max_f
         acc += tok
         let count = (tok + 13u64) / 14u64
         for _ in 0..count {
@@ -137,10 +139,19 @@ pub fn build_dots_tris(w: f32, frac: f32) -> Vec<ui.engine.TriInst> needs { UiPr
 
 
 // Chrome canvas blends globalAlpha in sRGB; Blood's tri pipeline blends in linear RGB.
-// Pre-convert the desired sRGB alpha into the linear alpha that reproduces the same on-black result.
+// Pre-convert the desired sRGB alpha into the linear alpha that reproduces the same on-background result.
 pub fn spiral_alpha(a: f32) -> f32 needs { UiPrefs } {
-    let c = c_spiral()
     let t = clamp_f32(a, 0.0, 1.0)
+    if UiPrefs.light() {
+        let fg = c_spiral()
+        let bg = c_bg()
+        let ts = 247.0 + (48.0 - 247.0) * t
+        let target = ui.Color.srgb(ts.to_u8(), ts.to_u8(), ts.to_u8(), 1.0)
+        let denom = bg.r - fg.r
+        if denom <= 0.0001 { return t }
+        return clamp_f32((bg.r - target.r) / denom, 0.0, 1.0)
+    }
+    let c = c_spiral()
     let target = ui.Color.srgb((236.0 * t).to_u8(), (234.0 * t).to_u8(), (227.0 * t).to_u8(), 1.0)
     if c.r <= 0.0001 { return t }
     clamp_f32(target.r / c.r, 0.0, 1.0)

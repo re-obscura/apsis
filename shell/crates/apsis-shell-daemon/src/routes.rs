@@ -3587,7 +3587,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn session_cwd_switch_rebinds_active_workspace() {
         let ws_a = temp_dir("cwd-a");
         let ws_b = temp_dir("cwd-b");

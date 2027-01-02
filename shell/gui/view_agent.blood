@@ -746,7 +746,7 @@ priv fn dock_view(s: State, mut v: ui.View<Msg>) needs { UiPrefs } {
     }
 }
 
-priv fn ctx_h2(mut v: ui.View<Msg>, total: u64, pct: f32, hi_st: ui.StyleId) needs { UiPrefs } {
+priv fn ctx_h2(mut v: ui.View<Msg>, total: u64, context_max: u64, pct: f32, hi_st: ui.StyleId) needs { UiPrefs } {
     let t_st = st_font(mut v, c_hi(), f_sans(13.0, F_SANS_SEMI, 21.034))
     let n_st = st_font(mut v, c_dim(), f_mono(11.0, F_MONO, 14.0))
     let act_st = v.style(ui.Style {
@@ -762,7 +762,7 @@ priv fn ctx_h2(mut v: ui.View<Msg>, total: u64, pct: f32, hi_st: ui.StyleId) nee
                 let warn_st = st_font(mut v, c_err(), f_mono(11.0, F_MONO, 14.0))
                 v.text("w", "${pct.to_i32()}% · ", warn_st)
             }
-            v.text("u", fmt_ctx_used(total), n_st)
+            v.text("u", fmt_ctx_used(total, context_max), n_st)
             v.text("d", " · ", n_st)
             v.col("act", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                 v.on_click(.CompactNow)
@@ -836,15 +836,16 @@ priv fn ctx_view(s: State, top_h: f32, ctx_w: f32, mut v: ui.View<Msg>) needs { 
         pad: ui.Insets.xy(34.0, 21.0)
     }) { mut v =>
         let total_ctx = ctx_total(s.context)
-        let pct_ctx = if s.telemetry.context_max > 0u64 { total_ctx.to_f32() / s.telemetry.context_max.to_f32() * 100.0 } else { 0.0 }
-        ctx_h2(mut v, total_ctx, pct_ctx, hi_st)
+        let ctx_max = s.telemetry.context_max
+        let pct_ctx = if ctx_max > 0u64 { total_ctx.to_f32() / ctx_max.to_f32() * 100.0 } else { 0.0 }
+        ctx_h2(mut v, total_ctx, ctx_max, pct_ctx, hi_st)
         v.col("map_wrap", ui.Box {
             w: .Fill
             pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 }
         }) { mut v =>
             v.stack("map", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h } }) { mut v =>
                 v.col("tris", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h } }) { mut v =>
-                    let tris = build_spiral_tris(map_w, map_h, s.context, hl)
+                    let tris = build_spiral_tris(map_w, map_h, s.context, hl, ctx_max)
                     v.tris(tris.view_of())
                 }
                 v.canvas("mark", ui.Size { w: map_w, h: map_h }) { mut c, _ =>
@@ -853,7 +854,7 @@ priv fn ctx_view(s: State, top_h: f32, ctx_w: f32, mut v: ui.View<Msg>) needs { 
                 v.rect("hit", ui.Box { w: .Fixed { pt: map_w }, h: .Fixed { pt: map_h }, style: clear_st })
                 v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
                     .Move => {
-                        let hit = spiral_hit(map_w, map_h, ctx_snapshot, e.x, e.y)
+                        let hit = spiral_hit(map_w, map_h, ctx_snapshot, e.x, e.y, ctx_max)
                         if hit >= 0i32 { ui.Reply.Send(.HoverSpiral(hit)) } else { ui.Reply.Pass }
                     }
                     .Leave => ui.Reply.Send(.HoverSpiral(-1i32))

@@ -87,15 +87,16 @@ start_engine() {
   fi
   [ -x "$ENGINE_SCRIPT" ] || die "не найден скрипт движка: $ENGINE_SCRIPT"
   [ -x "$ENGINE_BIN" ] || die "не найден бинарник движка: $ENGINE_BIN"
-  echo "Запускаю движок (256k-zs)..."
-  notify "Запускаю движок 256k-zs, это может занять до минуты..."
+  local profile="${APSIS_PROFILE:-256k-turbo}"
+  echo "Запускаю движок (${profile})..."
+  notify "Запускаю движок ${profile}, это может занять до минуты..."
   export LMX_MODELS="${LMX_MODELS:-$ROOT/models}"
   export PORT="${PORT:-8789}"
   local log="$LOG_DIR/engine.log"
   {
     echo "=== $(date '+%F %T') start engine ==="
   } >> "$log"
-  ( cd "$CORE" && nohup "$ENGINE_SCRIPT" --profile 256k-zs >> "$log" 2>&1 & echo $! > "$RUN_DIR/engine.pid" )
+  ( cd "$CORE" && nohup "$ENGINE_SCRIPT" --profile "$profile" >> "$log" 2>&1 & echo $! > "$RUN_DIR/engine.pid" )
 }
 
 start_daemon() {
