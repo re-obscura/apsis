@@ -56,6 +56,8 @@ pub struct Gpu {
     pub coherent_amd: bool,
     pub dot8: bool,
     pub moe_dp4a: bool,
+    pub attn_dp4a: bool,
+    pub w4_fuse: bool,
     prof: Option<Prof>,
     pub mm_part: u64,
     pub mvi_q: u64,
@@ -244,7 +246,7 @@ impl Gpu {
         let share = vec![qfam];
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, moe_dp4a: false, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, moe_dp4a: false, attn_dp4a: false, w4_fuse: false, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -263,6 +265,8 @@ impl Gpu {
             ("conv_silu", CONV_SILU),
             ("l2norm_heads", L2NORM_HEADS),
             ("gdn_step", GDN_STEP),
+            ("gdn_step_lazy", GDN_STEP_LAZY),
+            ("gdn_replay", GDN_REPLAY),
             ("gated_norm", GATED_NORM),
             ("qk_rope", QK_ROPE),
             ("attn", ATTN),
@@ -284,9 +288,11 @@ impl Gpu {
             ("kv_dedup_map", KV_DEDUP_INDEX),
             ("kv_dedup_copy", KV_DEDUP_COPY),
             ("kvc_lookup", KVC_LOOKUP),
+            ("kvc_lookup_fast", KVC_LOOKUP_FAST),
             ("kvc_copy", KVC_COPY),
             ("kvc_copy_t64", KVC_COPY_NEW),
             ("kvc_copy_t32", KVC_COPY_T32),
+            ("kvc_copy_fast", KVC_COPY_FAST),
             ("attn_comb", ATTN_COMB),
             ("idx_prep", IDX_PREP),
             ("idx_prep_dp", IDX_PREP_DP),
@@ -324,9 +330,12 @@ impl Gpu {
             ("itopk_merge", ITOPK_MERGE),
             ("itopk_select", ITOPK_SELECT),
             ("itopk_compact", ITOPK_COMPACT),
+            ("itopk_compact_cnt", ITOPK_COMPACT_CNT),
+            ("itopk_compact_scat", ITOPK_COMPACT_SCAT),
             ("itopk_refine", ITOPK_REFINE),
             ("itopk_select_compact", ITOPK_SELECT_COMPACT),
             ("route1", ROUTE1),
+            ("route_share1", ROUTE_SHARE1),
             ("headmv", HEADMV),
             ("mla_prep", MLA_PREP),
             ("attn_mla", ATTN_MLA),
@@ -349,15 +358,20 @@ impl Gpu {
             ("mred", MRED),
             ("tap_cap", TAP_CAP),
             ("drope", DROPE),
+            ("drope_f16", DROPE_F16),
             ("dattn", DATTN),
+            ("dattn_f16", DATTN_F16),
             ("dattn4", DATTN4),
             ("dconv", DCONV),
             ("dmax", DMAX),
+            ("dtopk16_part", DTOPK16_PART),
+            ("dtopk16_merge", DTOPK16_MERGE),
             ("attn_gqa", ATTN_GQA),
             ("attn_gqa_g", ATTN_GQA_G),
             ("attn_gqa_g256", ATTN_GQA_G256),
             ("attn_gqa_g256f", ATTN_GQA_G256F),
             ("attn_batch_part", ATTN_BATCH_PART),
+            ("attn_dense_part", ATTN_DENSE_PART),
             ("copy_plan", COPY_PLAN),
             ("hout_copy", HOUT_COPY),
             ("moen_gu", MOEN_GU),
@@ -367,12 +381,17 @@ impl Gpu {
             ("share1", SHARE1),
             ("attn_part", ATTN_PART),
             ("dattn_part", DATTN_PART),
+            ("dattn_part_f16", DATTN_PART_F16),
             ("attn_join", ATTN_JOIN),
             ("hc_late", HC_LATE),
             ("moe_fin", MOE_FIN),
             ("moe_fin_late", MOE_FIN_LATE),
             ("q8rows", Q8ROWS),
             ("q8rows2", Q8ROWS2),
+            ("rmsnorm_q8", RMSNORM_Q8),
+            ("ew_q8", EW_Q8),
+            ("hc_combine_q8", HC_COMBINE_Q8),
+            ("gated_norm_q8", GATED_NORM_Q8),
             ("mm8s", MM8S),
             ("mm8t", MM8T),
             ("mm8s32", MM8S32),
@@ -391,6 +410,10 @@ impl Gpu {
         }
         if g.dot8 {
             g.moe_dp4a = MOE_DP4A.iter().all(|&(n, spv)| g.add_pipeline(n, spv).is_ok());
+            g.attn_dp4a = g.add_pipeline("attn_batch_dp4a", ATTN_BATCH_DP4A).is_ok();
+            g.w4_fuse = g.add_pipeline("hc_up_combine_q8", HC_UP_COMBINE_Q8).is_ok()
+                && g.add_pipeline("hc_down_ew_q8", HC_DOWN_EW_Q8).is_ok()
+                && g.add_pipeline("shexp_gu_ew_q8", SHEXP_GU_EW_Q8).is_ok();
         }
         if g.dot8 && !nomvi() {
             for (n, spv) in MVI_PIPES {
@@ -838,6 +861,23 @@ impl Gpu {
         self.run(name, p, push, gx, gy);
     }
 
+    pub fn dispatch_indirect(&mut self, pipe: &str, args_buf: vk::Buffer, args_off: u64, push: &Push) {
+        self.begin();
+        let (name, p) = self.pipes.get_key_value(pipe).map(|(k, p)| (*k, *p)).unwrap_or_else(|| panic!("no pipeline {pipe}"));
+        unsafe {
+            self.dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, p);
+            self.dev.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push.bytes());
+            self.dev.cmd_dispatch_indirect(self.cmd, args_buf, args_off);
+        }
+        if self.prof.is_some() {
+            let name = self.tag.take().unwrap_or(name);
+            self.stamp(name);
+        }
+        if self.sync_all {
+            self.barrier();
+        }
+    }
+
     pub fn form(&mut self, pipe: &'static str, a: usize, b: u32, push: &Push, gx: u32, gy: u32) {
         if gx == 0 || gy == 0 {
             return;
@@ -973,12 +1013,12 @@ impl Gpu {
         self.begin();
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ)];
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::INDIRECT_COMMAND_READ)];
         unsafe {
             self.dev.cmd_pipeline_barrier(
                 self.cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::DRAW_INDIRECT,
                 vk::DependencyFlags::empty(),
                 &mb,
                 &[],
@@ -1128,6 +1168,40 @@ impl Gpu {
     pub fn submit_wait(&mut self) -> Result<(), String> {
         self.submit()?;
         self.wait()
+    }
+
+    /// Reserve the next MVI ring slot `(q, d, s)` for fused `*_q8` producers.
+    pub fn next_mvi_slot(&mut self) -> (u64, u64, u64) {
+        let k = self.mvi_next % MVI_RING;
+        self.mvi_next += 1;
+        (self.mvi_q + k * MVI_SLOT, self.mvi_d + k * MVI_YSLOT, self.mvi_s + k * MVI_YSLOT)
+    }
+
+    /// Populate `mvi_cache` after a fused producer + barrier so subsequent
+    /// `mm_int8`/`mm_q4k`/`mm_q6k`/`mm_kq` calls skip `q8rows` and its barrier.
+    pub fn seed_mvi_cache(&mut self, x: u64, x_stride: usize, cols: usize, n: usize, q: u64, d: u64, s: u64) {
+        if !crate::config::no_q8c() {
+            self.mvi_cache = Some((x, x_stride, cols, n, q, d, s));
+        }
+    }
+
+    /// Return cached Q8_0 `(q, d)` for `(x, x_stride, cols, n)`, or quantize via `q8rows`.
+    pub fn mvi_quant(&mut self, x: u64, x_stride: usize, cols: usize, n: usize) -> (u64, u64) {
+        let use_cache = !crate::config::no_q8c();
+        if use_cache {
+            if let Some(c) = self.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == cols && c.3 == n) {
+                return (c.4, c.5);
+            }
+        }
+        let nb = cols / 32;
+        let (q, d, s) = self.next_mvi_slot();
+        let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
+        self.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
+        self.barrier();
+        if use_cache {
+            self.mvi_cache = Some((x, x_stride, cols, n, q, d, s));
+        }
+        (q, d)
     }
 }
 
@@ -1633,7 +1707,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
     g.tag_shape(pipe, w.rows, w.cols);
     static MVIG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let cap = *MVIG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    let cap = *MVIG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(512).max(1));
     g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
     true
 }
@@ -1668,7 +1742,7 @@ pub fn mm_q4k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: us
         .u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
     g.tag_shape(pipe, w.rows, w.cols);
     static Q4KG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let cap = *Q4KG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    let cap = *Q4KG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(512).max(1));
     g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
     true
 }
@@ -1715,7 +1789,7 @@ pub fn mm_kq(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usi
         .u32(accumulate as u32)
         .f32(alpha);
     g.tag_shape(pipe, w.rows, w.cols);
-    let cap = *MVIG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    let cap = *MVIG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(512).max(1));
     let rps = 256 / lpr as usize;
     g.dispatch(pipe, &p, rows.div_ceil(rps).min(cap as usize) as u32);
     true

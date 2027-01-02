@@ -199,7 +199,7 @@ fn main() {
                     "--idle-mins" => idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(idle),
                     "--profile" => {
                         let Some(val) = it.next() else {
-                            eprintln!("error: --profile requires a value (512k | 256k | 256k-zs)");
+                            eprintln!("error: --profile requires a value (512k | 256k | 256k-zs | 256k-turbo)");
                             std::process::exit(2);
                         };
                         match config::Profile::parse(val) {
@@ -211,10 +211,13 @@ fn main() {
                         }
                     }
                     other => {
-                        eprintln!("usage: apsis-core api [--port 8789] [--model <id>] [--variant <dir>] [--context N] [--idle-mins 15] [--profile 512k|256k|256k-zs] (unknown '{other}')");
+                        eprintln!("usage: apsis-core api [--port 8789] [--model <id>] [--variant <dir>] [--context N] [--idle-mins 15] [--profile 512k|256k|256k-zs|256k-turbo] (unknown '{other}')");
                         std::process::exit(2);
                     }
                 }
+            }
+            if profile.is_none() && context.map_or(true, |c| c <= 262_144) {
+                profile = Some(config::Profile::Turbo256k);
             }
             if let Some(p) = profile {
                 p.apply_env_defaults();

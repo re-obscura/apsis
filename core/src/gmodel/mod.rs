@@ -23,7 +23,7 @@ mod tests;
 #[allow(unused_imports)]
 pub use cache::{warm_report_at, warm_report_begin, warm_report_end};
 #[allow(unused_imports)]
-pub use config::{dp4a_pipe, expert_grid, expert_pipe, expert_pipe_for, expert_pipe_n, gpu_kind, moe_cb8, moe_cbk};
+pub use config::{dp4a_pipe, dp4a_pipe_rows, expert_grid, expert_pipe, expert_pipe_for, expert_pipe_n, gpu_kind, moe_cb8, moe_cbk};
 use config::*;
 use cache::*;
 #[cfg(test)]
@@ -159,6 +159,11 @@ pub struct GpuModel {
     sc: HashMap<&'static str, B>,
     conv: Vec<Option<B>>,
     ssm: Vec<Option<B>>,
+    ssm_b: Vec<Option<B>>,
+    gdn_save_qkv: Vec<Option<B>>,
+    gdn_save_ba: Vec<Option<B>>,
+    gdn_state_idx: Vec<(usize, usize)>,
+    gdn_lazy: bool,
     kc: Vec<Option<B>>,
     vc: Vec<Option<B>>,
     kblk: Vec<Option<B>>,
@@ -212,7 +217,10 @@ pub struct GpuModel {
     lscale: Vec<f32>,
     stream: Option<(u64, vk::Buffer, *mut u8)>,
     copy_plan: u64,
+    copy_plan_alt: u64,
+    copy_plan_ck: u64,
     copy_n: u32,
+    copy_n_ck: u32,
     stream_cap: usize,
     streamed: u64,
     kv_pt: usize,
@@ -322,6 +330,9 @@ pub struct GpuModel {
     hout_mv: Vec<f32>,
     hout_lv: Vec<f32>,
     moe_stats: bool,
+    /// Pre-quantized Q8_0 `(m_addr, n_tok, q_addr, d_addr)` populated by `hc_combine_q8` for `hc_ffn`,
+    /// reused directly by `run_experts` to skip redundant `q8rows`.
+    m_q8: Option<(u64, usize, u64, u64, u64)>,
 }
 
 struct RawPtr(*mut u8);
@@ -359,11 +370,20 @@ struct Zs {
     late: (u64, vk::Buffer, *mut u8),
     keep: B,
     both: B,
+    ind: B,
 }
 
 
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
+        Self::load_with_draft(cpu, gpu_index, max_t, vram_budget, draft, None)
+    }
+
+    pub fn load_with_draft(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool, draft_reserve: Option<u64>) -> Result<GpuModel, String> {
+        Self::load_with_draft_usage(cpu, gpu_index, max_t, vram_budget, draft, draft_reserve, None)
+    }
+
+    pub fn load_with_draft_usage(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool, draft_reserve: Option<u64>, usage: Option<&[f32]>) -> Result<GpuModel, String> {
         let df_ck = df_ck_from_env();
         let dnb = dnb_from_env();
         let lcnu = lcnu_on();
@@ -398,7 +418,13 @@ impl GpuModel {
             } else if wt.cols % 32 == 0 && ((wt.ty == 30 && side8 >= 1) || (wt.ty == 0 && side8 >= 2)) {
                 gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             } else if wt.ty == 14 && crate::kq::kq_native() {
-                if name == "output.weight" {
+                if name == "output.weight"
+                    || (g.dot8
+                        && crate::kq::q6k_native()
+                        && wt.cols % 256 == 0
+                        && wt.cols <= 8192
+                        && matches!(wt.cols / 32, 8 | 16 | 32 | 64 | 128 | 256))
+                {
                     gpu::upload_raw(&mut g, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
                 } else {
                     gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
@@ -562,26 +588,26 @@ impl GpuModel {
                 bank_sc.insert(name, B { a, b });
             }
         }
-        // MTP scratch: 8 tokens for batched prompt KV fill, one token for the chain source
-        // and the last target hidden row (hprev).
-        let mtp_sc: [(&'static str, usize); 7] = [
-            ("eraw", 8 * dm.h),
-            ("en", 8 * dm.h),
-            ("hn", 8 * dm.r),
-            ("cat", 16 * dm.r),
-            ("xm", 8 * dm.r),
-            ("srcm", dm.r),
-            ("hprev", dm.r),
-        ];
-        for &(name, n) in &mtp_sc {
-            let (a, b) = g.buffer((n * 4) as u64)?;
-            sc.insert(name, B { a, b });
-            if bank_on {
+        let mtp = w.contains_key(&format!("blk.{}.nextn.eh_proj.weight", c.n_layer));
+        // MTP scratch: only allocated when native MTP is present, and never duplicated
+        // in bank_sc (forward_pipe swaps banks in matched pairs and never runs MTP).
+        if mtp {
+            let mtp_sc: [(&'static str, usize); 7] = [
+                ("eraw", 8 * dm.h),
+                ("en", 8 * dm.h),
+                ("hn", 8 * dm.r),
+                ("cat", 16 * dm.r),
+                ("xm", 8 * dm.r),
+                ("srcm", dm.r),
+                ("hprev", dm.r),
+            ];
+            for &(name, n) in &mtp_sc {
                 let (a, b) = g.buffer((n * 4) as u64)?;
-                bank_sc.insert(name, B { a, b });
+                sc.insert(name, B { a, b });
             }
         }
-        let (a, b) = g.buffer((c.vocab.max(1) * 4) as u64)?;
+        let out_rows = if mtp || draft { 8 } else { 1 };
+        let (a, b) = g.buffer((out_rows * c.vocab.max(1) * 4) as u64)?;
         sc.insert("out", B { a, b });
         let first_attn = (0..c.n_layer).find(|&l| c.full_attn[l]).unwrap_or(0);
         let idx = match (w.get(&format!("blk.{first_attn}.indexer.q_proj.weight")), w.get(&format!("blk.{first_attn}.indexer.k_proj.weight"))) {
@@ -725,6 +751,7 @@ impl GpuModel {
         let mut state_bytes = Vec::new();
         let mut conv = Vec::new();
         let mut ssm = Vec::new();
+        let mut gdn_state_idx: Vec<(usize, usize)> = Vec::new();
         let mut kc = Vec::new();
         let mut vc = Vec::new();
         let mut kblk = Vec::new();
@@ -767,14 +794,15 @@ impl GpuModel {
                 let (ca, cb) = g.buffer(cs)?;
                 let (sa, sb) = g.buffer(ss)?;
                 state_bytes.push((cb, cs));
+                let sidx = state_bytes.len();
                 state_bytes.push((sb, ss));
+                gdn_state_idx.push((l, sidx));
                 conv.push(Some(B { a: ca, b: cb }));
                 ssm.push(Some(B { a: sa, b: sb }));
                 kc.push(None);
                 vc.push(None);
             }
         }
-        let mtp = w.contains_key(&format!("blk.{}.nextn.eh_proj.weight", c.n_layer));
         let (mtp_ik, mtp_ik_bytes) = if mtp {
             let bytes = (4 * ihd * 4) as u64;
             let (a, b) = g.buffer(bytes)?;
@@ -831,25 +859,34 @@ impl GpuModel {
         let hl = (3 * c.conv_k.saturating_sub(1).max(1) * dm.r * 4) as u64;
         let (pa, pb) = g.buffer(hl)?;
         state_bytes.push((pb, hl));
+        let cold_host = crate::config::env_bool("LMX_COLD_HOST", true);
         let mut snap_bufs = Vec::with_capacity(state_bytes.len());
         let mut base_bufs = Vec::with_capacity(state_bytes.len());
         let mut trail_bufs = Vec::new();
         for &(_, n) in &state_bytes {
-            snap_bufs.push(g.buffer(n)?.1);
-            base_bufs.push(g.buffer(n)?.1);
+            snap_bufs.push(if cold_host { g.host_buffer(n)?.1 } else { g.buffer(n)?.1 });
+            base_bufs.push(if cold_host { g.host_buffer(n)?.1 } else { g.buffer(n)?.1 });
             if cfg!(windows) {
                 trail_bufs.push(g.buffer(n)?.1);
             }
         }
         let (snap_hprev, base_hprev, trail_hprev) = if mtp {
             let hb = (dm.r * 4) as u64;
-            (Some(g.buffer(hb)?.1), Some(g.buffer(hb)?.1), if cfg!(windows) { Some(g.buffer(hb)?.1) } else { None })
+            (
+                Some(if cold_host { g.host_buffer(hb)?.1 } else { g.buffer(hb)?.1 }),
+                Some(if cold_host { g.host_buffer(hb)?.1 } else { g.buffer(hb)?.1 }),
+                if cfg!(windows) { Some(g.buffer(hb)?.1) } else { None },
+            )
         } else {
             (None, None, None)
         };
+        if cold_host {
+            let cold_bytes: u64 = state_bytes.iter().map(|s| s.1).sum::<u64>() * 2 + if mtp { (dm.r * 4 * 2) as u64 } else { 0 };
+            crate::ipc::log("info", format!("cold snapshots moved to host-visible memory ({:.1} MiB VRAM reclaimed)", cold_bytes as f64 / (1u64 << 20) as f64));
+        }
         let hin = g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?;
         let bank_host = if bank_sc.is_empty() { None } else { Some((g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?, g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?)) };
-        let hout = g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?;
+        let hout = g.readback_buffer(((NB * (dm.h + dm.ne) + out_rows * c.vocab) * 4) as u64)?;
         let mut exp_sizes = Vec::with_capacity(c.n_layer);
         let mut exp_kind = Vec::with_capacity(c.n_layer);
         let mut gpu_exp = true;
@@ -892,7 +929,23 @@ impl GpuModel {
         };
         let mtp_plan = mtp || dfl_plan;
         let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
-        let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
+        let has_gdn = !c.shortconv.iter().any(|&x| x) && c.mla.is_none() && dm.d == 128 && c.full_attn.iter().any(|&f| !f);
+        let gdn_lazy = crate::config::gdn_lazy() && mtp_plan && has_gdn;
+        let dfl_reserve = if dfl_plan { draft_reserve.unwrap_or(420u64 << 20) } else { 0 };
+        let state_total: u64 = state_bytes.iter().map(|s| s.1).sum();
+        let n_gdn = ssm.iter().filter(|x| x.is_some()).count() as u64;
+        let ssm_total: u64 = if gdn_lazy { n_gdn * (dm.vh * dm.d * dm.d * 4) as u64 } else { 0 };
+        let gdn_save_total: u64 = if gdn_lazy { n_gdn * (ck_cap as u64) * ((dm.ch + 2 * dm.vh) * 4) as u64 } else { 0 };
+        let ck_bytes = if gdn_lazy {
+            (state_total - ssm_total) * ck_slots + ssm_total + gdn_save_total
+        } else {
+            state_total * ck_slots
+        };
+        let mtp_extra = if mtp_plan { ck_bytes + (8 * c.vocab * 4) as u64 } else { 0 } + dfl_reserve;
+        if gdn_lazy && state_total * ck_slots > ck_bytes {
+            let saved = (state_total * ck_slots - ck_bytes) as f64 / (1u64 << 20) as f64;
+            crate::ipc::log("info", format!("GDN lazy replay enabled (ck={ck_cap}, {:.1} MiB saved vs {ck_slots}x SSM checkpoints)", saved));
+        }
         let mtp_slots_want = if mtp && gpu_exp { crate::config::mtp_slots() } else { 0 };
         let mtp_slots = if mtp_slots_want > 0 {
             let ml = c.n_layer;
@@ -963,10 +1016,33 @@ impl GpuModel {
             }
         } else {
             let slot_limit = vram_budget.saturating_sub(margin + reserve);
+            let global_want = if global_slots_on() {
+                usage.and_then(|u| global_slot_counts(u, &dense, &layer_class, &class_size, c.n_expert, free))
+            } else {
+                None
+            };
+            if let Some(ref gw) = global_want {
+                let total_want: usize = gw.iter().sum();
+                let total_bytes: u64 = gw.iter().zip(&class_size).map(|(&n, &cs)| n as u64 * cs).sum();
+                crate::ipc::log(
+                    "info",
+                    format!(
+                        "global density slots (LMX_GLOBAL_SLOTS=1): {total_want} planned across {} classes ({:.1} MiB / {:.1} MiB free), per-class {gw:?}",
+                        gw.len(),
+                        total_bytes as f64 / (1u64 << 20) as f64,
+                        free as f64 / (1u64 << 20) as f64
+                    ),
+                );
+            }
             for (ci, &cs) in class_size.iter().enumerate() {
-                let lc = layer_class.iter().filter(|&&x| x == ci).count();
-                let share = free * lc as u64 / c.n_layer as u64;
-                let want = ((share / cs.max(1)) as usize).min(lc * c.n_expert);
+                let want = match global_want.as_ref() {
+                    Some(gw) => gw[ci],
+                    None => {
+                        let lc = layer_class.iter().filter(|&&x| x == ci).count();
+                        let share = free * lc as u64 / c.n_layer as u64;
+                        ((share / cs.max(1)) as usize).min(lc * c.n_expert)
+                    }
+                };
                 for _ in 0..want {
                     if g.slack() < cs && g.vram_used + g.chunk.max(cs) > slot_limit {
                         break;
@@ -993,6 +1069,11 @@ impl GpuModel {
             sc,
             conv,
             ssm,
+            ssm_b: Vec::new(),
+            gdn_save_qkv: Vec::new(),
+            gdn_save_ba: Vec::new(),
+            gdn_state_idx: if gdn_lazy { gdn_state_idx } else { Vec::new() },
+            gdn_lazy,
             kc,
             vc,
             kblk,
@@ -1143,6 +1224,7 @@ impl GpuModel {
             hout_mv: Vec::new(),
             hout_lv: Vec::new(),
             moe_stats: crate::config::moe_stats(),
+            m_q8: None,
             dense,
             rbias,
             route_mode,
@@ -1151,7 +1233,10 @@ impl GpuModel {
             lscale,
             stream,
             copy_plan: 0,
+            copy_plan_alt: 0,
+            copy_plan_ck: 0,
             copy_n: 0,
+            copy_n_ck: 0,
             stream_cap,
             streamed: 0,
         };
@@ -1206,19 +1291,38 @@ impl GpuModel {
             unsafe { std::ptr::write_bytes(zsm.2, 0, zsm_bytes) };
             let (ka, kb) = gm.g.buffer((c.n_layer * ZT * dm.s * 4) as u64)?;
             let (ba, bb) = gm.g.buffer(704 * 4)?;
-            gm.zs = Some(Zs { late, zsm, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, zsm_stride, iters, total, cool: 0, redo: 0, guard });
+            let (ia, ib) = gm.g.buffer(64)?;
+            gm.zs = Some(Zs { late, zsm, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, ind: B { a: ia, b: ib }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, zsm_stride, iters, total, cool: 0, redo: 0, guard });
             gm.pick_turbo()?;
         }
         let dfl = draft;
         if gm.mtp || dfl {
             let ksz = (4 * ihd * 4) as u64;
             let mut states: Vec<(B, u64)> = Vec::new();
+            let ssm_len = gm.ssm.len();
+            if gm.gdn_lazy {
+                gm.ssm_b = vec![None; ssm_len];
+                gm.gdn_save_qkv = vec![None; ssm_len];
+                gm.gdn_save_ba = vec![None; ssm_len];
+            }
             for l in 0..gm.conv.len() {
                 if let Some(b) = gm.conv[l] {
                     states.push((b, (c.conv_k.saturating_sub(1).max(1) * dm.ch * 4) as u64));
                 }
                 if let Some(b) = gm.ssm[l] {
-                    states.push((b, (dm.vh * dm.d * dm.d * 4) as u64));
+                    let ssz = (dm.vh * dm.d * dm.d * 4) as u64;
+                    if gm.gdn_lazy {
+                        let (ba, bb) = gm.g.buffer(ssz)?;
+                        gm.ssm_b[l] = Some(B { a: ba, b: bb });
+                        let qsz = (gm.ck_cap * dm.ch * 4) as u64;
+                        let (qa, qb) = gm.g.buffer(qsz)?;
+                        gm.gdn_save_qkv[l] = Some(B { a: qa, b: qb });
+                        let bsz = (gm.ck_cap * 2 * dm.vh * 4) as u64;
+                        let (aa, ab) = gm.g.buffer(bsz)?;
+                        gm.gdn_save_ba[l] = Some(B { a: aa, b: ab });
+                    } else {
+                        states.push((b, ssz));
+                    }
                 }
             }
             for b in gm.ikpart.iter().flatten() {
@@ -1229,9 +1333,6 @@ impl GpuModel {
                 let (ca, cb) = gm.g.buffer(size * ck_slots)?;
                 gm.ck.insert(b.a, (B { a: ca, b: cb }, b.b, size));
             }
-            let (oa, ob) = gm.g.buffer((8 * c.vocab * 4) as u64)?;
-            gm.sc.insert("out", B { a: oa, b: ob });
-            gm.hout = gm.g.readback_buffer(((NB * (dm.h + dm.ne) + 8 * c.vocab) * 4) as u64)?;
         }
         if let Some((bh, bo)) = bank_host {
             let mut full = gm.sc.clone();

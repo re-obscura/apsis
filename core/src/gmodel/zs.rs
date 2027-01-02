@@ -1,5 +1,39 @@
 use super::*;
 
+fn later_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("LMX_LATER_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
+std::thread_local! {
+    static ZS_MS_POOL: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn take_ms_buf(len: usize) -> Vec<f32> {
+    let mut v = ZS_MS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    v.resize(len, 0.0);
+    v
+}
+
+#[inline]
+fn put_ms_buf(v: Vec<f32>) {
+    if v.capacity() > 0 {
+        ZS_MS_POOL.with(|p| {
+            let mut pool = p.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(v);
+            }
+        });
+    }
+}
+
 pub(super) fn zs_use_batch(force: bool, share: usize, n: usize, uq: f32, share_max: f32, nu: usize) -> bool {
     if force {
         n >= 2 && nu <= 8 && n * nu <= 64
@@ -56,7 +90,7 @@ impl GpuModel {
                 }
                 let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
                 self.g.upload(tab.b, 0, &bytes)?;
-                let (old, new) = self.race("shared experts", &|g| g.run_experts(l, ZT, None), &|g| g.run_experts(l, ZT, Some(both)))?;
+                let (old, new) = self.race("shared experts", &|g| g.run_experts(l, ZT, None, None), &|g| g.run_experts(l, ZT, Some(both), None))?;
                 self.share_max = (0.5 * old / new.max(1e-9)) as f32;
             }
         }
@@ -84,49 +118,98 @@ impl GpuModel {
         Ok(())
     }
 
-    pub(super) fn record_zs_moe(&mut self, l: usize, n: usize, al: usize, fuse_fin: bool) -> Result<(), String> {
+    pub(super) fn record_zs_moe(&mut self, l: usize, n: usize, al: usize, fuse_fin: bool, defer_shexp: bool, draft_pos0: Option<usize>) -> Result<(), String> {
         let dm = self.dm;
         let (m, lg, sg, sh, yx, y, sa) = (self.s("m"), self.s("logits"), self.s("sg"), self.s("sh"), self.s("yexp"), self.s("y"), self.s("slot_addr"));
         let [gs, us, _] = self.exp_sizes[l];
+        let [kg, kd] = self.exp_kind[l];
         let z = self.zs.as_ref().unwrap();
         let ts = 8 + 8 * dm.nu;
         let (mail_l, slot_dev, tab, seq, stride, zsm_stride, iters, total, doom) = (z.mail.0 + (l * ZT * z.stride * 4) as u64, z.slot_dev, z.tab, z.seq, z.stride, z.zsm_stride, z.iters, z.total, z.mail.0 + (ZS_DOOM * 4) as u64);
         let zsm_l = z.zsm.0 + (l * ZT * zsm_stride * 4) as u64;
+        let both = if zs_use_batch(zs_force_batch(), self.share, n, self.uq, self.share_max, dm.nu) { Some(z.both) } else { None };
+        let ind = z.ind;
         let sg_w = if fuse_fin && self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight")) {
             self.w.get(&format!("blk.{l}.ffn_gate_inp_shexp.weight")).copied().filter(|w| w.kind == "mv_f32" && w.rows == 1)
         } else {
             None
         };
-        let p = Push::new()
-            .addr(lg.a)
-            .addr(m.a)
-            .addr(slot_dev.a)
-            .addr(sa.a)
-            .addr(tab.a)
-            .addr(sg_w.map(|w| w.qs).unwrap_or(lg.a))
-            .u32(dm.ne as u32)
-            .u32(dm.nu as u32)
-            .u32(l as u32)
-            .u32(dm.h as u32)
-            .u32(seq)
-            .u32(gs as u32)
-            .u32((gs + us) as u32)
-            .u32(ts as u32)
-            .u32(zsm_stride as u32)
-            .f32(self.lam)
-            .u32(self.prots)
-            .addr(self.rbias)
-            .u32(self.route_mode | if sg_w.is_some() { 32 } else { 0 })
-            .f32(self.cpu.cfg.expert_scale)
-            .f32(if self.late_ok(l) { self.late_share } else { 0.0 })
-            .f32(self.late_cap)
-            .addr(zsm_l);
-        self.g.dispatch("route1", &p, n as u32);
-        self.g.barrier();
-        let both = if zs_use_batch(zs_force_batch(), self.share, n, self.uq, self.share_max, dm.nu) { self.zs.as_ref().map(|z| z.both) } else { None };
-        self.run_experts(l, n, both);
+        let use_rs = both.is_some() && crate::config::route_share() && n <= 8 && dm.ne <= 256 && dm.nu <= 16 && n * dm.nu <= 64;
+        if use_rs {
+            let dp4a_on = self.g.moe_dp4a && crate::config::moe_dp4a();
+            let use_dp4a_gu = dp4a_on && !dp4a_pipe_rows("moen_gu", kg, n, rows_gu()).is_empty() && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
+            let use_dp4a_dn = dp4a_on && !dp4a_pipe_rows("moen_down", kd, n, rows_dn()).is_empty() && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
+            let rpw_gu = if use_dp4a_gu { rows_gu() } else { 8 };
+            let rpw_dn = if use_dp4a_dn { rows_dn() } else { 16 };
+            let gx_gu = groups(dm.ff, rpw_gu as usize);
+            let gx_dn = groups(dm.h, rpw_dn as usize);
+            let share_val = if self.late_ok(l) { self.late_share } else { 0.0 };
+            let share_cap = (crate::quant::f32_to_f16(share_val) as u32) | ((crate::quant::f32_to_f16(self.late_cap) as u32) << 16);
+            let p = Push::new()
+                .addr(lg.a)
+                .addr(m.a)
+                .addr(slot_dev.a)
+                .addr(sa.a)
+                .addr(tab.a)
+                .addr(sg_w.map(|w| w.qs).unwrap_or(lg.a))
+                .addr(self.rbias)
+                .addr(zsm_l)
+                .addr(both.unwrap().a)
+                .addr(ind.a)
+                .u32((dm.ne as u32) | ((dm.nu as u32) << 16))
+                .u32((l as u32) | ((dm.h as u32) << 16))
+                .u32(seq)
+                .u32(gs as u32)
+                .u32((gs + us) as u32)
+                .u32((ts as u32) | ((zsm_stride as u32) << 16))
+                .f32(self.lam)
+                .u32(self.prots)
+                .u32((self.route_mode | if sg_w.is_some() { 32 } else { 0 }) | ((n as u32) << 16))
+                .f32(self.cpu.cfg.expert_scale)
+                .u32(share_cap)
+                .u32(gx_gu | (gx_dn << 16));
+            self.g.dispatch("route_share1", &p, 1);
+        } else {
+            let p = Push::new()
+                .addr(lg.a)
+                .addr(m.a)
+                .addr(slot_dev.a)
+                .addr(sa.a)
+                .addr(tab.a)
+                .addr(sg_w.map(|w| w.qs).unwrap_or(lg.a))
+                .u32(dm.ne as u32)
+                .u32(dm.nu as u32)
+                .u32(l as u32)
+                .u32(dm.h as u32)
+                .u32(seq)
+                .u32(gs as u32)
+                .u32((gs + us) as u32)
+                .u32(ts as u32)
+                .u32(zsm_stride as u32)
+                .f32(self.lam)
+                .u32(self.prots)
+                .addr(self.rbias)
+                .u32(self.route_mode | if sg_w.is_some() { 32 } else { 0 })
+                .f32(self.cpu.cfg.expert_scale)
+                .f32(if self.late_ok(l) { self.late_share } else { 0.0 })
+                .f32(self.late_cap)
+                .addr(zsm_l);
+            self.g.dispatch("route1", &p, n as u32);
+        }
+        if defer_shexp {
+            // Overlap the 4 shared-expert ops with CPU miss processing after zsm publish.
+            // ffn_down_shexp ends with a barrier (incl. DRAW_INDIRECT), publishing route_share1 outputs to run_experts.
+            self.run_shexp(l, n, fuse_fin);
+        } else {
+            self.g.barrier();
+        }
+        self.run_experts(l, n, both, if use_rs { Some(ind) } else { None });
         if !self.marks.is_empty() {
             self.marks[l] = self.g.hand_over()?;
+        }
+        if let Some(pos0) = draft_pos0 {
+            self.tap_row = 0;
+            self.draft_ctx(pos0, n);
         }
         if crate::config::zs_extra_barrier() {
             self.g.barrier();
@@ -235,6 +318,10 @@ impl GpuModel {
     }
 
     pub(super) fn serve_zs(&mut self, n: usize) -> Result<(), String> {
+        // Keep pool workers in the extended active spin window across all 40
+        // layers without burning CPU once `serve_zs` returns.
+        let _hot = crate::pool::get().hot_guard();
+        let lchunk = later_chunk();
         let cpu = Arc::clone(&self.cpu);
         let (h, ne, nl, nu) = (self.dm.h, self.dm.ne, cpu.cfg.n_layer, self.dm.nu);
         let (base, stride, seq, land, zsm_ptr, zsm_stride) = {
@@ -266,6 +353,8 @@ impl GpuModel {
             Self::host_release();
         };
         let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
+        let mut picked: Vec<usize> = Vec::with_capacity(n * nu);
+        let mut ms_spare: Option<Vec<f32>> = None;
         let dbg = crate::config::zs_debug();
         let (dbg_t0, mut dbg_wait, mut dbg_parse, mut dbg_ms, mut dbg_y, mut dbg_work, mut dbg_flags) = (Instant::now(), 0f64, 0f64, 0f64, 0f64, 0f64, 0u32);
         let mut l = 0;
@@ -290,7 +379,7 @@ impl GpuModel {
                     continue;
                 };
                 self.t_gpu += idle.elapsed().as_secs_f64();
-                let to = (job.at + 4).min(job.groups.len());
+                let to = (job.at + lchunk).min(job.groups.len());
                 let y = self.work_out(job.l, &job.ms, n, &job.groups[job.at..to]);
                 if job.y.is_empty() {
                     job.y = y;
@@ -300,6 +389,7 @@ impl GpuModel {
                 job.at = to;
                 if job.at == job.groups.len() {
                     post(job.l, job.mask, &job.y);
+                    put_ms_buf(job.ms);
                 } else {
                     later.push_front(job);
                 }
@@ -316,8 +406,9 @@ impl GpuModel {
             let rd = |t: usize, i: usize| unsafe { std::ptr::read_volatile(zp.add(t * zsm_stride + i)) };
             let mut kinds: [Vec<(usize, Vec<(usize, f32)>)>; 2] = [Vec::new(), Vec::new()];
             let mut mask = 0u32;
+            let mut now_mask = 0u32;
             let mut tok_miss = 0u32;
-            let mut picked: Vec<usize> = Vec::with_capacity(n * nu);
+            picked.clear();
             for t in 0..n {
                 for k in 0..nu {
                     let e = rd(t, 18 + k) as usize;
@@ -343,6 +434,8 @@ impl GpuModel {
                     if late == 1 {
                         mask |= 1 << t;
                         self.n_late += 1;
+                    } else {
+                        now_mask |= 1 << t;
                     }
                     match kinds[late].iter_mut().find(|g| g.0 == e) {
                         Some(g) => g.1.push((t, w)),
@@ -361,10 +454,11 @@ impl GpuModel {
             }
             if dbg { dbg_parse += ts0.elapsed().as_secs_f64(); }
             let [mut now, mut slow] = kinds;
-            let mut ms = Vec::new();
+            let mut ms_opt: Option<Vec<f32>> = None;
             if !now.is_empty() || !slow.is_empty() {
                 let tm0 = Instant::now();
-                ms = vec![0f32; n * h];
+                let mut ms = ms_spare.take().unwrap_or_else(|| take_ms_buf(n * h));
+                ms.resize(n * h, 0.0);
                 for t in 0..n {
                     if (tok_miss >> t) & 1 != 0 {
                         unsafe {
@@ -372,6 +466,7 @@ impl GpuModel {
                         }
                     }
                 }
+                ms_opt = Some(ms);
                 if dbg { dbg_ms += tm0.elapsed().as_secs_f64(); }
             }
             if slow.is_empty() {
@@ -388,10 +483,10 @@ impl GpuModel {
             if !now.is_empty() {
                 now.sort_by_key(|g| g.0);
                 let tw0 = Instant::now();
-                let y = self.work_out(l, &ms, n, &now);
+                let y = self.work_out(l, ms_opt.as_deref().unwrap(), n, &now);
                 if dbg { dbg_work += tw0.elapsed().as_secs_f64(); }
                 let ty0 = Instant::now();
-                for t in 0..n {
+                for t in (0..n).filter(|t| (now_mask >> t) & 1 != 0) {
                     unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128), h) };
                 }
                 if dbg { dbg_y += ty0.elapsed().as_secs_f64(); dbg_flags += 1; }
@@ -403,11 +498,17 @@ impl GpuModel {
                 self.g.reply(*m);
             }
             if !slow.is_empty() {
+                let ms = ms_opt.take().unwrap();
                 later.push_back(Later { l, ms, groups: slow, at: 0, y: Vec::new(), mask });
+            } else if let Some(ms) = ms_opt {
+                ms_spare = Some(ms);
             }
             l += 1;
             spins = 0;
             idle = Instant::now();
+        }
+        if let Some(ms) = ms_spare {
+            put_ms_buf(ms);
         }
         if dbg {
             crate::ipc::log("info", format!("zsdbg serve_ms={:.2} wait={:.2} parse={:.2} ms={:.2} work={:.2} y={:.2} flags={} seq={}", dbg_t0.elapsed().as_secs_f64()*1e3, dbg_wait*1e3, dbg_parse*1e3, dbg_ms*1e3, dbg_work*1e3, dbg_y*1e3, dbg_flags, seq));

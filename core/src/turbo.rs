@@ -47,6 +47,7 @@ pub struct Drafter {
     pub host: (u64, vk::Buffer, *mut u8),
     pub rb: (u64, vk::Buffer, *mut u8),
     pub dv: usize,
+    pub ring_f16: bool,
     pub mask_emb: Option<Vec<f32>>,
     pub sel: bool,
     pub conv: bool,
@@ -61,6 +62,78 @@ fn bf16(b: &[u8], i: usize) -> f32 {
 
 fn num(j: &Json, k: &str) -> Option<f64> {
     j.get(k).and_then(|v| v.as_f64())
+}
+
+/// Estimate total VRAM bytes needed by `Drafter::load` (weights, scratch, ring KV)
+/// without allocating GPU memory, so `GpuModel::load` can reserve only the actual
+/// drafter footprint instead of a hardcoded 420 MiB.
+pub fn estimate_vram_bytes(dir: &Path, dv: usize) -> Option<u64> {
+    estimate_vram_bytes_with(dir, dv, crate::config::ring_f16())
+}
+
+/// Same as `estimate_vram_bytes` with explicit `ring_f16` control (used for unit
+/// tests without touching global `OnceLock` flag state).
+pub fn estimate_vram_bytes_with(dir: &Path, dv: usize, ring_f16: bool) -> Option<u64> {
+    let cfg_txt = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let cj = json::parse(&cfg_txt).ok()?;
+    let dj = cj.get("turbo_config").or_else(|| cj.get("dflash_config"))?;
+    let taps_len = dj.get("target_layer_ids").and_then(|v| v.as_arr()).map(|a| a.len()).unwrap_or(0);
+    let hidden = num(&cj, "hidden_size").unwrap_or(2048.0) as u64;
+    let layers = num(&cj, "num_hidden_layers").unwrap_or(5.0) as u64;
+    let nh = num(&cj, "num_attention_heads").unwrap_or(16.0) as u64;
+    let nkv = num(&cj, "num_key_value_heads").unwrap_or(2.0) as u64;
+    let hd = num(&cj, "head_dim").unwrap_or(128.0) as u64;
+    let ff = num(&cj, "intermediate_size").unwrap_or(6144.0) as u64;
+    let rank = num(dj, "selector_rank").unwrap_or(256.0) as u64;
+    let gsize = num(dj, "conv_group_size").unwrap_or(16.0) as u64;
+    let ctaps = num(dj, "conv_kernel_size").unwrap_or(2.0) as u64;
+
+    use std::io::Read;
+    let mut f = std::fs::File::open(dir.join("model.safetensors")).ok()?;
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf).ok()?;
+    let hlen = u64::from_le_bytes(len_buf) as usize;
+    if hlen > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut hbuf = vec![0u8; hlen];
+    f.read_exact(&mut hbuf).ok()?;
+    let header = json::parse(std::str::from_utf8(&hbuf).ok()?).ok()?;
+    let Json::Obj(entries) = &header else { return None };
+
+    let q4 = std::env::var("LMX_DRAFT_Q4").as_deref() == Ok("1");
+    let mut weight_bytes: u64 = 0;
+    for (name, t) in entries {
+        if name == "__metadata__" || name.ends_with("predecessor_codebook") || name.ends_with("successor_codebook") || name == "mask_embedding" {
+            continue;
+        }
+        let shape: Vec<usize> = t.get("shape").and_then(|s| s.as_arr()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as usize).collect()).unwrap_or_default();
+        let count: u64 = shape.iter().map(|&x| x as u64).product();
+        if shape.len() == 2 && !name.ends_with("base_kernel") {
+            let (rows, cols) = (shape[0] as u64, shape[1] as u64);
+            let wb = if q4 && gpu::q4kg_ok(shape[1]) {
+                rows * (cols / 256) * 144
+            } else {
+                // Q8_0: qs (rows * cols) + f32 scales (rows * cols / 32 * 4)
+                rows * cols + rows * (cols / 32) * 4
+            };
+            weight_bytes += (wb + 255) & !255;
+        } else {
+            weight_bytes += (count * 4 + 255) & !255;
+        }
+    }
+
+    let mr = MAX_ROWS as u64;
+    let nt = taps_len as u64;
+    let dvu = dv as u64;
+    let sc_floats: u64 = mr * (nt * hidden + 2 * hidden + 3 * nkv * hd + hd)
+        + 8 * (4 * hidden + 2 * ctaps * (hidden / gsize.max(1)) + 3 * nh * hd + 2 * nkv * hd + hidden + 3 * ff + 2 * hidden + dvu + rank);
+    let scratch_bytes = sc_floats * 4;
+    let ring_elem = if ring_f16 && nh / nkv.max(1) == 8 { 2u64 } else { 4u64 };
+    let ring_bytes = layers * 2 * (RING as u64) * nkv * hd * ring_elem;
+    // Small alignment / allocator chunk headroom.
+    let slack = 16u64 << 20;
+    Some(weight_bytes + scratch_bytes + ring_bytes + slack)
 }
 
 impl Drafter {
@@ -187,24 +260,28 @@ impl Drafter {
             ("hf", 8 * h),
             ("logits", 8 * dv),
             ("hp", 8 * cfg.rank),
+            ("dtopk_part", 8 * 64 * 16 * 2),
+            ("dtopk_dst", 8 * 16 * 2),
         ];
         for (name, n) in sizes {
             let (a, b) = g.buffer((n * 4) as u64)?;
             s.insert(name, Buf { a, b });
         }
+        let ring_f16 = crate::config::ring_f16() && cfg.nh / cfg.nkv == 8;
+        let ring_elem = if ring_f16 { 2usize } else { 4usize };
         let mut ring_k = Vec::new();
         let mut ring_v = Vec::new();
         let mut ring_b = Vec::new();
         for _ in 0..cfg.layers {
             for ring in [&mut ring_k, &mut ring_v] {
-                let (a, b) = g.buffer((RING * nkv * hd * 4) as u64)?;
+                let (a, b) = g.buffer((RING * nkv * hd * ring_elem) as u64)?;
                 ring.push(a);
                 ring_b.push(b);
             }
         }
         let host = g.host_buffer(((8 * h + MAX_ROWS * hd) * 4) as u64)?;
         let rb = g.readback_buffer(((8 * dv + 8 * cfg.rank) * 4) as u64)?;
-        Ok(Drafter { map, cfg, w, v, pred, succ, s, ring_k, ring_v, ring_b, host, rb, dv, mask_emb, sel, conv })
+        Ok(Drafter { map, cfg, w, v, pred, succ, s, ring_k, ring_v, ring_b, host, rb, dv, ring_f16, mask_emb, sel, conv })
     }
 
     pub fn rope_rows(&self, pos0: usize, n: usize) -> Vec<f32> {
@@ -303,5 +380,57 @@ impl Drafter {
             prev = best.1;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_drafter_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("apsis_turbo_est_{}_{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = r#"{
+            "hidden_size": 2048,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "intermediate_size": 6144,
+            "turbo_config": {
+                "target_layer_ids": [0, 8, 16, 24, 32],
+                "selector_rank": 256,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2
+            }
+        }"#;
+        std::fs::write(dir.join("config.json"), cfg).unwrap();
+        let header = r#"{"layers.0.self_attn.q_proj.weight":{"dtype":"BF16","shape":[2048,2048],"data_offsets":[0,8388608]}}"#;
+        let hbytes = header.as_bytes();
+        let mut st = Vec::with_capacity(8 + hbytes.len());
+        st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        st.extend_from_slice(hbytes);
+        std::fs::write(dir.join("model.safetensors"), st).unwrap();
+        dir
+    }
+
+    #[test]
+    fn estimate_vram_bytes_halves_ring_for_f16_and_scales_logits_by_dv() {
+        let dir = make_temp_drafter_dir("ring_dv");
+        let f32_full = estimate_vram_bytes_with(&dir, 248_320, false).unwrap();
+        let f16_full = estimate_vram_bytes_with(&dir, 248_320, true).unwrap();
+        let f32_sub = estimate_vram_bytes_with(&dir, 65_536, false).unwrap();
+        let f16_sub = estimate_vram_bytes_with(&dir, 65_536, true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 5 layers * 2 (K+V) * 4096 ring * 2 nkv * 128 hd * (4 - 2) bytes = 20 MiB
+        assert_eq!(f32_full - f16_full, 20 * 1024 * 1024);
+        assert_eq!(f32_sub - f16_sub, 20 * 1024 * 1024);
+
+        // 8 rows * (248320 - 65536) logits * 4 bytes = 5,849,088 bytes
+        let expected_dv_saving = 8u64 * (248_320 - 65_536) * 4;
+        assert_eq!(f32_full - f32_sub, expected_dv_saving);
+        assert_eq!(f16_full - f16_sub, expected_dv_saving);
     }
 }

@@ -1,6 +1,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
@@ -66,7 +67,7 @@ void main() {
     float xs[NT];
     if (hoisted) {
         [[unroll]] for (uint t = 0u; t < NT; t++) {
-            if (t < nt) load_x(t, lane, nb, xw0[t], xw1[t], xd[t], xs[t]);
+            if (t < nt && lane < nb) load_x(t, lane, nb, xw0[t], xw1[t], xd[t], xs[t]);
             else { xw0[t] = uvec4(0u); xw1[t] = uvec4(0u); xd[t] = 0.0; xs[t] = 0.0; }
         }
     }
@@ -124,7 +125,11 @@ void main() {
         } else {
             [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
         }
-        [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupClusteredAdd(acc[t], CL);
+        if (CL == 32u) {
+            [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupAdd(acc[t]);
+        } else {
+            [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupClusteredAdd(acc[t], CL);
+        }
         if (CPR == 1u) {
             if (lane == 0u && row < p.rows) {
                 [[unroll]] for (uint t = 0u; t < NT; t++) {

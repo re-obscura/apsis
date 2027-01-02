@@ -1,6 +1,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
@@ -10,6 +11,15 @@
 // and 32 qh bytes are fetched with 16-byte aligned U4 loads (a 2-byte-aligned
 // row start of 210*B bytes is handled by a register shift of the aligned
 // vectors), then expanded SWAR-style into 8 DP4A words.
+//
+// Wave 4A optimizations (exact same Q6_K buffer layout and ABI):
+//   - LPR <= 32: eliminates shared `red` buffer and all barriers; LPR == 32
+//     uses direct subgroupAdd() warp reduction (0 barriers, 0 smem).
+//   - LPR > 32: double-buffered `red[2]` reduces barriers from 2/step to 1/step.
+//   - All weight loads (ql, qh, d, sc) hoisted upfront for full MLP before
+//     SWAR unpack and dotPacked4x8EXT.
+//   - Exploits exact even alignment of Q6_K d and sc bytes (row_bytes % 2 == 0,
+//     co % 32 == 0) to drop the unreachable dsh > 16 branch and second load.
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
@@ -40,11 +50,9 @@ const uint RPS = 256u / LPR;
 const uint CL = LPR < 32u ? LPR : 32u;
 const uint CPR = LPR / CL;
 
-shared float red[(256u / CL) * NT];
-
-float signed_byte(uint b) {
-    return float(int(b) - (b >= 128u ? 256 : 0));
-}
+const uint RED_BUFS = LPR > 32u ? 2u : 1u;
+const uint RED_LEN = LPR > 32u ? (256u / CL) * NT : 1u;
+shared float red[RED_BUFS][RED_LEN];
 
 // Right-shift the 256-bit concat (a, b) by (ws * 32 + bs) bits, branchless.
 uvec4 sh128(uvec4 a, uvec4 b, uint ws, uint bs) {
@@ -92,42 +100,45 @@ void main() {
     uint g = oo >> 5u;
     uint nib = (g & 2u) != 0u ? 4u : 0u;
     uint qhs = 2u * g;
-    uint row_bytes = p.cols / 256u * 210u;
+    uint row_bytes = (p.cols / 256u) * 210u;
     uint steps = (p.rows + RPS - 1u) / RPS;
     U4 w4 = U4(p.w);
+
+    // Precompute lane-constant relative offsets within each super-block.
+    uint ql_off = sbase + hf * 64u + (g & 1u) * 32u;
+    uint qh_off = sbase + 128u + hf * 32u;
+    uint d_off  = sbase + 208u;
+    uint sc_off = sbase + 192u + (co >> 4u);
+    uint dqh    = (qh_off - ql_off) >> 4u;
+
+    uint buf = 0u;
     for (uint st = gl_WorkGroupID.x; st < steps; st += gl_NumWorkGroups.x) {
         uint row = st * RPS + rj;
         float acc[NT];
         if (row < p.rows) {
-            uint wbase = row * row_bytes + sbase;
-            uint dbyte = wbase + 208u;
-            uint dw = dbyte >> 2u;
-            uint dsh = (dbyte & 3u) * 8u;
-            uint dh = (p.w.v[dw] >> dsh) & 0xFFFFu;
-            if (dsh > 16u) dh |= p.w.v[dw + 1u] << (32u - dsh);
-            float dr = unpackHalf2x16(dh).x;
-            uint scb = wbase + 192u + (co >> 4u);
-            uint scw = p.w.v[scb >> 2u] >> ((scb & 3u) * 8u);
-            float sr0 = signed_byte(scw & 255u);
-            float sr1 = signed_byte((scw >> 8u) & 255u);
-            uint qlb = wbase + hf * 64u + (g & 1u) * 32u + (oo & 31u);
-            uint qhb = wbase + 128u + hf * 32u + (oo & 31u);
-            // qhb - qlb is a multiple of 16 bytes, so both windows share the
-            // same byte offset within their aligned 16-byte base.
+            uint rbase = row * row_bytes;
+            uint qlb = rbase + ql_off;
             uint b4 = qlb >> 4u;
             uint ws = (qlb & 15u) >> 2u;
             uint bs = (qlb & 3u) * 8u;
-            uint dqh = ((qhb - qlb) >> 4u);
+            uint dbyte = rbase + d_off;
+            uint scb = rbase + sc_off;
+
+            // Hoist all 8 global loads back-to-back for maximum MLP.
             uvec4 a0 = w4.v[b4];
             uvec4 a1 = w4.v[b4 + 1u];
             uvec4 a2 = w4.v[b4 + 2u];
-            uvec4 ql0 = sh128(a0, a1, ws, bs);
-            uvec4 ql1 = sh128(a1, a2, ws, bs);
             uvec4 b0 = w4.v[b4 + dqh];
             uvec4 b1 = w4.v[b4 + dqh + 1u];
             uvec4 b2 = w4.v[b4 + dqh + 2u];
+            uint d_raw = p.w.v[dbyte >> 2u];
+            uint sc_raw = p.w.v[scb >> 2u];
+
+            uvec4 ql0 = sh128(a0, a1, ws, bs);
+            uvec4 ql1 = sh128(a1, a2, ws, bs);
             uvec4 qh0 = sh128(b0, b1, ws, bs);
             uvec4 qh1 = sh128(b1, b2, ws, bs);
+
             uint wq[8];
             wq[0] = pack_q6(ql0.x, qh0.x, nib, qhs);
             wq[1] = pack_q6(ql0.y, qh0.y, nib, qhs);
@@ -137,6 +148,13 @@ void main() {
             wq[5] = pack_q6(ql1.y, qh1.y, nib, qhs);
             wq[6] = pack_q6(ql1.z, qh1.z, nib, qhs);
             wq[7] = pack_q6(ql1.w, qh1.w, nib, qhs);
+
+            // Both d (2B) and sc (2B) are strictly 2-byte aligned inside a single u32.
+            float dr = unpackHalf2x16((d_raw >> ((dbyte & 3u) * 8u)) & 0xFFFFu).x;
+            uint scw = sc_raw >> ((scb & 3u) * 8u);
+            float sr0 = float(bitfieldExtract(int(scw), 0, 8));
+            float sr1 = float(bitfieldExtract(int(scw), 8, 8));
+
             [[unroll]] for (uint t = 0u; t < NT; t++) {
                 int d0 = dotPacked4x8EXT(int(wq[0]), int(xw0[t].x)) + dotPacked4x8EXT(int(wq[1]), int(xw0[t].y))
                        + dotPacked4x8EXT(int(wq[2]), int(xw0[t].z)) + dotPacked4x8EXT(int(wq[3]), int(xw0[t].w));
@@ -147,7 +165,11 @@ void main() {
         } else {
             [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
         }
-        [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupClusteredAdd(acc[t], CL);
+        if (LPR >= 32u) {
+            [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupAdd(acc[t]);
+        } else {
+            [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupClusteredAdd(acc[t], CL);
+        }
         if (CPR == 1u) {
             if (lane == 0u && row < p.rows) {
                 [[unroll]] for (uint t = 0u; t < NT; t++) {
@@ -155,9 +177,8 @@ void main() {
                 }
             }
         } else {
-            barrier();
             if ((tid % CL) == 0u) {
-                [[unroll]] for (uint t = 0u; t < NT; t++) red[(tid / CL) * NT + t] = acc[t];
+                [[unroll]] for (uint t = 0u; t < NT; t++) red[buf][(tid / CL) * NT + t] = acc[t];
             }
             barrier();
             if (tid < RPS * NT) {
@@ -165,9 +186,10 @@ void main() {
                 uint t = tid - r2 * NT;
                 uint orow = st * RPS + r2;
                 float sum = 0.0;
-                for (uint c = 0u; c < CPR; c++) sum += red[(r2 * CPR + c) * NT + t];
+                [[unroll]] for (uint c = 0u; c < CPR; c++) sum += red[buf][(r2 * CPR + c) * NT + t];
                 if (orow < p.rows && t < nt) p.y.v[t * p.y_stride + orow] = sum;
             }
+            buf ^= 1u;
         }
     }
 }

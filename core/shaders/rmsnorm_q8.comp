@@ -1,0 +1,128 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32R x;
+    F32R w;
+    F32 y;
+    U32 q;
+    F32 d;
+    F32 s;
+    uint group;
+    uint wlen;
+    float eps;
+} p;
+
+shared float red[64];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return v;
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+uint pack4(vec4 a, float inv) {
+    ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
+    return (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u) | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * p.group;
+    uint n4 = p.group >> 2u;
+    uint nb = p.group >> 5u;
+    uint l = tid & 7u;
+
+    if (p.group == 2048u) {
+        // Fast coalesced register path for h=2048 (512 vec4s = 2 vec4s per thread).
+        uint i0 = tid;
+        uint i1 = tid + 256u;
+        uint o0 = base + (i0 << 2u);
+        uint o1 = base + (i1 << 2u);
+        vec4 a0 = vec4(p.x.v[o0], p.x.v[o0 + 1u], p.x.v[o0 + 2u], p.x.v[o0 + 3u]);
+        vec4 a1 = vec4(p.x.v[o1], p.x.v[o1 + 1u], p.x.v[o1 + 2u], p.x.v[o1 + 3u]);
+        float r = inversesqrt(wg_sum(dot(a0, a0) + dot(a1, a1)) / 2048.0 + p.eps);
+
+        uint wo0 = (o0 % p.wlen);
+        uint wo1 = (o1 % p.wlen);
+        a0 *= r * vec4(p.w.v[wo0], p.w.v[wo0 + 1u], p.w.v[wo0 + 2u], p.w.v[wo0 + 3u]);
+        a1 *= r * vec4(p.w.v[wo1], p.w.v[wo1 + 1u], p.w.v[wo1 + 2u], p.w.v[wo1 + 3u]);
+        p.y.v[o0] = a0.x; p.y.v[o0 + 1u] = a0.y; p.y.v[o0 + 2u] = a0.z; p.y.v[o0 + 3u] = a0.w;
+        p.y.v[o1] = a1.x; p.y.v[o1 + 1u] = a1.y; p.y.v[o1 + 2u] = a1.z; p.y.v[o1 + 3u] = a1.w;
+
+        float am0 = max(max(abs(a0.x), abs(a0.y)), max(abs(a0.z), abs(a0.w)));
+        float sm0 = (a0.x + a0.y) + (a0.z + a0.w);
+        am0 = max(am0, subgroupShuffleXor(am0, 4u));
+        am0 = max(am0, subgroupShuffleXor(am0, 2u));
+        am0 = max(am0, subgroupShuffleXor(am0, 1u));
+        sm0 += subgroupShuffleXor(sm0, 4u);
+        sm0 += subgroupShuffleXor(sm0, 2u);
+        sm0 += subgroupShuffleXor(sm0, 1u);
+        float dd0 = am0 / 127.0;
+        uint qbase = row * 512u;
+        uint sbase = row * 64u;
+        p.q.v[qbase + i0] = pack4(a0, dd0 > 0.0 ? 1.0 / dd0 : 0.0);
+        if (l == 0u) { p.d.v[sbase + (i0 >> 3u)] = dd0; p.s.v[sbase + (i0 >> 3u)] = sm0; }
+
+        float am1 = max(max(abs(a1.x), abs(a1.y)), max(abs(a1.z), abs(a1.w)));
+        float sm1 = (a1.x + a1.y) + (a1.z + a1.w);
+        am1 = max(am1, subgroupShuffleXor(am1, 4u));
+        am1 = max(am1, subgroupShuffleXor(am1, 2u));
+        am1 = max(am1, subgroupShuffleXor(am1, 1u));
+        sm1 += subgroupShuffleXor(sm1, 4u);
+        sm1 += subgroupShuffleXor(sm1, 2u);
+        sm1 += subgroupShuffleXor(sm1, 1u);
+        float dd1 = am1 / 127.0;
+        p.q.v[qbase + i1] = pack4(a1, dd1 > 0.0 ? 1.0 / dd1 : 0.0);
+        if (l == 0u) { p.d.v[sbase + (i1 >> 3u)] = dd1; p.s.v[sbase + (i1 >> 3u)] = sm1; }
+    } else {
+        float ss = 0.0;
+        for (uint i = tid; i < n4; i += 256u) {
+            uint o = base + (i << 2u);
+            vec4 v = vec4(p.x.v[o], p.x.v[o + 1u], p.x.v[o + 2u], p.x.v[o + 3u]);
+            ss += dot(v, v);
+        }
+        float r = inversesqrt(wg_sum(ss) / float(p.group) + p.eps);
+        uint qbase = row * n4;
+        uint sbase = row * nb;
+        for (uint i = tid; i < n4; i += 256u) {
+            uint o = base + (i << 2u);
+            uint wo = o % p.wlen;
+            vec4 a = vec4(p.x.v[o] * r * p.w.v[wo],
+                          p.x.v[o + 1u] * r * p.w.v[(wo + 1u) % p.wlen],
+                          p.x.v[o + 2u] * r * p.w.v[(wo + 2u) % p.wlen],
+                          p.x.v[o + 3u] * r * p.w.v[(wo + 3u) % p.wlen]);
+            p.y.v[o] = a.x; p.y.v[o + 1u] = a.y; p.y.v[o + 2u] = a.z; p.y.v[o + 3u] = a.w;
+            float am = max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w)));
+            float sm = (a.x + a.y) + (a.z + a.w);
+            am = max(am, subgroupShuffleXor(am, 4u));
+            am = max(am, subgroupShuffleXor(am, 2u));
+            am = max(am, subgroupShuffleXor(am, 1u));
+            sm += subgroupShuffleXor(sm, 4u);
+            sm += subgroupShuffleXor(sm, 2u);
+            sm += subgroupShuffleXor(sm, 1u);
+            float dd = am / 127.0;
+            p.q.v[qbase + i] = pack4(a, dd > 0.0 ? 1.0 / dd : 0.0);
+            if (l == 0u) {
+                uint si = sbase + (i >> 3u);
+                p.d.v[si] = dd;
+                p.s.v[si] = sm;
+            }
+        }
+    }
+}

@@ -5,15 +5,17 @@ impl GpuModel {
         let [nh, nkv, hd, window] = dims;
         let scale = 1.0 / (hd as f32).sqrt();
         let mask = (crate::turbo::RING - 1) as u32;
+        let f16 = self.drafter.as_ref().map(|d| d.ring_f16).unwrap_or(false);
         if !split {
             let p = Push::new().addr(a[0]).addr(a[1]).addr(a[2]).addr(a[3]).u32(pos as u32).u32(nh as u32).u32(nkv as u32).u32(hd as u32).u32(window as u32).u32(mask).f32(scale);
-            self.g.dispatch(if nh / nkv == 4 { "dattn4" } else { "dattn" }, &p, (nb * nkv) as u32);
+            let pipe = if f16 { "dattn_f16" } else if nh / nkv == 4 { "dattn4" } else { "dattn" };
+            self.g.dispatch(pipe, &p, (nb * nkv) as u32);
             return;
         }
         let part = self.s("part");
         let ns = (pos + nb).min(window).div_ceil(ATTN_SPLIT);
         let p = Push::new().addr(a[0]).addr(a[1]).addr(a[2]).addr(part.a).u32(pos as u32).u32(nh as u32).u32(nkv as u32).u32((nh / nkv) as u32).u32(window as u32).u32(mask).f32(scale).u32(ns as u32);
-        self.g.dispatch2("dattn_part", &p, (nb * nkv) as u32, ns as u32);
+        self.g.dispatch2(if f16 { "dattn_part_f16" } else { "dattn_part" }, &p, (nb * nkv) as u32, ns as u32);
         self.g.barrier();
         let p = Push::new().addr(part.a).addr(part.a).addr(a[3]).u32(hd as u32).u32(ns as u32).u32(0);
         self.g.dispatch("attn_join", &p, (nb * nh) as u32);
@@ -79,6 +81,18 @@ impl GpuModel {
         self.g.barrier();
     }
 
+    pub(super) fn rmsv_q8(&mut self, x: u64, w: u64, wlen: usize, y: u64, n: usize, group: usize, eps: f32) {
+        if self.fuse_glue_ok(n) && group % 32 == 0 && group <= 16384 && x % 16 == 0 && y % 16 == 0 {
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new().addr(x).addr(w).addr(y).addr(q).addr(d).addr(s).u32(group as u32).u32(wlen as u32).f32(eps);
+            self.g.dispatch("rmsnorm_q8", &p, n as u32);
+            self.g.barrier();
+            self.g.seed_mvi_cache(y, group, group, n, q, d, s);
+            return;
+        }
+        self.rmsv(x, w, wlen, y, n * group, group, eps);
+    }
+
     pub(super) fn dmm(&mut self, name: &str, x: u64, y: u64, n: usize) {
         let w = self.drafter.as_ref().unwrap().w[name];
         gpu::mm(&mut self.g, &w, x, y, n, w.cols);
@@ -100,7 +114,7 @@ impl GpuModel {
             .u32(write as u32)
             .u32(src_stride as u32)
             .u32(src_stride as u32);
-        self.g.dispatch("drope", &p, (n * heads) as u32);
+        self.g.dispatch(if d.ring_f16 { "drope_f16" } else { "drope" }, &p, (n * heads) as u32);
         self.g.barrier();
     }
 
@@ -144,20 +158,17 @@ impl GpuModel {
         }
     }
 
-    pub fn draft_block(&mut self, anchor: u32, pos: usize, use_sel: bool) -> Result<Vec<u32>, String> {
-        let (cands, hpv) = self.draft_cands(anchor, pos)?;
-        Ok(self.drafter.as_ref().unwrap().walk(anchor, &cands, &hpv, use_sel))
-    }
-
-    pub fn draft_cands(&mut self, anchor: u32, pos: usize) -> Result<(Vec<Vec<(u32, f32)>>, Vec<f32>), String> {
+    /// Shared drafter forward pass returning `(nb_run, dv)`.
+    /// When `need_sel` is true, also runs `candidate_selector.hidden_projection.weight`.
+    fn draft_forward(&mut self, anchor: u32, pos: usize, need_sel: bool) -> Result<(usize, usize), String> {
         let cpu = Arc::clone(&self.cpu);
         let d = self.drafter.as_ref().ok_or("no drafter attached")?;
-        let (h, nh, nkv, hd, nl, eps, block, mask, rank, topk, window, dv) = (d.cfg.hidden, d.cfg.nh, d.cfg.nkv, d.cfg.hd, d.cfg.layers, d.cfg.eps, d.cfg.block, d.cfg.mask, d.cfg.rank, d.cfg.topk, d.cfg.window, d.dv);
+        let (h, nh, nkv, hd, nl, eps, block, mask, window, dv) = (d.cfg.hidden, d.cfg.nh, d.cfg.nkv, d.cfg.hd, d.cfg.layers, d.cfg.eps, d.cfg.block, d.cfg.mask, d.cfg.window, d.dv);
         let nb_run = self.dnb.nb_run(block, self.df_ck);
         let b = |k: &str| d.s[k].a;
         let (x, res, hn, hc, proj, q, qn, k, v, att, o, gate, up, act, hout, hf, logits, hp, kn) = (b("x"), b("res"), b("hn"), b("hc"), b("proj"), b("q"), b("qn"), b("k"), b("v"), b("att"), b("o"), b("gate"), b("up"), b("act"), b("hout"), b("hf"), b("logits"), b("hp"), b("kn"));
-        let (xb, logits_b, hp_b) = (d.s["x"].b, d.s["logits"].b, d.s["hp"].b);
-        let (hostb, hostp, rbb, rbp) = (d.host.1, d.host.2, d.rb.1, d.rb.2);
+        let xb = d.s["x"].b;
+        let (hostb, hostp) = (d.host.1, d.host.2);
         let (rk, rv) = (d.ring_k.clone(), d.ring_v.clone());
         let vv = d.v.clone();
         let mut emb = cpu.embed(anchor);
@@ -165,7 +176,7 @@ impl GpuModel {
             Some(v) => v.clone(),
             None => cpu.embed(mask),
         };
-        let (conv, sel) = (d.conv, d.sel);
+        let (conv, sel) = (d.conv, d.sel && need_sel);
         for _ in 1..nb_run {
             emb.extend_from_slice(&me);
         }
@@ -179,7 +190,7 @@ impl GpuModel {
             } else {
                 self.ew(hout, hout, hout, res, nb_run * h, 4, 1, 1.0);
             }
-            self.rmsv(res, vv[&format!("{pre}input_layernorm.weight")], h, hn, nb_run * h, h, eps);
+            self.rmsv_q8(res, vv[&format!("{pre}input_layernorm.weight")], h, hn, nb_run, h, eps);
             let ain = if conv {
                 self.dmm(&format!("{pre}attention_conv.kernel_projection.weight"), hn, proj, nb_run);
                 self.g.barrier();
@@ -207,7 +218,7 @@ impl GpuModel {
             } else {
                 self.ew(o, o, o, res, nb_run * h, 4, 1, 1.0);
             }
-            self.rmsv(res, vv[&format!("{pre}post_attention_layernorm.weight")], h, hn, nb_run * h, h, eps);
+            self.rmsv_q8(res, vv[&format!("{pre}post_attention_layernorm.weight")], h, hn, nb_run, h, eps);
             let min = if conv {
                 self.dmm(&format!("{pre}mlp_conv.kernel_projection.weight"), hn, proj, nb_run);
                 self.g.barrier();
@@ -220,7 +231,7 @@ impl GpuModel {
             self.dmm(&format!("{pre}mlp.up_proj.weight"), min, up, nb_run);
             self.g.barrier();
             let ffn = self.drafter.as_ref().unwrap().cfg.ff;
-            self.ew(gate, up, up, act, nb_run * ffn, 3, 1, 1.0);
+            self.ew_q8(gate, up, act, nb_run, ffn, ffn, 3, 1.0);
             if conv {
                 self.dmm(&format!("{pre}mlp.down_proj.weight"), act, o, nb_run);
                 self.g.barrier();
@@ -231,23 +242,88 @@ impl GpuModel {
             }
         }
         self.ew(hout, hout, hout, res, nb_run * h, 4, 1, 1.0);
-        self.rmsv(res, vv["norm.weight"], h, hf, nb_run * h, h, eps);
+        self.rmsv_q8(res, vv["norm.weight"], h, hf, nb_run, h, eps);
         let head = GpuWeight { rows: dv, ..self.w["output.weight"] };
         gpu::mm(&mut self.g, &head, hf + (h * 4) as u64, logits, nb_run - 1, h);
-        let rank = if sel { rank } else { 0 };
         if sel {
             self.dmm("candidate_selector.hidden_projection.weight", hf + (h * 4) as u64, hp, nb_run - 1);
         }
         self.g.barrier();
-        self.g.copy(logits_b, 0, rbb, 0, ((nb_run - 1) * dv * 4) as u64);
+        Ok((nb_run, dv))
+    }
+
+    /// Greedy draft fast path: runs `dmax.comp` on the GPU and reads back only
+    /// `nb_run - 1` token IDs (28 bytes max) instead of copying full logits.
+    pub fn draft_argmax(&mut self, anchor: u32, pos: usize) -> Result<Vec<u32>, String> {
+        let (nb_run, dv) = self.draft_forward(anchor, pos, false)?;
+        let rows = nb_run - 1;
+        let d = self.drafter.as_ref().ok_or("no drafter attached")?;
+        let logits_a = d.s["logits"].a;
+        let (rbb, rbp) = (d.rb.1, d.rb.2);
+        let am = self.s("amax");
+        let p = Push::new().addr(logits_a).addr(am.a).u32(dv as u32);
+        self.g.dispatch("dmax", &p, rows as u32);
+        self.g.barrier();
+        self.g.copy(am.b, 0, rbb, 0, (rows * 4) as u64);
+        self.g.submit_wait()?;
+        Ok(unsafe { std::slice::from_raw_parts(rbp as *const u32, rows) }.to_vec())
+    }
+
+    pub fn draft_block(&mut self, anchor: u32, pos: usize, use_sel: bool) -> Result<Vec<u32>, String> {
+        if !use_sel {
+            return self.draft_argmax(anchor, pos);
+        }
+        let (cands, hpv) = self.draft_cands(anchor, pos)?;
+        Ok(self.drafter.as_ref().unwrap().walk(anchor, &cands, &hpv, use_sel))
+    }
+
+    pub fn draft_cands(&mut self, anchor: u32, pos: usize) -> Result<(Vec<Vec<(u32, f32)>>, Vec<f32>), String> {
+        let (nb_run, dv) = self.draft_forward(anchor, pos, true)?;
+        let rows = nb_run - 1;
+        let d = self.drafter.as_ref().ok_or("no drafter attached")?;
+        let (rank, topk, sel) = (if d.sel { d.cfg.rank } else { 0 }, d.cfg.topk, d.sel);
+        let (logits_a, logits_b, hp_b) = (d.s["logits"].a, d.s["logits"].b, d.s["hp"].b);
+        let (part_a, dst_a, dst_b) = (d.s["dtopk_part"].a, d.s["dtopk_dst"].a, d.s["dtopk_dst"].b);
+        let (rbb, rbp) = (d.rb.1, d.rb.2);
+        if crate::config::dtopk16() && topk == 16 && rows <= 8 {
+            let parts: u32 = if dv <= 65536 { 32 } else { 64 };
+            let p1 = Push::new().addr(logits_a).addr(part_a).u32(dv as u32).u32(parts);
+            self.g.dispatch2("dtopk16_part", &p1, parts, rows as u32);
+            self.g.barrier();
+            let p2 = Push::new().addr(part_a).addr(dst_a).u32(parts);
+            self.g.dispatch("dtopk16_merge", &p2, rows as u32);
+            self.g.barrier();
+            let topk_bytes = (rows * 16 * 8) as u64;
+            self.g.copy(dst_b, 0, rbb, 0, topk_bytes);
+            if sel {
+                self.g.copy(hp_b, 0, rbb, topk_bytes, (rows * rank * 4) as u64);
+            }
+            self.g.submit_wait()?;
+            let pairs = unsafe { std::slice::from_raw_parts(rbp as *const u32, rows * 16 * 2) };
+            let hpv = unsafe { std::slice::from_raw_parts((rbp.add(topk_bytes as usize)) as *const f32, rows * rank) }.to_vec();
+            let mut cands = Vec::with_capacity(rows);
+            for e in 0..rows {
+                let mut row_c = Vec::with_capacity(16);
+                for r in 0..16 {
+                    let base = (e * 16 + r) * 2;
+                    let id = pairs[base];
+                    if id != u32::MAX {
+                        row_c.push((id, f32::from_bits(pairs[base + 1])));
+                    }
+                }
+                cands.push(row_c);
+            }
+            return Ok((cands, hpv));
+        }
+        self.g.copy(logits_b, 0, rbb, 0, (rows * dv * 4) as u64);
         if sel {
-            self.g.copy(hp_b, 0, rbb, ((nb_run - 1) * dv * 4) as u64, ((nb_run - 1) * rank * 4) as u64);
+            self.g.copy(hp_b, 0, rbb, (rows * dv * 4) as u64, (rows * rank * 4) as u64);
         }
         self.g.submit_wait()?;
-        let lg = unsafe { std::slice::from_raw_parts(rbp as *const f32, (nb_run - 1) * dv) };
-        let hpv = unsafe { std::slice::from_raw_parts((rbp as *const f32).add((nb_run - 1) * dv), (nb_run - 1) * rank) }.to_vec();
-        let mut cands = Vec::with_capacity(nb_run - 1);
-        for e in 0..nb_run - 1 {
+        let lg = unsafe { std::slice::from_raw_parts(rbp as *const f32, rows * dv) };
+        let hpv = unsafe { std::slice::from_raw_parts((rbp as *const f32).add(rows * dv), rows * rank) }.to_vec();
+        let mut cands = Vec::with_capacity(rows);
+        for e in 0..rows {
             let row = &lg[e * dv..(e + 1) * dv];
             cands.push(crate::model::top_of(row, topk));
         }

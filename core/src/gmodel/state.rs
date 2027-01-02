@@ -20,7 +20,8 @@ impl GpuModel {
             }
         }
         if let Some(d) = &self.drafter {
-            let n = (pos.min(crate::turbo::RING) * d.cfg.nkv * d.cfg.hd * 4) as u64;
+            let elem = if d.ring_f16 { 2 } else { 4 };
+            let n = (pos.min(crate::turbo::RING) * d.cfg.nkv * d.cfg.hd * elem) as u64;
             v.extend(d.ring_b.iter().map(|&b| (b, 0, n)));
         }
         if self.mtp {
@@ -133,11 +134,22 @@ impl GpuModel {
 
     pub(super) fn build_copy_plan(&mut self) -> Result<(), String> {
         let n = self.state_bytes.len();
-        let mut bytes: Vec<u32> = Vec::with_capacity(n * 16);
         let push_addr = |v: &mut Vec<u32>, a: u64| {
             v.push(a as u32);
             v.push((a >> 32) as u32);
         };
+        let mut alt_map: HashMap<usize, u64> = HashMap::new();
+        if self.gdn_lazy {
+            for &(l, sidx) in &self.gdn_state_idx {
+                if let Some(b) = self.ssm_b[l] {
+                    alt_map.insert(sidx, b.a);
+                }
+            }
+        }
+        let mut bytes: Vec<u32> = Vec::with_capacity(n * 16);
+        let mut bytes_alt: Vec<u32> = if self.gdn_lazy { Vec::with_capacity(n * 16) } else { Vec::new() };
+        let mut bytes_ck: Vec<u32> = Vec::new();
+        let mut n_ck: u32 = 0;
         for i in 0..n {
             let (buf, size) = self.state_bytes[i];
             let sa = self.g.addr_of(buf);
@@ -146,21 +158,54 @@ impl GpuModel {
             let ba = self.base_bufs.get(i).map(|b| self.g.addr_of(*b)).unwrap_or(0);
             let ca = self.ck.get(&sa).map(|c| c.0.a).unwrap_or(0);
             let ta = self.trail_bufs.get(i).map(|b| self.g.addr_of(*b)).unwrap_or(0);
-            push_addr(&mut bytes, sa);
-            push_addr(&mut bytes, ga);
-            push_addr(&mut bytes, na);
-            push_addr(&mut bytes, ba);
-            push_addr(&mut bytes, ca);
-            push_addr(&mut bytes, ta);
-            bytes.push(size as u32);
-            bytes.extend_from_slice(&[0, 0, 0]);
+            let push_row = |dst: &mut Vec<u32>, s_addr: u64| {
+                push_addr(dst, s_addr);
+                push_addr(dst, ga);
+                push_addr(dst, na);
+                push_addr(dst, ba);
+                push_addr(dst, ca);
+                push_addr(dst, ta);
+                dst.push(size as u32);
+                dst.extend_from_slice(&[0, 0, 0]);
+            };
+            push_row(&mut bytes, sa);
+            if self.gdn_lazy {
+                push_row(&mut bytes_alt, alt_map.get(&i).copied().unwrap_or(sa));
+                if ca != 0 {
+                    push_row(&mut bytes_ck, sa);
+                    n_ck += 1;
+                }
+            }
         }
         let raw: Vec<u8> = bytes.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (a, b) = self.g.buffer(raw.len().max(16) as u64)?;
         self.g.upload(b, 0, &raw)?;
         self.copy_plan = a;
         self.copy_n = n as u32;
+        if self.gdn_lazy {
+            let raw_alt: Vec<u8> = bytes_alt.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let (aa, ab) = self.g.buffer(raw_alt.len().max(16) as u64)?;
+            self.g.upload(ab, 0, &raw_alt)?;
+            self.copy_plan_alt = aa;
+            let raw_ck: Vec<u8> = bytes_ck.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let (ca, cb) = self.g.buffer(raw_ck.len().max(16) as u64)?;
+            self.g.upload(cb, 0, &raw_ck)?;
+            self.copy_plan_ck = ca;
+            self.copy_n_ck = n_ck;
+        }
         Ok(())
+    }
+
+    pub(super) fn swap_gdn_states(&mut self) {
+        if !self.gdn_lazy {
+            return;
+        }
+        for &(l, sidx) in &self.gdn_state_idx {
+            let (Some(a), Some(b)) = (self.ssm[l].as_mut(), self.ssm_b[l].as_mut()) else { continue };
+            std::mem::swap(a, b);
+            self.state_bytes[sidx].0 = a.b;
+        }
+        std::mem::swap(&mut self.copy_plan, &mut self.copy_plan_alt);
     }
 
     pub(super) fn copy_states(&mut self, mode: u32, k: u32) -> Result<(), String> {

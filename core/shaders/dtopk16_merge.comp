@@ -1,0 +1,157 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Pass 2 of GPU top-16 reduction for Turbo draft_cands.
+// Merges `parts * 16` candidate (u32 id, f32 val) pairs per token into exact
+// descending top-16 (u32 id, f32 val) pairs matching model::top_of.
+//
+// Dispatch: (n_tok, 1, 1)
+// Output `dst`: uvec2[n_tok * 16], each element = (id, floatBitsToUint(val)).
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32R part;  //   0 (8B): input uvec2[n_tok * parts * 16] from dtopk16_part
+    U32 dst;    //   8 (8B): output uvec2[n_tok * 16]
+    uint parts; //  16 (4B): number of parts per token
+} p;
+
+const uint K = 16u;
+const uint NONE = 0xFFFFFFFFu;
+const uint CAP = 1024u;
+
+shared uint sh_k[CAP];
+shared uint sh_i[CAP];
+shared uint red_k[32];
+shared uint red_i[32];
+shared uint red_pos[32];
+shared uint red_ok[32];
+
+uint total_key_bits(uint b) {
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+uint inv_total_key(uint k) {
+    return (k & 0x80000000u) != 0u ? (k & 0x7FFFFFFFu) : ~k;
+}
+
+bool better(uint ka, uint ia, uint kb, uint ib) {
+    if (ia == NONE) return false;
+    if (ib == NONE) return true;
+    return ka > kb || (ka == kb && ia < ib);
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = p.parts * K;
+    uint base = tok * n * 2u;
+
+    if (n <= CAP) {
+        for (uint j = tid; j < n; j += 256u) {
+            uint id = p.part.v[base + j * 2u];
+            uint vb = p.part.v[base + j * 2u + 1u];
+            sh_i[j] = id;
+            sh_k[j] = (id != NONE) ? total_key_bits(vb) : 0u;
+        }
+        barrier();
+
+        for (uint r = 0u; r < K; r++) {
+            uint lk = 0u;
+            uint li = NONE;
+            uint lp = NONE;
+            for (uint j = tid; j < n; j += 256u) {
+                uint id = sh_i[j];
+                if (id != NONE) {
+                    uint kk = sh_k[j];
+                    if (better(kk, id, lk, li)) {
+                        lk = kk;
+                        li = id;
+                        lp = j;
+                    }
+                }
+            }
+            bool lvalid = (li != NONE);
+            bool any_v = subgroupAny(lvalid);
+            uint mk = subgroupMax(lvalid ? lk : 0u);
+            uint mi = subgroupMin((lvalid && lk == mk) ? li : NONE);
+            uint mp = subgroupMin((lvalid && lk == mk && li == mi) ? lp : NONE);
+            if (subgroupElect()) {
+                red_ok[gl_SubgroupID] = any_v ? 1u : 0u;
+                red_k[gl_SubgroupID] = mk;
+                red_i[gl_SubgroupID] = mi;
+                red_pos[gl_SubgroupID] = mp;
+            }
+            barrier();
+            if (tid == 0u) {
+                uint bk = 0u;
+                uint bi = NONE;
+                uint bp = NONE;
+                for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                    if (red_ok[s] != 0u && better(red_k[s], red_i[s], bk, bi)) {
+                        bk = red_k[s];
+                        bi = red_i[s];
+                        bp = red_pos[s];
+                    }
+                }
+                uint out_idx = (tok * K + r) * 2u;
+                p.dst.v[out_idx] = bi;
+                p.dst.v[out_idx + 1u] = (bi != NONE) ? inv_total_key(bk) : 0u;
+                if (bp != NONE) {
+                    sh_i[bp] = NONE;
+                }
+            }
+            barrier();
+        }
+    } else {
+        // Fallback for parts > 64: stream directly from global memory with exclusion via sh_out.
+        for (uint r = 0u; r < K; r++) {
+            uint prev_k = (r > 0u) ? sh_k[r - 1u] : 0u;
+            uint prev_i = (r > 0u) ? sh_i[r - 1u] : NONE;
+            uint lk = 0u;
+            uint li = NONE;
+            for (uint j = tid; j < n; j += 256u) {
+                uint id = p.part.v[base + j * 2u];
+                if (id == NONE) continue;
+                uint kk = total_key_bits(p.part.v[base + j * 2u + 1u]);
+                if (r > 0u && !better(prev_k, prev_i, kk, id)) continue;
+                if (better(kk, id, lk, li)) {
+                    lk = kk;
+                    li = id;
+                }
+            }
+            bool lvalid = (li != NONE);
+            bool any_v = subgroupAny(lvalid);
+            uint mk = subgroupMax(lvalid ? lk : 0u);
+            uint mi = subgroupMin((lvalid && lk == mk) ? li : NONE);
+            if (subgroupElect()) {
+                red_ok[gl_SubgroupID] = any_v ? 1u : 0u;
+                red_k[gl_SubgroupID] = mk;
+                red_i[gl_SubgroupID] = mi;
+            }
+            barrier();
+            if (tid == 0u) {
+                uint bk = 0u;
+                uint bi = NONE;
+                for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                    if (red_ok[s] != 0u && better(red_k[s], red_i[s], bk, bi)) {
+                        bk = red_k[s];
+                        bi = red_i[s];
+                    }
+                }
+                sh_k[r] = bk;
+                sh_i[r] = bi;
+                uint out_idx = (tok * K + r) * 2u;
+                p.dst.v[out_idx] = bi;
+                p.dst.v[out_idx + 1u] = (bi != NONE) ? inv_total_key(bk) : 0u;
+            }
+            barrier();
+        }
+    }
+}

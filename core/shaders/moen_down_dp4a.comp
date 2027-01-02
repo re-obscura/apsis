@@ -3,13 +3,15 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_integer_dot_product : require
 
 layout(local_size_x = 256) in;
 
 #include "tile.glsl"
-#include "iq3s_dp4a.glsl"
+#include "iq_dp4a.glsl"
 
 #ifndef MAXPC
 #define MAXPC 8u
@@ -19,6 +21,15 @@ layout(local_size_x = 256) in;
 #define MAXPC_PP 4
 #endif
 #endif
+
+// Number of rows processed per workgroup (must be a multiple of 16).
+// Default 16u preserves existing dispatch grid groups(rows, 16).
+// Compile with -DROWS_PER_WG=64u or -DROWS_PER_WG=128u to amortize cb8 & hh quant 4x-8x.
+#ifndef ROWS_PER_WG
+#define ROWS_PER_WG 16u
+#endif
+
+const uint RPT = ROWS_PER_WG / 16u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 
@@ -36,171 +47,267 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
+// uvec2 layout with stride 20u gives 0 bank conflicts on both STS.64 and LDS.64
+// and halves shared-memory load instructions vs scalar uint xq[].
 const uint DSTRIDE = 20u;
-shared uint xq[MAXPC * 8u * DSTRIDE];
+shared uvec2 xq2[MAXPC * 4u * DSTRIDE];
 shared float xd[MAXPC * 16u];
-shared float red[16u * MAXPC * 16u];
+shared float spw[MAXPC];
 
 #define DTOK_DP4A(N, ACC) \
     if (pc > uint(N)) { \
-        int x0 = int(xq[(uint(N) * 8u + 2u * l) * DSTRIDE + sj]); \
-        int x1 = int(xq[(uint(N) * 8u + 2u * l + 1u) * DSTRIDE + sj]); \
-        ACC += dotPacked4x8EXT(sq0, x0) + dotPacked4x8EXT(sq1, x1); \
+        uvec2 xv = xq2[(uint(N) * 4u + l) * DSTRIDE + sj]; \
+        ACC += dotPacked4x8EXT(sq0, int(xv.x)) + dotPacked4x8EXT(sq1, int(xv.y)); \
     }
 
-#define DSCALE_DP4A(N, ACC, OUT) \
+#define DSCALE_DP4A(N, ACC, DB, OUT) \
     if (pc > uint(N)) { \
-        OUT = (float(ACC) * xd[uint(N) * 16u + sj]) * db; \
+        OUT += (float(ACC) * xd[uint(N) * 16u + sj]) * DB; \
     }
 
-#define DRED(N, ACC) red[(lr * MAXPC + uint(N)) * 16u + j] = ACC;
+// All 16 lanes j=0..15 of row lr live in the same aligned 16-lane half-warp,
+// so subgroupClusteredAdd(acc, 16u) replaces the 8 KB red[] smem + 2nd barrier!
+#define DSTORE_CLUSTER(N, ACC) \
+    if (pc > uint(N)) { \
+        float _s = subgroupClusteredAdd(ACC, 16u); \
+        if (j == 0u && r < p.rows) { \
+            p.o.v[(ps + uint(N)) * p.rows + r] = spw[uint(N)] * (_s + bias_r); \
+        } \
+    }
+
+#if MAXPC_PP > 7
+#define DEXTRA_TOK_4(M, X) M(4, X##4) M(5, X##5) M(6, X##6) M(7, X##7)
+#elif MAXPC_PP > 6
+#define DEXTRA_TOK_4(M, X) M(4, X##4) M(5, X##5) M(6, X##6)
+#elif MAXPC_PP > 5
+#define DEXTRA_TOK_4(M, X) M(4, X##4) M(5, X##5)
+#elif MAXPC_PP > 4
+#define DEXTRA_TOK_4(M, X) M(4, X##4)
+#else
+#define DEXTRA_TOK_4(M, X)
+#endif
+
+#if MAXPC_PP > 3
+#define DFOR_EACH_TOK(M, X) M(0, X##0) M(1, X##1) M(2, X##2) M(3, X##3) \
+    DEXTRA_TOK_4(M, X)
+#else
+#define DFOR_EACH_TOK(M, X) M(0, X##0) M(1, X##1) M(2, X##2)
+#endif
+
+void quant_pack_store(bool act, uint t, uint jj, uint w, vec4 a) {
+    float am = max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w)));
+    am = max(am, subgroupShuffleXor(am, 4u));
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    float dd = am / 127.0;
+    float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+    ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
+    uint q_pack = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u)
+                | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+    uint q_hi = subgroupShuffleXor(q_pack, 1u);
+    if (act && (w & 1u) == 0u) {
+        xq2[(t * 4u + (w >> 1u)) * DSTRIDE + jj] = uvec2(q_pack, q_hi);
+        if (w == 0u) xd[t * 16u + jj] = dd;
+    }
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint lr = tid >> 4;
     uint j = tid & 15u;
-    uint r = gl_WorkGroupID.x * 16u + lr;
+    uint r_base = gl_WorkGroupID.x * ROWS_PER_WG;
     uint tb = gl_WorkGroupID.y * 8u;
     U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
     uint ps = p.tab.v[tb + 6u];
     uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, MAXPC);
     if (pc == 0u) return;
 
-    for (uint ci = tid; ci < 512u; ci += 256u) cb8[ci] = p.grid.v[G3S + ci];
+    dp4a_load_cb(p.grid, tid, 256u);
+    if (tid < pc) spw[tid] = p.pw.v[ps + tid];
 
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
     uint vc = p.cols >> 2;
     uint nsub = p.cols >> 5;
-    uint nq_w = pc * nsub * 8u;
-    for (uint base = 0u; base < nq_w; base += 256u) {
-        uint i = base + tid;
-        bool act = i < nq_w;
-        uint t = act ? i / (nsub * 8u) : 0u;
-        uint rem = act ? i - t * (nsub * 8u) : 0u;
-        uint jj = rem >> 3;
+    uint pic = nsub * 8u;
+
+    // Division-free Q8_0 quantization of hh into bank-conflict-free uvec2 smem.
+    if (pic == 128u) {
+        uint tt = tid >> 7u;
+        uint rem = tid & 127u;
+        uint jj = rem >> 3u;
         uint w = rem & 7u;
-        vec4 a = act ? p.hh.v[(ps + t) * vc + rem] : vec4(0.0);
-        float am = max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w)));
-        am = max(am, subgroupShuffleXor(am, 4u));
-        am = max(am, subgroupShuffleXor(am, 2u));
-        am = max(am, subgroupShuffleXor(am, 1u));
-        float dd = am / 127.0;
-        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
-        if (act) {
-            ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
-            xq[(t * 8u + w) * DSTRIDE + jj] = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u)
-                                            | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
-            if (w == 0u) xd[t * 16u + jj] = dd;
+        for (uint t0 = 0u; t0 < pc; t0 += 2u) {
+            uint t = t0 + tt;
+            bool act = t < pc;
+            vec4 a = act ? p.hh.v[(ps + t) * 128u + rem] : vec4(0.0);
+            quant_pack_store(act, t, jj, w, a);
+        }
+    } else {
+        uint jj = tid >> 3u;
+        uint w = tid & 7u;
+        for (uint t = 0u; t < pc; t++) {
+            bool act = tid < pic;
+            vec4 a = act ? p.hh.v[(ps + t) * vc + tid] : vec4(0.0);
+            quant_pack_store(act, t, jj, w, a);
         }
     }
     barrier();
-
-    float a0 = 0.0, a1 = 0.0, a2 = 0.0;
-#if MAXPC_PP > 3
-    float a3 = 0.0;
-#endif
-#if MAXPC_PP > 4
-    float a4 = 0.0;
-#endif
-#if MAXPC_PP > 5
-    float a5 = 0.0;
-#endif
-#if MAXPC_PP > 6
-    float a6 = 0.0;
-#endif
-#if MAXPC_PP > 7
-    float a7 = 0.0;
-#endif
 
     bool live = j < nsub;
-    if (live && r < p.rows) {
-        uint sj = j;
-        float db;
-        uint h, q01, q23, sw;
-        iq3s_load_sub(dw, p.cols, r, j, db, h, q01, q23, sw);
-        int i0 = 0, i1 = 0, i2 = 0;
+    bool has_bias = p.oai == 1u;
+    for (uint rt = 0u; rt < RPT; rt++) {
+        uint r = r_base + rt * 16u + lr;
+        if (r_base + rt * 16u >= p.rows) break;
+
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0;
 #if MAXPC_PP > 3
-        int i3 = 0;
+        float a3 = 0.0;
 #endif
 #if MAXPC_PP > 4
-        int i4 = 0;
+        float a4 = 0.0;
 #endif
 #if MAXPC_PP > 5
-        int i5 = 0;
+        float a5 = 0.0;
 #endif
 #if MAXPC_PP > 6
-        int i6 = 0;
+        float a6 = 0.0;
 #endif
 #if MAXPC_PP > 7
-        int i7 = 0;
+        float a7 = 0.0;
 #endif
-        [[unroll]] for (uint l = 0u; l < 4u; l++) {
-            int sq0, sq1;
-            iq3s_part_q(l, h, q01, q23, sw, sq0, sq1);
-            DTOK_DP4A(0, i0)
-            DTOK_DP4A(1, i1)
-            DTOK_DP4A(2, i2)
+
+        if (live && r < p.rows) {
+            uint sj = j;
+            Dp4aSub sd;
+            dp4a_load_sub(dw, p.cols, r, j, sd);
+#if DP4A_DUAL_SCALE
+            {
+                int i0 = 0, i1 = 0, i2 = 0;
 #if MAXPC_PP > 3
-            DTOK_DP4A(3, i3)
+                int i3 = 0;
 #endif
 #if MAXPC_PP > 4
-            DTOK_DP4A(4, i4)
+                int i4 = 0;
 #endif
 #if MAXPC_PP > 5
-            DTOK_DP4A(5, i5)
+                int i5 = 0;
 #endif
 #if MAXPC_PP > 6
-            DTOK_DP4A(6, i6)
+                int i6 = 0;
 #endif
 #if MAXPC_PP > 7
-            DTOK_DP4A(7, i7)
+                int i7 = 0;
+#endif
+                [[unroll]] for (uint l = 0u; l < 2u; l++) {
+                    int sq0, sq1;
+                    dp4a_part_q(l, sd, sq0, sq1);
+                    DFOR_EACH_TOK(DTOK_DP4A, i)
+                }
+                DSCALE_DP4A(0, i0, sd.db0, a0)
+                DSCALE_DP4A(1, i1, sd.db0, a1)
+                DSCALE_DP4A(2, i2, sd.db0, a2)
+#if MAXPC_PP > 3
+                DSCALE_DP4A(3, i3, sd.db0, a3)
+#endif
+#if MAXPC_PP > 4
+                DSCALE_DP4A(4, i4, sd.db0, a4)
+#endif
+#if MAXPC_PP > 5
+                DSCALE_DP4A(5, i5, sd.db0, a5)
+#endif
+#if MAXPC_PP > 6
+                DSCALE_DP4A(6, i6, sd.db0, a6)
+#endif
+#if MAXPC_PP > 7
+                DSCALE_DP4A(7, i7, sd.db0, a7)
+#endif
+            }
+            {
+                int i0 = 0, i1 = 0, i2 = 0;
+#if MAXPC_PP > 3
+                int i3 = 0;
+#endif
+#if MAXPC_PP > 4
+                int i4 = 0;
+#endif
+#if MAXPC_PP > 5
+                int i5 = 0;
+#endif
+#if MAXPC_PP > 6
+                int i6 = 0;
+#endif
+#if MAXPC_PP > 7
+                int i7 = 0;
+#endif
+                [[unroll]] for (uint l = 2u; l < 4u; l++) {
+                    int sq0, sq1;
+                    dp4a_part_q(l, sd, sq0, sq1);
+                    DFOR_EACH_TOK(DTOK_DP4A, i)
+                }
+                DSCALE_DP4A(0, i0, sd.db1, a0)
+                DSCALE_DP4A(1, i1, sd.db1, a1)
+                DSCALE_DP4A(2, i2, sd.db1, a2)
+#if MAXPC_PP > 3
+                DSCALE_DP4A(3, i3, sd.db1, a3)
+#endif
+#if MAXPC_PP > 4
+                DSCALE_DP4A(4, i4, sd.db1, a4)
+#endif
+#if MAXPC_PP > 5
+                DSCALE_DP4A(5, i5, sd.db1, a5)
+#endif
+#if MAXPC_PP > 6
+                DSCALE_DP4A(6, i6, sd.db1, a6)
+#endif
+#if MAXPC_PP > 7
+                DSCALE_DP4A(7, i7, sd.db1, a7)
+#endif
+            }
+#else
+            int i0 = 0, i1 = 0, i2 = 0;
+#if MAXPC_PP > 3
+            int i3 = 0;
+#endif
+#if MAXPC_PP > 4
+            int i4 = 0;
+#endif
+#if MAXPC_PP > 5
+            int i5 = 0;
+#endif
+#if MAXPC_PP > 6
+            int i6 = 0;
+#endif
+#if MAXPC_PP > 7
+            int i7 = 0;
+#endif
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                int sq0, sq1;
+                dp4a_part_q(l, sd, sq0, sq1);
+                DFOR_EACH_TOK(DTOK_DP4A, i)
+            }
+            DSCALE_DP4A(0, i0, sd.db0, a0)
+            DSCALE_DP4A(1, i1, sd.db0, a1)
+            DSCALE_DP4A(2, i2, sd.db0, a2)
+#if MAXPC_PP > 3
+            DSCALE_DP4A(3, i3, sd.db0, a3)
+#endif
+#if MAXPC_PP > 4
+            DSCALE_DP4A(4, i4, sd.db0, a4)
+#endif
+#if MAXPC_PP > 5
+            DSCALE_DP4A(5, i5, sd.db0, a5)
+#endif
+#if MAXPC_PP > 6
+            DSCALE_DP4A(6, i6, sd.db0, a6)
+#endif
+#if MAXPC_PP > 7
+            DSCALE_DP4A(7, i7, sd.db0, a7)
+#endif
 #endif
         }
-        DSCALE_DP4A(0, i0, a0)
-        DSCALE_DP4A(1, i1, a1)
-        DSCALE_DP4A(2, i2, a2)
-#if MAXPC_PP > 3
-        DSCALE_DP4A(3, i3, a3)
-#endif
-#if MAXPC_PP > 4
-        DSCALE_DP4A(4, i4, a4)
-#endif
-#if MAXPC_PP > 5
-        DSCALE_DP4A(5, i5, a5)
-#endif
-#if MAXPC_PP > 6
-        DSCALE_DP4A(6, i6, a6)
-#endif
-#if MAXPC_PP > 7
-        DSCALE_DP4A(7, i7, a7)
-#endif
-    }
 
-    DRED(0, a0)
-    DRED(1, a1)
-    DRED(2, a2)
-#if MAXPC_PP > 3
-    DRED(3, a3)
-#endif
-#if MAXPC_PP > 4
-    DRED(4, a4)
-#endif
-#if MAXPC_PP > 5
-    DRED(5, a5)
-#endif
-#if MAXPC_PP > 6
-    DRED(6, a6)
-#endif
-#if MAXPC_PP > 7
-    DRED(7, a7)
-#endif
-    barrier();
-    if (j < pc && r < p.rows) {
-        uint t = j;
-        float s = 0.0;
-        for (uint i = 0u; i < 16u; i++) s += red[(lr * MAXPC + t) * 16u + i];
-        uint pi = ps + t;
-        p.o.v[pi * p.rows + r] = p.pw.v[pi] * (s + (p.oai == 1u ? p.eb.v[bb + r] : 0.0));
+        float bias_r = (has_bias && j == 0u && r < p.rows) ? p.eb.v[bb + r] : 0.0;
+        DFOR_EACH_TOK(DSTORE_CLUSTER, a)
     }
 }

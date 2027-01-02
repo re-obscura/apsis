@@ -38,9 +38,21 @@ impl GpuModel {
                 self.g.dispatch("itopk_merge", &p, m_n as u32);
                 self.g.barrier();
                 // Compact (u >> 20) >= prefix12 in ascending b order; state[4]=cnt, state[5]=ovf.
-                let p = Push::new().addr(sc).addr(sc).addr(state_a).addr(cand_a).u32(pos).u32(ns).u32(st);
-                self.g.dispatch("itopk_compact", &p, m_n as u32);
-                self.g.barrier();
+                // When max_cb > 4096, split across P=16 partitions reusing hist_a as the count scratch
+                // (64 * 16 u32s <= 4096 u32s, completely dead after round-0 merge).
+                if max_cb > 4096 {
+                    let pc_c = 16u32;
+                    let p = Push::new().addr(sc).addr(sc).addr(state_a).addr(hist_a).u32(pos).u32(ns).u32(st).u32(pc_c);
+                    self.g.dispatch2("itopk_compact_cnt", &p, pc_c, m_n as u32);
+                    self.g.barrier();
+                    let p = Push::new().addr(sc).addr(sc).addr(state_a).addr(hist_a).addr(cand_a).u32(pos).u32(ns).u32(st).u32(pc_c);
+                    self.g.dispatch2("itopk_compact_scat", &p, pc_c, m_n as u32);
+                    self.g.barrier();
+                } else {
+                    let p = Push::new().addr(sc).addr(sc).addr(state_a).addr(cand_a).u32(pos).u32(ns).u32(st);
+                    self.g.dispatch("itopk_compact", &p, m_n as u32);
+                    self.g.barrier();
+                }
                 // Rounds 1-2 over cand only, with full-cb fallback on overflow.
                 let p = Push::new().addr(sc).addr(state_a).addr(cand_a).u32(pos).u32(ns).u32(st);
                 self.g.dispatch("itopk_refine", &p, m_n as u32);

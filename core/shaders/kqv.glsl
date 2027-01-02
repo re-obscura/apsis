@@ -2,6 +2,7 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -49,30 +50,7 @@ const uint RPS = 256u / LPR;
 const uint Bsz = KQFORMAT == 13u ? 176u : 136u;
 
 shared float red[(256u / CL) * NT];
-shared int klut[16];
 const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
-
-float fh_bits(uint h) {
-    uint sign = (h >> 15u) & 1u;
-    uint e = (h >> 10u) & 31u;
-    uint m = h & 1023u;
-    uint bits;
-    if (e == 0u) {
-        if (m == 0u) {
-            bits = sign << 31u;
-        } else {
-            uint ee = 113u;
-            uint mm = m;
-            while ((mm & 1024u) == 0u) { mm <<= 1u; ee -= 1u; }
-            bits = (sign << 31u) | (ee << 23u) | ((mm & 1023u) << 13u);
-        }
-    } else if (e == 31u) {
-        bits = (sign << 31u) | (0xffu << 23u) | (m << 13u);
-    } else {
-        bits = (sign << 31u) | ((e + 112u) << 23u) | (m << 13u);
-    }
-    return uintBitsToFloat(bits);
-}
 
 uint uexp(uint q, uint h, bool odd, uint bp) {
     uint nib = odd ? ((q >> 4u) & 0x0F0F0F0Fu) : (q & 0x0F0F0F0Fu);
@@ -80,11 +58,11 @@ uint uexp(uint q, uint h, bool odd, uint bp) {
     return nib + hi;
 }
 
-uint code4(uint n) {
-    uint v = uint(klut[n & 15u]) & 255u;
-    v |= (uint(klut[(n >> 8u) & 15u]) & 255u) << 8u;
-    v |= (uint(klut[(n >> 16u) & 15u]) & 255u) << 16u;
-    v |= (uint(klut[(n >> 24u) & 15u]) & 255u) << 24u;
+uint code4(uint n, int lut_reg) {
+    uint v = uint(subgroupShuffle(lut_reg, n & 15u)) & 255u;
+    v |= (uint(subgroupShuffle(lut_reg, (n >> 8u) & 15u)) & 255u) << 8u;
+    v |= (uint(subgroupShuffle(lut_reg, (n >> 16u) & 15u)) & 255u) << 16u;
+    v |= (uint(subgroupShuffle(lut_reg, (n >> 24u) & 15u)) & 255u) << 24u;
     return v;
 }
 
@@ -101,8 +79,7 @@ void main() {
     uint rj = tid / LPR;
     uint nb = p.cols / 32u;
     bool ok = lane < nb;
-    if (tid < 16u) klut[tid] = KV[int(tid)];
-    barrier();
+    int lut_reg = KV[int(gl_SubgroupInvocationID & 15u)];
     uint row_bytes = (p.cols / 256u) * Bsz;
     uint steps = (p.rows + RPS - 1u) / RPS;
 
@@ -135,10 +112,11 @@ void main() {
         uint row = p.first_row + orow;
         float acc[NT];
         [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
-        if (orow < p.rows && ok) {
-            float scale, neg_ml = 0.0;
-            uvec4 w0, w1;
-            #if KQFORMAT == 13
+        bool active_lane = orow < p.rows && ok;
+        float scale = 0.0;
+        float neg_ml = 0.0;
+        #if KQFORMAT == 13
+        if (active_lane) {
             uint b0 = (row * row_bytes + blk * Bsz) >> 4u;
             uvec4 hd = w4.v[b0];
             uint s4 = (hd.y >> (8u * b4)) & 63u;
@@ -150,37 +128,45 @@ void main() {
             uint m8 = (lo >> 4u) | ((hi >> 6u) << 4u);
             uint s = l4 != 0u ? s4 : s8;
             uint m = l4 != 0u ? m4 : m8;
-            scale = fh_bits(hd.x & 0xFFFFu) * float(s);
-            neg_ml = -(fh_bits(hd.x >> 16u) * float(m));
+            vec2 dm = unpackHalf2x16(hd.x);
+            scale = dm.x * float(s);
+            neg_ml = -(dm.y * float(m));
             uint qb = b0 + 3u + 2u * j;
             uvec4 qa = w4.v[qb];
             uvec4 qc = w4.v[qb + 1u];
             uvec4 ha = w4.v[b0 + 1u];
             uvec4 hc = w4.v[b0 + 2u];
-            w0 = uvec4(uexp(qa.x, ha.x, odd, bp), uexp(qa.y, ha.y, odd, bp), uexp(qa.z, ha.z, odd, bp), uexp(qa.w, ha.w, odd, bp));
-            w1 = uvec4(uexp(qc.x, hc.x, odd, bp), uexp(qc.y, hc.y, odd, bp), uexp(qc.z, hc.z, odd, bp), uexp(qc.w, hc.w, odd, bp));
-            #else
-            uint b0 = (row * row_bytes + blk * Bsz) >> 3u;
-            uvec2 h0 = w2.v[b0];
+            uvec4 w0 = uvec4(uexp(qa.x, ha.x, odd, bp), uexp(qa.y, ha.y, odd, bp), uexp(qa.z, ha.z, odd, bp), uexp(qa.w, ha.w, odd, bp));
+            uvec4 w1 = uvec4(uexp(qc.x, hc.x, odd, bp), uexp(qc.y, hc.y, odd, bp), uexp(qc.z, hc.z, odd, bp), uexp(qc.w, hc.w, odd, bp));
+            [[unroll]] for (uint t = 0u; t < NT; t++) {
+                acc[t] = (xsc[t] * scale) * float(dot8(w0, w1, xw0[t], xw1[t])) + neg_ml * xsum[t];
+            }
+        }
+        #else
+        uvec4 qq = uvec4(0u);
+        if (active_lane) {
+            uint blk_off = row * row_bytes + blk * Bsz;
+            uvec2 h0 = w2.v[blk_off >> 3u];
             uint sel = (h0.y >> (8u * lane_sel)) & 255u;
             uint low4 = (sel >> lane_shift) & 15u;
             uint ls = low4 | (((h0.x >> (16u + hi_shift)) & 3u) << 4u);
-            scale = fh_bits(h0.x & 0xFFFFu) * float(int(ls) - 32);
-            uint qb = b0 + 1u + 2u * bi;
-            uvec2 p0 = w2.v[qb];
-            uvec2 p1 = w2.v[qb + 1u];
-            uint a = p0.x, b = p0.y, c = p1.x, d = p1.y;
-            w0 = uvec4(code4(a & 0x0F0F0F0Fu), code4(b & 0x0F0F0F0Fu), code4(c & 0x0F0F0F0Fu), code4(d & 0x0F0F0F0Fu));
-            w1 = uvec4(code4((a >> 4u) & 0x0F0F0F0Fu), code4((b >> 4u) & 0x0F0F0F0Fu), code4((c >> 4u) & 0x0F0F0F0Fu), code4((d >> 4u) & 0x0F0F0F0Fu));
-            #endif
+            scale = unpackHalf2x16(h0.x & 0xFFFFu).x * float(int(ls) - 32);
+            // Aligned 16-byte uvec4 loads (IQ4_XS superblock is 136B = 8 mod 16).
+            uint q_off = blk_off + 8u + 16u * bi;
+            uint q4 = q_off >> 4u;
+            qq = ((q_off & 15u) == 0u) ? w4.v[q4] : uvec4(w4.v[q4].zw, w4.v[q4 + 1u].xy);
+        }
+        // Run subgroupShuffle register LUT unconditionally so all warp lanes are active.
+        uvec4 w0 = uvec4(code4(qq.x & 0x0F0F0F0Fu, lut_reg), code4(qq.y & 0x0F0F0F0Fu, lut_reg),
+                         code4(qq.z & 0x0F0F0F0Fu, lut_reg), code4(qq.w & 0x0F0F0F0Fu, lut_reg));
+        uvec4 w1 = uvec4(code4((qq.x >> 4u) & 0x0F0F0F0Fu, lut_reg), code4((qq.y >> 4u) & 0x0F0F0F0Fu, lut_reg),
+                         code4((qq.z >> 4u) & 0x0F0F0F0Fu, lut_reg), code4((qq.w >> 4u) & 0x0F0F0F0Fu, lut_reg));
+        if (active_lane) {
             [[unroll]] for (uint t = 0u; t < NT; t++) {
-                float v = (xsc[t] * scale) * float(dot8(w0, w1, xw0[t], xw1[t]));
-                #if KQFORMAT == 13
-                v += neg_ml * xsum[t];
-                #endif
-                acc[t] = v;
+                acc[t] = (xsc[t] * scale) * float(dot8(w0, w1, xw0[t], xw1[t]));
             }
         }
+        #endif
         [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupClusteredAdd(acc[t], CL);
         barrier();
         if ((tid % CL) == 0u) {

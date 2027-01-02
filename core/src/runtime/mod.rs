@@ -140,7 +140,7 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
             let (held, all) = st.model.cached_experts();
             crate::gmodel::warm_report_begin(all.saturating_sub(held));
         }
-        let filled = st.model.warm_step(if mac { 64 } else { 24 }).unwrap_or(0);
+        let filled = st.model.warm_step(64).unwrap_or(0);
         total += filled;
         if mac {
             crate::gmodel::warm_report_at(total);
@@ -224,7 +224,7 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
 }
 
 pub fn drafter_dir(id: &str) -> Option<PathBuf> {
-    if std::env::var("LMX_NOTURBO").is_ok() {
+    if crate::config::env_bool("LMX_NOTURBO", false) {
         return None;
     }
     let ok = |p: PathBuf| (p.join("model.safetensors").is_file() && p.join("config.json").is_file()).then_some(p);
@@ -283,6 +283,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
     }
     let model = Arc::new(base_model);
     let mut slow = None;
+    let usage = read_usage(&usage_path, model.cfg.n_layer, model.cfg.n_expert);
     let gpu = if std::env::var("LMX_CPU").is_ok() {
         None
     } else {
@@ -294,7 +295,12 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                 loop {
                     let budget = full.saturating_sub(cut);
                     let retry = cut < 3 * step;
-                    match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some()) {
+                    let dv = std::env::var("LMX_DVOCAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(model.cfg.vocab).min(model.cfg.vocab);
+                    let draft_reserve = tdir.as_deref().and_then(|d| crate::turbo::estimate_vram_bytes(d, dv));
+                    if let Some(res) = draft_reserve {
+                        ipc::log("info", format!("turbo drafter VRAM reserve: {:.1} MiB (was 420.0 MiB)", res as f64 / (1u64 << 20) as f64));
+                    }
+                    match GpuModel::load_with_draft_usage(Arc::clone(&model), i, context, budget, tdir.is_some(), draft_reserve, usage.as_deref()) {
                         Ok(mut g) => {
                             ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}, df_ck {}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9, g.df_ck));
                             if let Some(dir) = &tdir {
@@ -314,8 +320,8 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                                     Err(e) => ipc::log("info", format!("turbo drafter unavailable: {e}")),
                                 }
                             }
-                            if let Some(v) = read_usage(&usage_path, model.cfg.n_layer, model.cfg.n_expert) {
-                                g.set_usage(&v);
+                            if let Some(ref v) = usage {
+                                g.set_usage(v);
                             }
                             let (slots_used, slots_total) = g.cached_experts();
                             crate::telemetry::set_engine(id, used.as_deref(), context, active, &g.g.name, g.g.vram_used, budget, slots_used, slots_total);

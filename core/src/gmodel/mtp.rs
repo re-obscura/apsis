@@ -143,7 +143,11 @@ impl GpuModel {
         }
         if !moves.is_empty() {
             self.g.stage_all(&moves)?;
-            self.g.flush_stage()?;
+            if self.writing {
+                self.g.barrier();
+            } else {
+                self.g.flush_stage()?;
+            }
         }
         Ok(())
     }
@@ -465,14 +469,53 @@ impl GpuModel {
         Ok(())
     }
 
-    pub fn rollback_to_first(&mut self, sess: &mut GSession, before: &GSession, first: u32) -> Result<(), String> {
-        self.g.barrier();
-        if !self.ck.is_empty() { self.copy_states(1, 0)?; } else {
+    fn restore_ck(&mut self, k: u32) -> Result<(), String> {
+        if self.gdn_lazy {
+            if self.copy_n_ck > 0 && self.copy_plan_ck != 0 {
+                self.g.copy_plan(self.copy_plan_ck, 1, k, self.copy_n_ck);
+            }
+            let dm = self.dm;
+            let n_steps = k + 1;
+            for l in 0..self.ssm.len() {
+                let (Some(live), Some(prev), Some(sq), Some(sb)) = (
+                    self.ssm[l],
+                    self.ssm_b.get(l).copied().flatten(),
+                    self.gdn_save_qkv.get(l).copied().flatten(),
+                    self.gdn_save_ba.get(l).copied().flatten(),
+                ) else { continue };
+                let a_neg = self.w[&format!("blk.{l}.ssm_a")].qs;
+                let dt = self.w[&format!("blk.{l}.ssm_dt.bias")].qs;
+                let p = Push::new()
+                    .addr(prev.a)
+                    .addr(live.a)
+                    .addr(sq.a)
+                    .addr(sb.a)
+                    .addr(a_neg)
+                    .addr(dt)
+                    .u32(dm.d as u32)
+                    .u32(dm.kh as u32)
+                    .u32(dm.vh as u32)
+                    .u32(n_steps)
+                    .u32(dm.ch as u32)
+                    .u32((2 * dm.vh) as u32);
+                self.g.dispatch("gdn_replay", &p, (dm.vh * dm.d / 32) as u32);
+            }
+            return Ok(());
+        }
+        if !self.ck.is_empty() {
+            self.copy_states(1, k)?;
+        } else {
             let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
             for (src, dst, size) in list {
-                self.g.copy(src, 0, dst, 0, size);
+                self.g.copy(src, size * k as u64, dst, 0, size);
             }
         }
+        Ok(())
+    }
+
+    pub fn rollback_to_first(&mut self, sess: &mut GSession, before: &GSession, first: u32) -> Result<(), String> {
+        self.g.barrier();
+        self.restore_ck(0)?;
         self.g.submit_wait()?;
         sess.pos = before.pos + 1;
         sess.h2 = before.h1;
@@ -501,7 +544,14 @@ impl GpuModel {
         self.ck_n = 1;
         self.want_all = false;
         self.want_argmax = false;
-        r?.ok_or_else(|| "no logits".to_string())
+        let out = r?.ok_or_else(|| "no logits".to_string())?;
+        if self.gdn_lazy {
+            // After verify finishes, ssm_b holds the full-accept state and ssm holds the
+            // untouched pre-verify state. Swap so full accept needs 0.00 ms and partial
+            // reject replays ssm_b (pre-verify) -> ssm (committed).
+            self.swap_gdn_states();
+        }
+        Ok(out)
     }
 
     pub fn verify(&mut self, sess: &mut GSession, toks: &[u32]) -> Result<Rows, String> {
@@ -513,12 +563,7 @@ impl GpuModel {
 
     pub fn rollback_to(&mut self, sess: &mut GSession, before: &GSession, toks: &[u32], k: usize) -> Result<(), String> {
         self.g.barrier();
-        if !self.ck.is_empty() { self.copy_states(1, k as u32)?; } else {
-            let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
-            for (src, dst, size) in list {
-                self.g.copy(src, size * k as u64, dst, 0, size);
-            }
-        }
+        self.restore_ck(k as u32)?;
         self.g.barrier();
         sess.pos = before.pos + k + 1;
         let (mut h1, mut h2) = (before.h1, before.h2);

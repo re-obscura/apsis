@@ -1,0 +1,427 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused 1-WG (256-thread) decode-only route1 + share1 + indirect dispatch args.
+// Requires Turing/32-lane subgroups, ne <= 256, nu <= 16, n_tok <= 8, n_tok * nu <= 64.
+//
+// Optimizations vs initial Wave 3 version (which regressed to 49 us/call):
+//   1. Low register footprint: sel/selw/pr moved to shared memory (eliminates ~39
+//      regs/thread of local-memory spilling inside the 1-warp/token top-k loop).
+//   2. Cooperative 256-thread 16B uvec4 copy of m -> zsm (4x fewer PCIe write
+//      transactions and balanced across all 8 warps instead of stalling 7 warps
+//      behind the slowest miss token) while reusing sg_w4 once across all tokens.
+//   3. Staged zsm header [1..27] written via coalesced warp/uvec4 stores instead
+//      of ~28 serial 4B PCIe writes from lane 0.
+//   4. O(1) Phase 2 dedup via shared atomicMin(sh_min_tid[ex], tid) + cached
+//      (lo, hi, wt) in shared memory (eliminates O(64) scan & tab re-reads).
+//   5. Publishes tab[tb0+2] and zsm[zb]=seq in parallel with o/ind writes so host
+//      wakeup happens as early as possible.
+//
+// Dispatch: (1, 1, 1)
+// Push constant size: 128 bytes exact (fits gpu.rs pipeline layout limit).
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4R { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Mail4 { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    F32R lg;        //   0 (8B): router logits [n_tok * ne]
+    F32R m;         //   8 (8B): hidden states [n_tok * h]
+    U32R slot_of;   //  16 (8B): resident slot map [n_layers * ne]
+    U32R slot_addr; //  24 (8B): slot 64-bit base pointers [2 * n_slots]
+    U32 tab;        //  32 (8B): per-token routing table [n_tok * tab_stride]
+    F32R sg_w;      //  40 (8B): shared-expert gate weights [h]
+    F32R bias;      //  48 (8B): routing bias [n_layers * ne]
+    Mail zsm;       //  56 (8B): host mailbox [n_tok * mail_stride]
+    U32 o;          //  64 (8B): share1 output buffer (exact share1.comp layout, >= 704 u32s)
+    U32 ind;        //  72 (8B): indirect dispatch args u32[6] (skipped if pointer == 0)
+    uint ne_nu;     //  80 (4B): ne | (nu << 16)
+    uint layer_h;   //  84 (4B): layer | (h << 16)
+    uint seq;       //  88 (4B): mailbox sequence number
+    uint off_up;    //  92 (4B): expert up matrix byte offset
+    uint off_down;  //  96 (4B): expert down matrix byte offset
+    uint strides;   // 100 (4B): tab_stride | (mail_stride << 16)
+    float lam;      // 104 (4B): residency bonus lambda
+    uint prot;      // 108 (4B): 4 bits/token protected count
+    uint mode_nt;   // 112 (4B): mode | (n_tok << 16)
+    float scale;    // 116 (4B): expert weight scale
+    uint share_cap; // 120 (4B): packHalf2x16(vec2(share, cap))
+    uint gx_gu_dn;  // 124 (4B): gx_gu | (gx_dn << 16)
+} p;
+
+const uint NONE = 0xFFFFFFFFu;
+const uint MAX_E = 256u;
+const uint MAX_K = 16u;
+const uint MAX_TOK = 8u;
+const uint MAX_SLOTS = 64u;
+
+shared float sh_pr[MAX_TOK * MAX_E];
+shared uint sh_sel[MAX_TOK * MAX_K];
+shared float sh_selw[MAX_TOK * MAX_K];
+shared uint sh_hdr[MAX_TOK * 28u];
+shared uint sh_min_tid[MAX_E];
+shared uint sh_nh[MAX_TOK];
+shared uint sh_nm[MAX_TOK];
+shared uint sh_ex[MAX_SLOTS];
+shared uint sh_lo[MAX_SLOTS];
+shared uint sh_hi[MAX_SLOTS];
+shared uint sh_wt[MAX_SLOTS];
+shared uint sh_mem_lo[MAX_SLOTS];
+shared uint sh_mem_hi[MAX_SLOTS];
+shared uint sh_at[MAX_SLOTS];
+shared float sh_sg[MAX_TOK * 8u];
+shared uint sh_b0;
+shared uint sh_b1;
+shared uint sh_wsum[2];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tk = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint ne = p.ne_nu & 0xFFFFu;
+    uint nu = p.ne_nu >> 16u;
+    uint layer = p.layer_h & 0xFFFFu;
+    uint h = p.layer_h >> 16u;
+    uint tab_stride = p.strides & 0xFFFFu;
+    uint mail_stride = p.strides >> 16u;
+    uint mode = p.mode_nt & 0xFFFFu;
+    uint n_tok = p.mode_nt >> 16u;
+    vec2 sc_pair = unpackHalf2x16(p.share_cap);
+    float p_share = sc_pair.x;
+    float p_cap = sc_pair.y;
+    uint gx_gu = p.gx_gu_dn & 0xFFFFu;
+    uint gx_dn = p.gx_gu_dn >> 16u;
+    bool do_sg = (mode & 32u) != 0u;
+    bool aligned16 = ((h & 3u) == 0u) && ((mail_stride & 3u) == 0u)
+                  && ((uvec2(p.m).x & 15u) == 0u) && ((uvec2(p.zsm).x & 15u) == 0u);
+
+    sh_min_tid[tid] = NONE;
+    if (tid < MAX_TOK * 28u) sh_hdr[tid] = 0u;
+    if (tid < MAX_SLOTS) {
+        sh_ex[tid] = NONE;
+        sh_mem_lo[tid] = 0u;
+        sh_mem_hi[tid] = 0u;
+    }
+    if (tid < MAX_TOK) {
+        sh_nh[tid] = 0u;
+        sh_nm[tid] = 0u;
+    }
+    barrier();
+
+    // ---- Phase 1: 1 warp per token low-reg routing + staged zsm header ----
+    if (tk < n_tok) {
+        uint lo0 = tk * ne;
+        uint zb = tk * mail_stride;
+        uint tb0 = tk * tab_stride;
+        uint lb = layer * ne;
+        uint pb = tk * MAX_E;
+        uint sb = tk * MAX_K;
+        uint hb = tk * 28u;
+        bool sigm = (mode & 1u) != 0u;
+        bool bias_pre = (mode & 8u) != 0u;
+        bool bias_post = (mode & 2u) != 0u;
+        bool unnorm = (mode & 4u) != 0u;
+        bool bias_mul = (mode & 16u) != 0u;
+        uint prot = (p.prot >> (4u * tk)) & 15u;
+
+        float xv[8];
+        float scv[8];
+        float lmx = -3.0e38;
+        float lmn = 3.0e38;
+        for (uint i = 0u; i < 8u; i++) {
+            uint e = lane + i * 32u;
+            bool ok = e < ne;
+            float bv = (ok && (bias_pre || bias_post)) ? p.bias.v[lb + e] : 0.0;
+            float raw = ok ? (p.lg.v[lo0 + e] + (bias_pre ? bv : 0.0)) : -3.0e38;
+            float sp = (sigm && ok) ? (1.0 / (1.0 + exp(-raw))) : 0.0;
+            float x = (sigm && ok) ? (sp + (bias_post ? bv : 0.0)) : raw;
+            xv[i] = x;
+            if (sigm && ok) sh_pr[pb + e] = sp;
+            lmx = max(lmx, x);
+            lmn = min(lmn, ok ? x : 3.0e38);
+        }
+        float mx = subgroupMax(lmx);
+        float mn = subgroupMin(lmn);
+        float bonus = p.lam * (mx - mn);
+        for (uint i = 0u; i < 8u; i++) {
+            uint e = lane + i * 32u;
+            bool ok = e < ne;
+            if (!sigm && ok) sh_pr[pb + e] = exp(xv[i] - mx);
+            bool res = ok && (p.slot_of.v[lb + e] != NONE);
+            scv[i] = ok ? (xv[i] + (res ? bonus : 0.0)) : -3.0e38;
+        }
+
+        // Exact top-nu selection in registers + warp reductions; sel/selw staged in smem.
+        for (uint k = 0u; k < nu; k++) {
+            bool is_prot = k < prot;
+            float bv = -3.0e38;
+            uint bi = NONE;
+            for (uint i = 0u; i < 8u; i++) {
+                uint e = lane + i * 32u;
+                float v = is_prot ? xv[i] : scv[i];
+                if (v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            float bm = subgroupMax(bv);
+            uint bidx = subgroupMin(bv == bm ? bi : NONE);
+            if (lane == 0u) {
+                sh_sel[sb + k] = bidx;
+                sh_selw[sb + k] = sh_pr[pb + bidx];
+            }
+            if ((bidx & 31u) == lane) {
+                uint si = bidx >> 5u;
+                scv[si] = -3.0e38;
+                xv[si] = -3.0e38;
+            }
+        }
+        subgroupMemoryBarrierShared();
+
+        if (lane == 0u) {
+            float s = 0.0;
+            for (uint k = 0u; k < nu; k++) s += sh_selw[sb + k];
+            uint slots[MAX_K];
+            for (uint k = 0u; k < nu; k++) slots[k] = p.slot_of.v[lb + sh_sel[sb + k]];
+            uint late = 0u;
+            if (p_share > 0.0) {
+                float sum = 0.0;
+                for (uint q = nu; q > 0u; q--) {
+                    float w = sh_selw[sb + q - 1u] / s;
+                    if (slots[q - 1u] != NONE || w >= p_share || sum + w > p_cap) continue;
+                    sum += w;
+                    late |= 1u << (q - 1u);
+                }
+            }
+            uint nh = 0u;
+            uint nm = 0u;
+            uint now = 0u;
+            uint mask = 0u;
+            for (uint k = 0u; k < nu; k++) {
+                uint ex = sh_sel[sb + k];
+                float sw = sh_selw[sb + k];
+                float w = (unnorm ? sw : sw / s) * p.scale * (bias_mul ? p.bias.v[lb + ex] : 1.0);
+                uint wbits = floatBitsToUint(w);
+                sh_hdr[hb + 18u + k] = ex;
+                uint slot = slots[k];
+                if (slot != NONE) {
+                    uint lo = p.slot_addr.v[2u * slot];
+                    uint hi = p.slot_addr.v[2u * slot + 1u];
+                    uint tb = tb0 + 8u + nh * 8u;
+                    uint ulo = lo + p.off_up;
+                    uint uhi = hi + (ulo < lo ? 1u : 0u);
+                    uint dlo = lo + p.off_down;
+                    uint dhi = hi + (dlo < lo ? 1u : 0u);
+                    p.tab.v[tb]      = lo;
+                    p.tab.v[tb + 1u] = hi;
+                    p.tab.v[tb + 2u] = ulo;
+                    p.tab.v[tb + 3u] = uhi;
+                    p.tab.v[tb + 4u] = dlo;
+                    p.tab.v[tb + 5u] = dhi;
+                    p.tab.v[tb + 6u] = ex;
+                    p.tab.v[tb + 7u] = wbits;
+                    uint idx = tk * nu + nh;
+                    sh_ex[idx] = ex;
+                    sh_lo[idx] = lo;
+                    sh_hi[idx] = hi;
+                    sh_wt[idx] = wbits;
+                    atomicMin(sh_min_tid[ex], idx);
+                    nh++;
+                } else {
+                    sh_hdr[hb + 2u + nm] = ex;
+                    sh_hdr[hb + 10u + nm] = wbits;
+                    if (((late >> k) & 1u) != 0u) mask |= 1u << nm;
+                    else now++;
+                    nm++;
+                }
+            }
+            p.tab.v[tb0]      = nh;
+            p.tab.v[tb0 + 1u] = now;
+            sh_hdr[hb + 1u]   = nm;
+            sh_hdr[hb + 26u]  = nh;
+            sh_hdr[hb + 27u]  = mask;
+            sh_nh[tk] = nh;
+            sh_nm[tk] = nm;
+        }
+        subgroupMemoryBarrierShared();
+
+        // Coalesced warp write of zsm header [1..27] (never touches zb+0 seq slot).
+        if (aligned16) {
+            if (lane >= 1u && lane < 4u) {
+                p.zsm.v[zb + lane] = sh_hdr[hb + lane];
+            } else if (lane >= 4u && lane < 10u) {
+                uint q = lane - 4u;
+                uint o = hb + 4u + q * 4u;
+                Mail4 zsm4 = Mail4(uvec2(p.zsm));
+                zsm4.v[(zb >> 2u) + 1u + q] = uvec4(sh_hdr[o], sh_hdr[o + 1u], sh_hdr[o + 2u], sh_hdr[o + 3u]);
+            }
+        } else if (lane >= 1u && lane < 28u) {
+            p.zsm.v[zb + lane] = sh_hdr[hb + lane];
+        }
+    }
+    barrier();
+
+    // ---- Phase 2a: All 256 threads cooperatively copy m -> zsm (uvec4) + shared sg_w dot ----
+    bool any_miss = false;
+    for (uint t = 0u; t < n_tok; t++) {
+        if (sh_nm[t] != 0u) any_miss = true;
+    }
+    if (any_miss || do_sg) {
+        float sg_acc[MAX_TOK];
+        for (uint t = 0u; t < MAX_TOK; t++) sg_acc[t] = 0.0;
+        if (aligned16 && ((uvec2(p.sg_w).x & 15u) == 0u || !do_sg)) {
+            uint h4 = h >> 2u;
+            uint ms4 = mail_stride >> 2u;
+            U4R m4 = U4R(uvec2(p.m));
+            V4R w4 = V4R(uvec2(p.sg_w));
+            Mail4 zsm4 = Mail4(uvec2(p.zsm));
+            for (uint i = tid; i < h4; i += 256u) {
+                vec4 wv = do_sg ? w4.v[i] : vec4(0.0);
+                for (uint t = 0u; t < n_tok; t++) {
+                    bool miss = sh_nm[t] != 0u;
+                    if (miss || do_sg) {
+                        uvec4 mv = m4.v[t * h4 + i];
+                        if (miss) zsm4.v[t * ms4 + 8u + i] = mv;
+                        if (do_sg) sg_acc[t] += dot(wv, uintBitsToFloat(mv));
+                    }
+                }
+            }
+        } else {
+            for (uint i = tid; i < h; i += 256u) {
+                float wv = do_sg ? p.sg_w.v[i] : 0.0;
+                for (uint t = 0u; t < n_tok; t++) {
+                    bool miss = sh_nm[t] != 0u;
+                    if (miss || do_sg) {
+                        float mv = p.m.v[t * h + i];
+                        if (miss) p.zsm.v[t * mail_stride + 32u + i] = floatBitsToUint(mv);
+                        if (do_sg) sg_acc[t] += wv * mv;
+                    }
+                }
+            }
+        }
+        if (do_sg) {
+            for (uint t = 0u; t < n_tok; t++) {
+                float sw = subgroupAdd(sg_acc[t]);
+                if (lane == 0u) sh_sg[t * 8u + tk] = sw;
+            }
+        }
+        if (any_miss) memoryBarrierBuffer();
+    }
+    barrier();
+
+    // ---- Phase 2b: Warp 2 publishes tab[tb0+2] & zsm[zb]=seq while warps 0-1 dedup ----
+    if (tid >= MAX_SLOTS && tid < MAX_SLOTS + n_tok) {
+        uint t = tid - MAX_SLOTS;
+        float sgs = 30.0;
+        if (do_sg) {
+            sgs = 0.0;
+            for (uint w = 0u; w < 8u; w++) sgs += sh_sg[t * 8u + w];
+        }
+        p.tab.v[t * tab_stride + 2u] = floatBitsToUint(sgs);
+        memoryBarrierBuffer();
+        p.zsm.v[t * mail_stride] = p.seq;
+    }
+
+    bool live = false;
+    uint t_id = 0u;
+    uint k_id = 0u;
+    uint f = NONE;
+    uint my_ex = NONE;
+    if (tid < MAX_SLOTS) {
+        t_id = tid / nu;
+        k_id = tid - t_id * nu;
+        live = (t_id < n_tok) && (k_id < sh_nh[t_id]);
+        my_ex = live ? sh_ex[tid] : NONE;
+        f = live ? sh_min_tid[my_ex] : NONE;
+        uint fb = subgroupBallot(live && f == tid).x;
+        if (lane == 0u) {
+            if (tid < 32u) sh_b0 = fb;
+            else sh_b1 = fb;
+        }
+        if (live) {
+            if (tid < 32u) atomicOr(sh_mem_lo[f], 1u << tid);
+            else           atomicOr(sh_mem_hi[f], 1u << (tid - 32u));
+        }
+    }
+    barrier();
+
+    uint many = 0u;
+    uint mine = 0u;
+    uint w_pref = 0u;
+    if (tid < MAX_SLOTS) {
+        if (live) {
+            uint mlo = sh_mem_lo[f];
+            uint mhi = sh_mem_hi[f];
+            many = bitCount(mlo) + bitCount(mhi);
+            mine = (tid < 32u)
+                ? bitCount(mlo & ((1u << tid) - 1u))
+                : (bitCount(mlo) + bitCount(mhi & ((1u << (tid - 32u)) - 1u)));
+        }
+        uint my_many = (live && f == tid) ? many : 0u;
+        w_pref = subgroupExclusiveAdd(my_many);
+        uint w_sum = subgroupAdd(my_many);
+        if (lane == 0u) sh_wsum[tid >> 5u] = w_sum;
+    }
+    barrier();
+
+    if (tid < MAX_SLOTS) {
+        sh_at[tid] = w_pref + (tid >= 32u ? sh_wsum[0] : 0u);
+    }
+    barrier();
+
+    if (tid < MAX_SLOTS) {
+        uint b0 = sh_b0;
+        uint b1 = sh_b1;
+        uint total = bitCount(b0) + bitCount(b1);
+        if (tid == 0u && uvec2(p.ind) != uvec2(0u)) {
+            p.ind.v[0] = gx_gu;
+            p.ind.v[1] = total;
+            p.ind.v[2] = 1u;
+            p.ind.v[3] = gx_dn;
+            p.ind.v[4] = total;
+            p.ind.v[5] = 1u;
+        }
+        if (tid >= total) {
+            p.o.v[tid * 8u + 7u] = 0u;
+        }
+        if (live) {
+            uint at = sh_at[f];
+            p.o.v[640u + tid] = at + mine;
+            p.o.v[512u + at + mine] = t_id;
+            p.o.v[576u + at + mine] = sh_wt[tid];
+            if (f == tid) {
+                uint item = (f < 32u)
+                    ? bitCount(b0 & ((1u << f) - 1u))
+                    : (bitCount(b0) + bitCount(b1 & ((1u << (f - 32u)) - 1u)));
+                uint lo = sh_lo[tid];
+                uint hi = sh_hi[tid];
+                uint ulo = lo + p.off_up;
+                uint uhi = hi + (ulo < lo ? 1u : 0u);
+                uint dlo = lo + p.off_down;
+                uint dhi = hi + (dlo < lo ? 1u : 0u);
+                p.o.v[item * 8u]      = lo;
+                p.o.v[item * 8u + 1u] = hi;
+                p.o.v[item * 8u + 2u] = ulo;
+                p.o.v[item * 8u + 3u] = uhi;
+                p.o.v[item * 8u + 4u] = dlo;
+                p.o.v[item * 8u + 5u] = dhi;
+                p.o.v[item * 8u + 6u] = at;
+                p.o.v[item * 8u + 7u] = many | (my_ex << 16u);
+            }
+        } else {
+            p.o.v[640u + tid] = NONE;
+        }
+    }
+}

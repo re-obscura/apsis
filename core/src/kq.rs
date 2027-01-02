@@ -16,6 +16,13 @@ pub fn kq5_native() -> bool {
     *ON.get_or_init(|| std::env::var("LMX_KQ5_NATIVE").map(|v| v == "1").unwrap_or(false))
 }
 
+/// Native Q6_K storage for dense projections (LMX_Q6K_NATIVE=1), separate from
+/// the Q6_K output-head switch (`LMX_KQ_NATIVE`).
+pub fn q6k_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::config::env_bool("LMX_Q6K_NATIVE", false))
+}
+
 pub fn kind(ty: u32) -> Option<&'static str> {
     match ty {
         13 => Some("mv_q5k"),

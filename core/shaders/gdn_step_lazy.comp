@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Lossless lazy GDN verify step.
+// Reads initial state from `state_in` (state_a), writes ONLY the final state
+// (after token n_tok - 1) to `state_out` (state_b) — zero intermediate 60 MiB
+// checkpoint writes! Emits `o` bit-identically to gdn_step.comp and saves
+// `qkv` (mixed) + `ba` for t = 0..save_n-1 (typically n_tok - 1) into compact
+// buffers for exact replay via gdn_replay.comp on partial reject.
+//
+// Dispatch: (v_heads * d / 32, 1, 1)  [d == 128]
+// Push constant size: 104 bytes.
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32R state_in;   //   0 (8B): initial state_a [v_heads * d * d] (preserved intact)
+    F32 state_out;   //   8 (8B): final state_b   [v_heads * d * d]
+    F32R qkv;        //  16 (8B): mixed qkv [n_tok * qkv_stride]
+    F32R ba;         //  24 (8B): beta/alpha [n_tok * ba_stride]
+    F32R a_neg;      //  32 (8B): ssm_a [v_heads]
+    F32R dt;         //  40 (8B): ssm_dt.bias [v_heads]
+    F32 o;           //  48 (8B): output [n_tok * o_stride]
+    F32 save_qkv;    //  56 (8B): saved qkv for replay [save_n * qkv_stride] (skip if 0)
+    F32 save_ba;     //  64 (8B): saved ba  for replay [save_n * ba_stride]  (skip if 0)
+    uint d;          //  72 (4B): 128
+    uint k_heads;    //  76 (4B)
+    uint v_heads;    //  80 (4B)
+    uint n_tok;      //  84 (4B)
+    uint qkv_stride; //  88 (4B)
+    uint ba_stride;  //  92 (4B)
+    uint o_stride;   //  96 (4B)
+    uint save_n;     // 100 (4B): tokens to save (typically n_tok - 1; 0 disables save)
+} p;
+
+const uint R = 32u;
+
+shared float qs[128];
+shared float ks[128];
+shared float rkv[128];
+shared float ro[128];
+
+void main() {
+    uint wgid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+
+    // Stripe compact replay buffer saves across the first `save_n` workgroups.
+    if (wgid < p.save_n && uvec2(p.save_qkv) != uvec2(0u)) {
+        uint qb = wgid * p.qkv_stride;
+        for (uint i = lid; i < p.qkv_stride; i += 128u) {
+            p.save_qkv.v[qb + i] = p.qkv.v[qb + i];
+        }
+        uint bb = wgid * p.ba_stride;
+        for (uint i = lid; i < p.ba_stride; i += 128u) {
+            p.save_ba.v[bb + i] = p.ba.v[bb + i];
+        }
+    }
+
+    uint tiles = p.d / 32u;
+    uint n = wgid / tiles;
+    uint lc = lid & 31u;
+    uint rg = lid >> 5u;
+    uint j = (wgid % tiles) * 32u + lc;
+    uint d = p.d;
+    uint kh = n % p.k_heads;
+    uint qk = p.k_heads * d;
+    uint sbase = n * d * d;
+    uint r0 = rg * R;
+    float an = p.a_neg.v[n];
+    float dtb = p.dt.v[n];
+
+    float st[R];
+    for (uint i = 0u; i < R; i++) {
+        st[i] = p.state_in.v[sbase + (r0 + i) * d + j];
+    }
+
+    // Exact same FP32 arithmetic order as gdn_step.comp (bit-exact output).
+    for (uint t = 0u; t < p.n_tok; t++) {
+        uint qb = t * p.qkv_stride;
+        barrier();
+        qs[lid] = p.qkv.v[qb + kh * d + lid];
+        ks[lid] = p.qkv.v[qb + qk + kh * d + lid];
+        barrier();
+        uint bb = t * p.ba_stride;
+        float beta = 1.0 / (1.0 + exp(-p.ba.v[bb + n]));
+        float x = p.ba.v[bb + p.v_heads + n] + dtb;
+        float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        float decay = exp(an * sp);
+        float kv = 0.0;
+        for (uint i = 0u; i < R; i++) kv += st[i] * decay * ks[r0 + i];
+        rkv[lid] = kv;
+        barrier();
+        kv = rkv[lc] + rkv[32u + lc] + rkv[64u + lc] + rkv[96u + lc];
+        float vj = p.qkv.v[qb + 2u * qk + n * d + j];
+        float delta = beta * (vj - kv);
+        float o = 0.0;
+        for (uint i = 0u; i < R; i++) {
+            float s = st[i] * decay + ks[r0 + i] * delta;
+            st[i] = s;
+            o += s * qs[r0 + i];
+        }
+        ro[lid] = o;
+        barrier();
+        if (rg == 0u) {
+            p.o.v[t * p.o_stride + n * d + j] = ro[lc] + ro[32u + lc] + ro[64u + lc] + ro[96u + lc];
+        }
+    }
+
+    for (uint i = 0u; i < R; i++) {
+        p.state_out.v[sbase + (r0 + i) * d + j] = st[i];
+    }
+}

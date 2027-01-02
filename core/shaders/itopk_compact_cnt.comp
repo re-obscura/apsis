@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Parallel top-k candidate compaction pass 1: count (u >> 20) >= prefix12 per partition.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32V { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    F32 sc;
+    U32V sc4;
+    U32 state;
+    U32 cnt;
+    uint pos0;
+    uint nsel;
+    uint stride;
+    uint pcount;
+} p;
+
+shared uint ssum[256];
+
+void main() {
+    uint pid = gl_WorkGroupID.x;
+    uint tk = gl_WorkGroupID.y;
+    uint cb = (p.pos0 + tk) >> 2;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = tk * p.stride;
+    uint p12 = p.state.v[tk * 8u + 0u] >> 20u;
+
+    uint first_w = (base + 3u) & ~3u;
+    uint pad = min(first_w - base, cb);
+    uint last_w = (base + cb) & ~3u;
+    uint n4 = last_w > first_w ? (last_w - first_w) >> 2u : 0u;
+    uint tail_b = n4 > 0u ? last_w - base : pad;
+
+    uint q_per = (n4 + p.pcount - 1u) / p.pcount;
+    uint q_lo = min(pid * q_per, n4);
+    uint q_hi = min(q_lo + q_per, n4);
+
+    uint local = 0u;
+    if (pid == 0u) {
+        for (uint b = lid; b < pad; b += 256u) {
+            uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+            if ((u >> 20u) >= p12) local++;
+        }
+    }
+    uint wbase4 = first_w >> 2u;
+    for (uint q = q_lo + lid; q < q_hi; q += 256u) {
+        uvec4 bits = p.sc4.v[wbase4 + q];
+        uvec4 u4 = floatBitsToUint(max(uintBitsToFloat(bits), vec4(0.0)));
+        if ((u4.x >> 20u) >= p12) local++;
+        if ((u4.y >> 20u) >= p12) local++;
+        if ((u4.z >> 20u) >= p12) local++;
+        if ((u4.w >> 20u) >= p12) local++;
+    }
+    if (pid == p.pcount - 1u) {
+        for (uint b = tail_b + lid; b < cb; b += 256u) {
+            uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+            if ((u >> 20u) >= p12) local++;
+        }
+    }
+
+    ssum[lid] = local;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) ssum[lid] += ssum[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        p.cnt.v[tk * p.pcount + pid] = ssum[0];
+    }
+}

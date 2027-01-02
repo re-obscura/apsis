@@ -129,10 +129,36 @@ fn main() {
 
     for base in ["moen_gu_dp4a", "moen_down_dp4a"] {
         let src = shaders.join(format!("{base}.comp"));
-        push_job(base.to_string(), src.clone(), Vec::new(), Some(&mut moe_dp4a));
-        push_job(format!("{base}_m3"), src.clone(), vec!["MAXPC=3u".to_string(), "MAXPC_PP=3".to_string()], Some(&mut moe_dp4a));
-        push_job(format!("{base}_m4"), src.clone(), vec!["MAXPC=4u".to_string()], Some(&mut moe_dp4a));
-        push_job(format!("{base}_m5"), src, vec!["MAXPC=5u".to_string(), "MAXPC_PP=5".to_string()], Some(&mut moe_dp4a));
+        let rws: &[u32] = if base == "moen_gu_dp4a" { &[8, 32, 64] } else { &[16, 64, 128] };
+        let def_rw = rws[0];
+        let kinds: &[u32] = if base == "moen_gu_dp4a" { &[4, 5, 6, 7, 17] } else { &[4, 5, 6, 7] };
+        for &rw in rws {
+            let rsuf = if rw == def_rw { String::new() } else { format!("_r{rw}") };
+            let rdef = if rw == def_rw { None } else { Some(format!("ROWS_PER_WG={rw}u")) };
+            let push_m = |push_job: &mut dyn FnMut(String, PathBuf, Vec<String>, Option<&mut String>), moe_dp4a: &mut String, prefix: String, extra: Vec<String>| {
+                push_job(prefix.clone(), src.clone(), extra.clone(), Some(moe_dp4a));
+                let mut m3 = extra.clone();
+                m3.extend(["MAXPC=3u".to_string(), "MAXPC_PP=3".to_string()]);
+                push_job(format!("{prefix}_m3"), src.clone(), m3, Some(moe_dp4a));
+                let mut m4 = extra.clone();
+                m4.push("MAXPC=4u".to_string());
+                push_job(format!("{prefix}_m4"), src.clone(), m4, Some(moe_dp4a));
+                let mut m5 = extra;
+                m5.extend(["MAXPC=5u".to_string(), "MAXPC_PP=5".to_string()]);
+                push_job(format!("{prefix}_m5"), src.clone(), m5, Some(moe_dp4a));
+            };
+            let base_name = format!("{base}{rsuf}");
+            let base_defs: Vec<String> = rdef.iter().cloned().collect();
+            push_m(&mut push_job, &mut moe_dp4a, base_name, base_defs);
+            for &k in kinds {
+                let kbase = format!("{base}_k{k}{rsuf}");
+                let mut kdefs = vec![format!("DP4A_KIND={k}")];
+                if let Some(ref rd) = rdef {
+                    kdefs.push(rd.clone());
+                }
+                push_m(&mut push_job, &mut moe_dp4a, kbase, kdefs);
+            }
+        }
     }
 
     for (base, kinds) in [("moen_gu", &SPEC_GU[..]), ("moe_gu", &SPEC_GU[..]), ("moen_down", &SPEC_DOWN[..]), ("moe_down", &SPEC_DOWN[..])] {

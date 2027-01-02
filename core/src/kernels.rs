@@ -1355,4 +1355,42 @@ mod tests {
             eprintln!("{ty:>4}  {:8.1} {:6.1} {:6.1} {:6.1} | {:8.1} {:7.1}", gate[0], gate[1], gate[2], gate[3], down1, down5);
         }
     }
+
+    /// Compare `dot_iq3s_u2_n` vs `dot_iq3s_base_n` for bit-exactness and speed across N=1..=5.
+    #[test]
+    fn iq3s_u2_matches_base_and_bench() {
+        if !has_avx2() {
+            return;
+        }
+        let xs: Vec<Vec<f32>> = (0..5).map(|t| floats(2048, 900 + t)).collect();
+        let qs: Vec<Q8K> = xs.iter().map(|x| quantize_k(x)).collect();
+        for nsb in [2usize, 8usize] {
+            let row = rows(21, nsb, 41 + nsb as u32);
+            let r1b = unsafe { dot_iq3s_base_n::<1>(&row, [&qs[0]]) };
+            let r1u = unsafe { dot_iq3s_u2_n::<1>(&row, [&qs[0]]) };
+            let r2b = unsafe { dot_iq3s_base_n::<2>(&row, [&qs[0], &qs[1]]) };
+            let r2u = unsafe { dot_iq3s_u2_n::<2>(&row, [&qs[0], &qs[1]]) };
+            let r3b = unsafe { dot_iq3s_base_n::<3>(&row, [&qs[0], &qs[1], &qs[2]]) };
+            let r3u = unsafe { dot_iq3s_u2_n::<3>(&row, [&qs[0], &qs[1], &qs[2]]) };
+            let r4b = unsafe { dot_iq3s_base_n::<4>(&row, [&qs[0], &qs[1], &qs[2], &qs[3]]) };
+            let r4u = unsafe { dot_iq3s_u2_n::<4>(&row, [&qs[0], &qs[1], &qs[2], &qs[3]]) };
+            let r5b = unsafe { dot_iq3s_base_n::<5>(&row, [&qs[0], &qs[1], &qs[2], &qs[3], &qs[4]]) };
+            let r5u = unsafe { dot_iq3s_u2_n::<5>(&row, [&qs[0], &qs[1], &qs[2], &qs[3], &qs[4]]) };
+            for (i, (a, b)) in r1b.iter().zip(&r1u).enumerate() { assert_eq!(a.to_bits(), b.to_bits(), "nsb={nsb} N=1 idx={i}"); }
+            for (i, (a, b)) in r2b.iter().zip(&r2u).enumerate() { assert_eq!(a.to_bits(), b.to_bits(), "nsb={nsb} N=2 idx={i}"); }
+            for (i, (a, b)) in r3b.iter().zip(&r3u).enumerate() { assert_eq!(a.to_bits(), b.to_bits(), "nsb={nsb} N=3 idx={i}"); }
+            for (i, (a, b)) in r4b.iter().zip(&r4u).enumerate() { assert_eq!(a.to_bits(), b.to_bits(), "nsb={nsb} N=4 idx={i}"); }
+            for (i, (a, b)) in r5b.iter().zip(&r5u).enumerate() { assert_eq!(a.to_bits(), b.to_bits(), "nsb={nsb} N=5 idx={i}"); }
+            let reps = if nsb == 2 { 20000 } else { 5000 };
+            let b1 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_base_n::<1>(&row, [&qs[0]]) }));
+            let u1 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_u2_n::<1>(&row, [&qs[0]]) }));
+            let b2 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_base_n::<2>(&row, [&qs[0], &qs[1]]) }));
+            let u2 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_u2_n::<2>(&row, [&qs[0], &qs[1]]) }));
+            let b3 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_base_n::<3>(&row, [&qs[0], &qs[1], &qs[2]]) }));
+            let u3 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_u2_n::<3>(&row, [&qs[0], &qs[1], &qs[2]]) }));
+            let b4 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_base_n::<4>(&row, [&qs[0], &qs[1], &qs[2], &qs[3]]) }));
+            let u4 = bench_ns(reps, || std::hint::black_box(unsafe { dot_iq3s_u2_n::<4>(&row, [&qs[0], &qs[1], &qs[2], &qs[3]]) }));
+            eprintln!("iq3s nsb={nsb}: N1 {b1:.1}/{u1:.1} N2 {b2:.1}/{u2:.1} N3 {b3:.1}/{u3:.1} N4 {b4:.1}/{u4:.1} (base/u2 ns)");
+        }
+    }
 }

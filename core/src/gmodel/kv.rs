@@ -34,20 +34,29 @@ impl GpuModel {
                 let tasks = self.kvc_tasks.expect("kvc tasks");
                 let cnt = self.kvc_cnt.expect("kvc cnt");
                 let slots = sub * (NSEL + 1);
-                self.g.fill_zero(cnt.b, 3 * 4);
-                self.g.barrier();
                 self.kvc_pin = self.kvc_pin.wrapping_add(1).max(1);
                 let pin = self.kvc_pin;
                 // Unique, chronologically ordered timestamp for this layer/sub-chunk
                 // within the forward batch, shared by all three lookup phases.
                 let step = kvc_step_for(self.kvc_step, lid, (t0 / ZT) as u32);
-                for phase in 0..3u32 {
+                if n <= ZT && crate::config::kvc_fast() {
                     let ip = Push::new()
                         .addr(sel_a).addr(meta.a).addr(blkver.a).addr(tasks.a).addr(cnt.a).addr(remap.a)
                         .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(self.idx_nblk as u32).u32(lid)
-                        .u32(self.kvc_p as u32).u32(KV_DEDUP_SLOTS as u32).u32(pin).u32(step).u32(phase);
-                    self.g.dispatch("kvc_lookup", &ip, groups(slots, 256));
+                        .u32(self.kvc_p as u32).u32(KV_DEDUP_SLOTS as u32).u32(pin).u32(step).u32(0);
+                    self.g.dispatch("kvc_lookup_fast", &ip, 1);
                     self.g.barrier();
+                } else {
+                    self.g.fill_zero(cnt.b, 3 * 4);
+                    self.g.barrier();
+                    for phase in 0..3u32 {
+                        let ip = Push::new()
+                            .addr(sel_a).addr(meta.a).addr(blkver.a).addr(tasks.a).addr(cnt.a).addr(remap.a)
+                            .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(self.idx_nblk as u32).u32(lid)
+                            .u32(self.kvc_p as u32).u32(KV_DEDUP_SLOTS as u32).u32(pin).u32(step).u32(phase);
+                        self.g.dispatch("kvc_lookup", &ip, groups(slots, 256));
+                        self.g.barrier();
+                    }
                 }
                 let cp = Push::new()
                     .addr(kc).addr(vc).addr(kg.a).addr(vg.a).addr(tasks.a).addr(cnt.a)
@@ -55,6 +64,8 @@ impl GpuModel {
                 let (kvc_old, kvc_wgs, kvc_tpg) = kvc_copy_cfg();
                 if kvc_old {
                     self.g.dispatch("kvc_copy", &cp, (KV_DEDUP_SLOTS as u32).min(512));
+                } else if n <= ZT && crate::config::kvc_copy_fast() {
+                    self.g.dispatch("kvc_copy_fast", &cp, kvc_wgs);
                 } else {
                     let pipe = if kvc_tpg == 32 { "kvc_copy_t32" } else { "kvc_copy_t64" };
                     self.g.dispatch(pipe, &cp, kvc_wgs);
@@ -123,7 +134,23 @@ impl GpuModel {
                 let p = Push::new().addr(gq).addr(part.a).addr(kg_a).addr(vg_a).addr(remap_a)
                     .u32((pos0 + t0) as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
                     .f32(scale).u32(self.kv_q8 as u32).u32(ATTN_SPLIT as u32).u32(ns as u32).u32(dm.nh as u32);
-                self.g.dispatch2("attn_batch_part", &p, (dm.nkv * ns) as u32, sub as u32);
+                let pipe = if n <= ZT && self.kv_q8 && self.g.attn_dp4a && crate::config::attn_dp4a() && dm.hd % 32 == 0 {
+                    "attn_batch_dp4a"
+                } else {
+                    "attn_batch_part"
+                };
+                self.g.dispatch2(pipe, &p, (dm.nkv * ns) as u32, sub as u32);
+                self.g.barrier();
+                let toff = dm.nh * dm.hd * 4;
+                let poff = dm.nh * ns * (dm.hd + 2) * 4;
+                let q = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32).u32((poff / 4) as u32).u32((toff / 4) as u32);
+                self.g.dispatch2("attn_comb", &q, dm.nh as u32, sub as u32);
+            } else if !sparse_sub && n <= ZT && win == 0 && crate::config::attn_batch() && self.kv_q8 && dm.hd <= 256 && group <= 8 && (pos0 + t0 + sub) <= (NSEL * 4 + 4) {
+                let ns = (pos0 + t0 + sub).div_ceil(ATTN_SPLIT);
+                let p = Push::new().addr(gq).addr(part.a).addr(kg_a).addr(vg_a)
+                    .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(nkmax)
+                    .f32(scale).u32(self.kv_q8 as u32).u32(ATTN_SPLIT as u32).u32(ns as u32).u32(dm.nh as u32);
+                self.g.dispatch2("attn_dense_part", &p, (dm.nkv * ns) as u32, sub as u32);
                 self.g.barrier();
                 let toff = dm.nh * dm.hd * 4;
                 let poff = dm.nh * ns * (dm.hd + 2) * 4;

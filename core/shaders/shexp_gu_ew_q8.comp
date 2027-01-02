@@ -1,0 +1,149 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Decode-only fused ffn_gate_shexp (mv_q8) + ffn_up_shexp (mv_q8) + ew_q8 (op=3: silu(g)*u).
+// Reads quantized m (x) once instead of twice, computes both gate and up rows,
+// writes FP32 `y = silu(gate) * up` AND directly quantizes each 32-element output
+// sub-block into Q8_0 (q, d, s) for ffn_down_shexp.
+// Deletes 1 GEMV + 1 ew_q8 + 2 barriers per MoE layer (40 layers = 80 dispatches + 80 barriers).
+//
+// Geometry: 1 WG (512 threads = 16 warps) owns 1 output Q8_0 sub-block of 32 rows.
+// Each warp processes 2 rows (r = 0, 1) sequentially to stay well under the Turing
+// register limit with zero spills while keeping quantized activations hot in L1.
+//
+// Dispatch: (rows / 32, 1, 1)
+// Push constant size: 92 bytes (<= 128B).
+
+layout(local_size_x = 512) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 wg;      //  0 (8B): ffn_gate_shexp weights (mv_q8 qs, [rows, cols])
+    F32R wgs;    //  8 (8B): ffn_gate_shexp scales  (mv_q8 sc, [rows, cols/32])
+    U32 wu;      // 16 (8B): ffn_up_shexp weights   (mv_q8 qs, [rows, cols])
+    F32R wus;    // 24 (8B): ffn_up_shexp scales    (mv_q8 sc, [rows, cols/32])
+    U32 xq;      // 32 (8B): quantized m int8 (from mvi_cache)
+    F32R xd;     // 40 (8B): quantized m scales (from mvi_cache)
+    F32 y;       // 48 (8B): output hmid FP32 [n_tok * rows]
+    U32 q;       // 56 (8B): output Q8_0 q [n_tok * (rows/32) * 8 u32s]
+    F32 d;       // 64 (8B): output Q8_0 d [n_tok * (rows/32)]
+    F32 s;       // 72 (8B): output Q8_0 s [n_tok * (rows/32)]
+    uint cols;   // 80 (4B): hidden size h (e.g. 2048; multiple of 32)
+    uint rows;   // 84 (4B): shared FFN size ff (e.g. 512; multiple of 32)
+    uint n_tok;  // 88 (4B): tokens (1..8)
+} p;
+
+const uint NT = 8u;
+
+shared float sh_y[NT * 32u];
+
+uint pack4(vec4 a, float inv) {
+    ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
+    return (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u) | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+    uint warp = tid >> 5u; // 0..15
+    uint lane = tid & 31u; // 0..31
+    uint nb_in = p.cols >> 5u;
+    uint nb_out = p.rows >> 5u;
+    uint nt = min(p.n_tok, NT);
+    uint xrow4 = p.cols >> 4u;
+
+    U4R wg4 = U4R(uvec2(p.wg));
+    U4R wu4 = U4R(uvec2(p.wu));
+    U4R xq4 = U4R(uvec2(p.xq));
+
+    for (uint rr = 0u; rr < 2u; rr++) {
+        uint row_in_sb = warp + (rr << 4u); // 0..31
+        uint row = (b << 5u) + row_in_sb;
+        uint wrow4 = (row * p.cols) >> 4u;
+        uint srow = row * nb_in;
+
+        float g_acc[NT];
+        float u_acc[NT];
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            g_acc[t] = 0.0;
+            u_acc[t] = 0.0;
+        }
+
+        for (uint ci = lane; ci < nb_in; ci += 32u) {
+            uint wi = wrow4 + (ci << 1u);
+            uvec4 ga = wg4.v[wi];
+            uvec4 gb = wg4.v[wi + 1u];
+            float gs = p.wgs.v[srow + ci];
+            uvec4 ua = wu4.v[wi];
+            uvec4 ub = wu4.v[wi + 1u];
+            float us = p.wus.v[srow + ci];
+            for (uint t = 0u; t < nt; t++) {
+                uint qb = t * xrow4 + (ci << 1u);
+                uvec4 xa = xq4.v[qb];
+                uvec4 xb = xq4.v[qb + 1u];
+                float xd = p.xd.v[t * nb_in + ci];
+                int dg = dotPacked4x8EXT(int(ga.x), int(xa.x)) + dotPacked4x8EXT(int(ga.y), int(xa.y))
+                       + dotPacked4x8EXT(int(ga.z), int(xa.z)) + dotPacked4x8EXT(int(ga.w), int(xa.w))
+                       + dotPacked4x8EXT(int(gb.x), int(xb.x)) + dotPacked4x8EXT(int(gb.y), int(xb.y))
+                       + dotPacked4x8EXT(int(gb.z), int(xb.z)) + dotPacked4x8EXT(int(gb.w), int(xb.w));
+                int du = dotPacked4x8EXT(int(ua.x), int(xa.x)) + dotPacked4x8EXT(int(ua.y), int(xa.y))
+                       + dotPacked4x8EXT(int(ua.z), int(xa.z)) + dotPacked4x8EXT(int(ua.w), int(xa.w))
+                       + dotPacked4x8EXT(int(ub.x), int(xb.x)) + dotPacked4x8EXT(int(ub.y), int(xb.y))
+                       + dotPacked4x8EXT(int(ub.z), int(xb.z)) + dotPacked4x8EXT(int(ub.w), int(xb.w));
+                g_acc[t] += float(dg) * gs * xd;
+                u_acc[t] += float(du) * us * xd;
+            }
+        }
+
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            g_acc[t] = subgroupAdd(g_acc[t]);
+            u_acc[t] = subgroupAdd(u_acc[t]);
+        }
+
+        if (lane == 0u) {
+            [[unroll]] for (uint t = 0u; t < NT; t++) {
+                if (t < nt) {
+                    float gv = g_acc[t];
+                    float yv = gv * (1.0 / (1.0 + exp(-gv))) * u_acc[t];
+                    p.y.v[t * p.rows + row] = yv;
+                    sh_y[t * 32u + row_in_sb] = yv;
+                }
+            }
+        }
+    }
+    barrier();
+
+    // 8 threads per token quantize the 32-element output sub-block into Q8_0 (q, d, s).
+    if (tid < nt * 8u) {
+        uint t = tid >> 3u;
+        uint l = tid & 7u;
+        uint o = t * 32u + (l << 2u);
+        vec4 v = vec4(sh_y[o], sh_y[o + 1u], sh_y[o + 2u], sh_y[o + 3u]);
+        float am = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        float sm = (v.x + v.y) + (v.z + v.w);
+        am = max(am, subgroupShuffleXor(am, 4u));
+        am = max(am, subgroupShuffleXor(am, 2u));
+        am = max(am, subgroupShuffleXor(am, 1u));
+        sm += subgroupShuffleXor(sm, 4u);
+        sm += subgroupShuffleXor(sm, 2u);
+        sm += subgroupShuffleXor(sm, 1u);
+        float dd = am / 127.0;
+        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+        uint si = t * nb_out + b;
+        p.q.v[si * 8u + l] = pack4(v, inv);
+        if (l == 0u) {
+            p.d.v[si] = dd;
+            p.s.v[si] = sm;
+        }
+    }
+}

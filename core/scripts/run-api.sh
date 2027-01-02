@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Headless OpenAI-compatible API for OpenCode (Apsis Core).
 #
-#   ./scripts/run-api.sh                      # legacy 512K safe defaults
-#   ./scripts/run-api.sh --profile 256k-zs    # fastest 256K profile (55.2 tok/s @ 252K on RTX 2060)
+#   ./scripts/run-api.sh                      # fastest default (256k-turbo: 104.8 tok/s p12k / 103.1 tok/s p36k on RTX 2060)
+#   ./scripts/run-api.sh --profile 256k-turbo # fastest 256K Turbo profile
+#   ./scripts/run-api.sh --profile 256k-zs    # 256K MTP zero-sync profile (76.6 tok/s p12k / 83.5 tok/s p36k on RTX 2060)
 #   ./scripts/run-api.sh --profile 256k       # synchronous 256K profile
 #   ./scripts/run-api.sh --profile 512k       # safe 512K synchronous profile
 #
@@ -47,37 +48,43 @@ if [ -z "${LMX_MODELS:-}" ]; then
     export LMX_MODELS="$HOME/.local/share/apsis/models"
   fi
 fi
-# If --profile / PROFILE is provided, let apsis-core apply preset defaults
-# instead of overriding them with legacy 512K script defaults.
+# If --profile / PROFILE is provided, let apsis-core apply preset defaults.
+# Otherwise default to --profile 256k-turbo when CTX is unset or <= 262144,
+# and keep legacy 512K sync env defaults when CTX > 262144.
 HAS_PROFILE=0
 if [ -n "${APSIS_PROFILE:-}" ] || [ -n "${PROFILE:-}" ]; then HAS_PROFILE=1; fi
 for _a in "$@"; do
-  if [ "$_a" = "--profile" ]; then HAS_PROFILE=1; fi
+  if [ "$_a" = "--profile" ] || [[ "$_a" == --profile=* ]]; then HAS_PROFILE=1; fi
 done
+PROFILE_ARGS=()
 if [ "$HAS_PROFILE" = "0" ]; then
-  export LMX_KV_HOST="${LMX_KV_HOST:-1}"
-  export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
-  export LMX_STREAM="${LMX_STREAM:-0}"
-  export LMX_IDX_CTX="${LMX_IDX_CTX:-524288}"
-  export LMX_DFCK="${LMX_DFCK:-4}"
-  export LMX_ATTN_BATCH="${LMX_ATTN_BATCH:-1}"
-  export LMX_KBLK_Q8="${LMX_KBLK_Q8:-1}"
-  export LMX_NOZS="${LMX_NOZS:-1}"
-  export LMX_MOE_M4="${LMX_MOE_M4:-1}"
-  export LMX_MOE_CB8="${LMX_MOE_CB8:-1}"
-  export LMX_MOE_CBK="${LMX_MOE_CBK:-1}"
-  export LMX_DNB="${LMX_DNB:-auto}"
-  export LMX_KQ_NATIVE="${LMX_KQ_NATIVE:-1}"
-  export LMX_KQ5_NATIVE="${LMX_KQ5_NATIVE:-1}"
-  export LMX_KVC_BLOCKS="${LMX_KVC_BLOCKS:-32768}"
+  if [ -z "${CTX:-}" ] || { [[ "$CTX" =~ ^[0-9]+$ ]] && [ "$CTX" -le 262144 ]; }; then
+    PROFILE_ARGS=(--profile 256k-turbo)
+  else
+    export LMX_KV_HOST="${LMX_KV_HOST:-1}"
+    export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
+    export LMX_STREAM="${LMX_STREAM:-0}"
+    export LMX_IDX_CTX="${LMX_IDX_CTX:-524288}"
+    export LMX_DFCK="${LMX_DFCK:-4}"
+    export LMX_ATTN_BATCH="${LMX_ATTN_BATCH:-1}"
+    export LMX_KBLK_Q8="${LMX_KBLK_Q8:-1}"
+    export LMX_NOZS="${LMX_NOZS:-1}"
+    export LMX_MOE_M4="${LMX_MOE_M4:-1}"
+    export LMX_MOE_CB8="${LMX_MOE_CB8:-1}"
+    export LMX_MOE_CBK="${LMX_MOE_CBK:-1}"
+    export LMX_DNB="${LMX_DNB:-auto}"
+    export LMX_KQ_NATIVE="${LMX_KQ_NATIVE:-1}"
+    export LMX_KQ5_NATIVE="${LMX_KQ5_NATIVE:-1}"
+    export LMX_KVC_BLOCKS="${LMX_KVC_BLOCKS:-32768}"
+  fi
 fi
 PORT="${PORT:-8789}"
-# Only pass --context explicitly when CTX is set (or no profile is used):
+# Only pass --context explicitly when CTX is set (or no profile is selected):
 # otherwise let --profile pick its own default context (256k* -> 262144).
 CONTEXT_ARGS=()
 if [ -n "${CTX:-}" ]; then
   CONTEXT_ARGS=(--context "$CTX")
-elif [ "$HAS_PROFILE" = "0" ]; then
+elif [ "$HAS_PROFILE" = "0" ] && [ "${#PROFILE_ARGS[@]}" -eq 0 ]; then
   CONTEXT_ARGS=(--context 524288)
 fi
 MODEL="${MODEL:-qwen4-35b-a3b}"
@@ -86,4 +93,4 @@ if [ -z "${LMX_DRAFTER:-}" ] && [ -z "${LMX_NOTURBO:-}" ]; then
     if [ -f "$LMX_MODELS/$MODEL/$d/model.safetensors" ]; then export LMX_DRAFTER="$d"; break; fi
   done
 fi
-exec "$HERE/target/release/apsis-core" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-gsq-iq3_s}" ${CONTEXT_ARGS[@]+"${CONTEXT_ARGS[@]}"} --idle-mins 0 "$@"
+exec "$HERE/target/release/apsis-core" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-gsq-iq3_s}" ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} ${CONTEXT_ARGS[@]+"${CONTEXT_ARGS[@]}"} --idle-mins 0 "$@"

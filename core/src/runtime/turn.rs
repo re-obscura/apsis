@@ -320,6 +320,7 @@ pub(super) fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenPara
         draw_but(lg, &bans, params.temp, params.top_k, params.top_p, rng)
     };
     let has_df = has_df && (!params.no_tools || turbo_notools());
+    let mtp_ng = has_mtp && crate::config::mtp_ngram();
     let think_limit = params.think_limit;
     let think_cut = if out.harmony.is_none() && think_limit > 0 { out.think_end } else { None };
     let mut heard: Vec<bool> = Vec::new();
@@ -345,7 +346,7 @@ pub(super) fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenPara
         }
         next = end;
     }
-    let mut written: Vec<u32> = if params.copy_ahead && has_df { ids.to_vec() } else { Vec::new() };
+    let mut written: Vec<u32> = if params.copy_ahead && (has_df || mtp_ng) { ids.to_vec() } else { Vec::new() };
     let (mut spec_n, mut spec_tok, mut copy_n, mut copy_tok) = (0u32, 0u32, 0u32, 0u32);
     let mut ng_stats = (0u64, 0u64, 0usize);
     if let (false, Some(tc)) = (written.is_empty(), out.call.as_ref().and(out.tc.0)) {
@@ -406,7 +407,7 @@ pub(super) fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenPara
                 continue;
             }
         }
-        if has_mtp && written.is_empty() && (params.temp <= 0.0 || cd.cool == 0 || cd.probe) {
+        if has_mtp && (written.is_empty() || mtp_ng) && (params.temp <= 0.0 || cd.cool == 0 || cd.probe) {
             let st = gpu_guard.as_mut().unwrap();
             if !st.mtp_broken {
                 let k = left.min(st.model.ck_cap);
@@ -429,6 +430,9 @@ pub(super) fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenPara
                                 break 'gen;
                             }
                             out.push(a);
+                            if !written.is_empty() {
+                                written.push(a);
+                            }
                         }
                         next = Some(nt);
                         continue;

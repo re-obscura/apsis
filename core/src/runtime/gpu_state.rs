@@ -226,6 +226,67 @@ pub struct GpuState {
 pub(super) const TRAIL: usize = 32;
 pub(super) const STOPPED: &str = "stopped";
 
+/// Read-only suffix extension against the confirmed token history `hist`
+/// followed by `anchor` and speculative `draft` tokens. Does not mutate
+/// `NgramPool`. Returns up to `need` tokens only when an exact match of length
+/// at least `min_match` is found immediately before the virtual tail.
+pub(super) fn extend_from_history(hist: &[u32], anchor: u32, draft: &[u32], need: usize, min_match: usize, bans: &[u32]) -> Vec<u32> {
+    const WIN: usize = 16_384;
+    if need == 0 || min_match < 2 {
+        return Vec::new();
+    }
+    let suffix_len = 1 + draft.len();
+    let vlen = hist.len() + suffix_len;
+    if vlen < min_match || hist.len() < min_match {
+        return Vec::new();
+    }
+    let vtok = |i: usize| -> u32 {
+        if i < hist.len() {
+            hist[i]
+        } else if i == hist.len() {
+            anchor
+        } else {
+            draft[i - hist.len() - 1]
+        }
+    };
+    let key_end = vlen;
+    let key_start = key_end - min_match;
+    let last_tok = vtok(key_end - 1);
+    let first_tok = vtok(key_start);
+    let lo = hist.len().saturating_sub(WIN).max(min_match);
+    let mut hit: Option<usize> = None;
+    for pos in (lo..hist.len()).rev() {
+        if hist[pos - 1] != last_tok || hist[pos - min_match] != first_tok {
+            continue;
+        }
+        let mut ok = true;
+        for j in 1..min_match - 1 {
+            if hist[pos - min_match + j] != vtok(key_start + j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            hit = Some(pos);
+            break;
+        }
+    }
+    let Some(pos) = hit else { return Vec::new() };
+    let mut out = Vec::with_capacity(need);
+    for i in 0..need {
+        let idx = pos + i;
+        if idx >= hist.len() {
+            break;
+        }
+        let tok = hist[idx];
+        if bans.contains(&tok) {
+            break;
+        }
+        out.push(tok);
+    }
+    out
+}
+
 impl GpuState {
     pub(super) fn tread(&mut self) {
         let Some((s, c)) = &self.live else { return };
@@ -401,6 +462,51 @@ impl GpuState {
     pub(super) fn spec_once(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64, bans: &[u32], gate: f32) -> Result<Option<(Vec<u32>, u32)>, String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
         let greedy = params.temp <= 0.0;
+        let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
+        let k_max = k;
+        let mut pre_ng: Vec<u32> = Vec::new();
+        let mut ng_bypass = false;
+        let mut anchor_observed = false;
+        if pool_on && bans.is_empty() && k_max >= 2 {
+            // When a gate is active, probe read-only first so a gate refusal
+            // leaves `self.pool` untouched (no double-observe on fallback).
+            let try_pool = if gate <= 0.0 {
+                true
+            } else {
+                self.pool.stats().off_left == 0
+                    && extend_from_history(c, anchor, &[], k_max, self.pool.n_match(), bans).len() >= 2
+            };
+            if try_pool {
+                self.pool.observe(anchor);
+                anchor_observed = true;
+                pre_ng = self.pool.draft(anchor, k_max);
+                if pre_ng.len() >= 2 && self.pool.match_len(0) as usize >= self.pool.n_match() {
+                    ng_bypass = true;
+                }
+            }
+        }
+        let dr_sel = self.model.drafter.as_ref().ok_or("no drafter")?.sel;
+        let use_gpu_argmax = !ng_bypass && greedy && bans.is_empty() && gate <= 0.0 && !pool_on && (!dr_sel || crate::config::draft_argmax());
+        let (mut ng_tok, mut ng_w, mut applied) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut d, mut qs, sure, spent) = if ng_bypass {
+            // Pre-Turbo exact-match bypass: skip Turbo GPU draft completely (0.00 ms).
+            // Target forward_verify still runs draft_ctx(pos0, n), keeping ring KV synced.
+            let dd = std::mem::take(&mut pre_ng);
+            let m = dd.len();
+            let qq = if greedy { Vec::new() } else { dd.iter().map(|&tok| vec![(tok, 1.0)]).collect() };
+            ng_tok.resize(m, None);
+            ng_w.resize(m, 0.0);
+            applied.extend(0..m);
+            (dd, qq, Vec::new(), 0.0)
+        } else if use_gpu_argmax {
+            let td = Instant::now();
+            let dd = self.model.draft_argmax(anchor, s.pos)?;
+            let spent = td.elapsed().as_secs_f64();
+            if dd.is_empty() {
+                return Ok(None);
+            }
+            (dd, Vec::new(), Vec::new(), spent)
+        } else {
         let td = Instant::now();
         let (mut cands, hp) = self.model.draft_cands(anchor, s.pos)?;
         let spent = td.elapsed().as_secs_f64();
@@ -450,20 +556,17 @@ impl GpuState {
         } else {
             None
         };
-        let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
-        let k_lim = k.min(cands.len());
-        let g: Vec<u32> = if pool_on {
+        let k_lim = k_max.min(cands.len());
+        if pool_on && !anchor_observed {
             self.pool.observe(anchor);
-            self.pool.draft(anchor, k_lim)
-        } else {
-            Vec::new()
-        };
+            pre_ng = self.pool.draft(anchor, k_lim);
+        }
+        let g: &[u32] = if pool_on { &pre_ng } else { &[] };
         let w = self.pool.w();
-        let (mut ng_tok, mut ng_w, mut applied) = if pool_on {
-            (vec![None; cands.len()], vec![0.0; cands.len()], Vec::new())
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
+        if pool_on {
+            ng_tok.resize(cands.len(), None);
+            ng_w.resize(cands.len(), 0.0);
+        }
         let d;
         let qs;
         let sure;
@@ -544,22 +647,63 @@ impl GpuState {
             qs = qq;
             sure = ss;
         }
-        let mut k = self.fit.many(&sure, k.min(d.len()), spent as f32);
+        (d, qs, sure, spent)
+        };
+        let mut k = if sure.is_empty() {
+            k_max.min(d.len()).max(1)
+        } else {
+            self.fit.many(&sure, k_max.min(d.len()), spent as f32)
+        };
         if let Some(dc) = env_dconf() {
-            if !d.is_empty() && k > 0 {
+            if !d.is_empty() && k > 0 && !sure.is_empty() {
                 k = k.min(self.fit.conf_k(&sure, k.min(d.len()), dc)).max(1);
             }
         }
         if let Some(dm) = env_dmax() {
             k = k.min(dm);
         }
+        // Post-Turbo tail extension: if Turbo returned fewer tokens than the verify
+        // cap allows and was confident through its last drafted token, extend from
+        // `pre_ng` or confirmed history (read-only) for 0 extra GPU draft cost.
+        if !ng_bypass && pool_on && k == d.len() {
+            let cap = env_dmax().map(|dm| k_max.min(dm)).unwrap_or(k_max);
+            if d.len() < cap {
+                let need = cap - d.len();
+                let min_match = self.pool.n_match();
+                let ext: Vec<u32> = if pre_ng.len() > d.len()
+                    && pre_ng[..d.len()] == d[..]
+                    && self.pool.match_len(d.len()) as usize >= min_match
+                {
+                    pre_ng[d.len()..].iter().copied().take(need).take_while(|t| !bans.contains(t)).collect()
+                } else {
+                    extend_from_history(c, anchor, &d, need, min_match, bans)
+                };
+                if !ext.is_empty() {
+                    let base = d.len();
+                    if ng_tok.len() < base {
+                        ng_tok.resize(base, None);
+                        ng_w.resize(base, 0.0);
+                    }
+                    for (i, &tok) in ext.iter().enumerate() {
+                        d.push(tok);
+                        if !greedy {
+                            qs.push(vec![(tok, 1.0)]);
+                        }
+                        ng_tok.push(None);
+                        ng_w.push(0.0);
+                        applied.push(base + i);
+                    }
+                    k = d.len();
+                }
+            }
+        }
         let mut toks = Vec::with_capacity(k + 1);
         toks.push(anchor);
         toks.extend_from_slice(&d[..k]);
         let before = s.clone();
         let (plain, easy) = (self.model.prot, self.model.easy);
-        if easy < plain {
-            self.model.prots = (0..8).map(|t| (if t < k && self.fit.chance(sure[t]) >= 0.92 { easy } else { plain } as u32) << (4 * t)).sum();
+        if easy < plain && !sure.is_empty() {
+            self.model.prots = (0..8).map(|t| (if t < k && sure.get(t).map(|&p| self.fit.chance(p) >= 0.92).unwrap_or(false) { easy } else { plain } as u32) << (4 * t)).sum();
         }
         let tv = Instant::now();
         // In the greedy path with no bans, the verify only needs the argmax of
@@ -636,7 +780,9 @@ impl GpuState {
                 }
             }
         }
-        self.fit.learn(&sure, k, acc);
+        if !sure.is_empty() {
+            self.fit.learn(&sure, k, acc);
+        }
         self.fit.time(k + 1, tv.elapsed().as_secs_f32());
         Ok(Some((d[..acc].to_vec(), next)))
     }
@@ -665,12 +811,28 @@ impl GpuState {
         let stats = mtp_stats_on();
         let greedy = params.temp <= 0.0;
         let fast = greedy && bans.is_empty() && env_verify_argmax();
+        let pool_on = crate::config::mtp_ngram() && greedy && bans.is_empty() && self.pool.enabled() && self.pool.w() > 0.0;
+        let mut ng_used = false;
         if !greedy {
             qdists.reserve(reach);
         }
         let mut tok = anchor;
         let mut draft_steps = 0u64;
         let td = stats.then(Instant::now);
+        if pool_on {
+            self.pool.observe(anchor);
+            let ng = self.pool.draft(anchor, reach);
+            if ng.len() >= 2 && self.pool.match_len(0) as usize >= self.pool.n_match() {
+                for d in ng {
+                    drafts.push(d);
+                    if stops.contains(&d) {
+                        break;
+                    }
+                }
+                ng_used = !drafts.is_empty();
+            }
+        }
+        if !ng_used {
         for i in 0..reach {
             draft_steps += 1;
             let d = if fast {
@@ -712,6 +874,7 @@ impl GpuState {
             if stops.contains(&d) {
                 break;
             }
+        }
         }
         if let Some(t) = td {
             mtp_stats_add(&MTP_STATS.draft_ns, t);
@@ -830,6 +993,14 @@ impl GpuState {
         if let Some(t) = t {
             mtp_stats_add(&MTP_STATS.maintain_ns, t);
         }
+        if pool_on {
+            self.pool.observe_many(&toks[1..acc + 1]);
+            if ng_used {
+                for i in 0..drafts.len() {
+                    self.pool.record(i < acc);
+                }
+            }
+        }
         c.extend_from_slice(&toks[..=acc]);
         Ok(Some((drafts[..acc].to_vec(), next)))
     }
@@ -905,6 +1076,22 @@ impl GpuState {
         self.model.snapshot()?;
         self.snap = self.live.clone();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extend_from_history;
+
+    #[test]
+    fn extend_from_history_matches_virtual_tail_and_respects_bans() {
+        let hist = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3];
+        assert_eq!(extend_from_history(&hist, 4, &[], 3, 4, &[]), vec![5, 6, 7]);
+        assert_eq!(extend_from_history(&hist, 4, &[5, 6], 2, 4, &[]), vec![7, 8]);
+        assert_eq!(extend_from_history(&hist, 4, &[5, 6], 3, 4, &[8]), vec![7]);
+        assert!(extend_from_history(&hist, 4, &[5, 99], 2, 4, &[]).is_empty());
+        assert!(extend_from_history(&hist, 4, &[5, 6], 0, 4, &[]).is_empty());
+        assert!(extend_from_history(&hist, 4, &[5, 6], 2, 1, &[]).is_empty());
     }
 }
 

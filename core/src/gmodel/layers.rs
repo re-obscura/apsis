@@ -28,6 +28,25 @@ impl GpuModel {
         self.g.barrier();
     }
 
+    pub(super) fn fuse_glue_ok(&self, n: usize) -> bool {
+        crate::config::fuse_glue()
+            && self.g.dot8
+            && self.g.mvi_q != 0
+            && !crate::config::no_q8c()
+            && (2..=8).contains(&n)
+            && !self.pipe
+    }
+
+    pub(super) fn fuse_w4_ok(&self, n: usize) -> bool {
+        crate::config::fuse_glue()
+            && self.g.dot8
+            && self.g.w4_fuse
+            && self.g.mvi_q != 0
+            && !crate::config::no_q8c()
+            && (1..=8).contains(&n)
+            && !self.pipe
+    }
+
     pub(super) fn rms(&mut self, x: u64, w: &str, y: u64, total: usize, group: usize) {
         let wt = self.w.get(w).unwrap_or_else(|| panic!("missing {w}"));
         let wlen = (wt.rows * wt.cols) as u32;
@@ -36,30 +55,145 @@ impl GpuModel {
         self.g.barrier();
     }
 
+    pub(super) fn rms_q8(&mut self, x: u64, w: &str, y: u64, n: usize, group: usize) {
+        if self.fuse_glue_ok(n) && group % 32 == 0 && group <= 16384 && x % 16 == 0 && y % 16 == 0 {
+            let wt = self.w.get(w).unwrap_or_else(|| panic!("missing {w}"));
+            let wlen = (wt.rows * wt.cols) as u32;
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new().addr(x).addr(wt.qs).addr(y).addr(q).addr(d).addr(s).u32(group as u32).u32(wlen).f32(self.cpu.cfg.eps);
+            self.g.dispatch("rmsnorm_q8", &p, n as u32);
+            self.g.barrier();
+            self.g.seed_mvi_cache(y, group, group, n, q, d, s);
+            return;
+        }
+        self.rms(x, w, y, n * group, group);
+    }
+
+    pub(super) fn ew_q8(&mut self, a: u64, b: u64, y: u64, n: usize, cols: usize, stride: usize, op: u32, alpha: f32) {
+        if self.fuse_glue_ok(n) && cols % 32 == 0 && cols <= 16384 && stride % 4 == 0 && y % 16 == 0 {
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new().addr(a).addr(b).addr(y).addr(q).addr(d).addr(s).u32(cols as u32).u32(stride as u32).u32(n as u32).u32(op).f32(alpha);
+            self.g.dispatch("ew_q8", &p, groups(n * (cols / 32), 8));
+            self.g.barrier();
+            self.g.seed_mvi_cache(y, stride, cols, n, q, d, s);
+            return;
+        }
+        self.ew(a, b, b, y, n * stride, op, 1, alpha);
+    }
+
     pub(super) fn plain(&self) -> bool {
         self.cpu.cfg.hc <= 1 && !self.w.contains_key("output_hc_norm.weight")
     }
 
     pub(super) fn hc(&mut self, prefix: &str, a: B, x: u64, n: usize) -> usize {
+        self.m_q8 = None;
         let dm = self.dm;
         if self.plain() {
             let norm = if prefix.ends_with("hc_attn") { prefix.replace("hc_attn", "attn_norm.weight") } else { let pa = prefix.replace("hc_ffn", "post_attention_norm.weight"); if self.w.contains_key(&pa) { pa } else { prefix.replace("hc_ffn", "ffn_norm.weight") } };
             let m = self.s("m");
-            self.rms(x, &norm, m.a, n * dm.h, dm.h);
+            self.rms_q8(x, &norm, m.a, n, dm.h);
             let _ = a;
             return 0;
         }
         let (nb, a2, u, m) = (self.s("n"), self.s("a2"), self.s("u"), self.s("m"));
-        self.rms(x, &format!("{prefix}_norm.weight"), nb.a, n * dm.r, dm.h);
+        let norm_name = format!("{prefix}_norm.weight");
         let fused = format!("{prefix}_down_inject.weight");
         let down = if self.w.contains_key(&fused) { fused } else { format!("{prefix}_down.weight") };
         let al = self.w[&down].rows;
-        self.mm(&down, nb.a, a.a, n, 0, true);
-        self.ew(a.a, a.a, a.a, a2.a, n * al, 0, 1, 1.0 / dm.s as f32);
-        self.mm(&format!("{prefix}_up.weight"), a2.a, u.a, n, al, true);
-        let p = Push::new().addr(u.a).addr(nb.a).addr(m.a).u32(dm.h as u32).u32(dm.s as u32).u32(n as u32);
-        self.g.dispatch("hc_combine", &p, groups(n * dm.h, 256));
-        self.g.barrier();
+        let up_name = format!("{prefix}_up.weight");
+        let up_cols = self.w[&up_name].cols;
+        if self.fuse_glue_ok(n) && dm.h % 32 == 0 && dm.r <= 16384 && x % 16 == 0 && nb.a % 16 == 0 {
+            let wt = self.w.get(&norm_name).unwrap_or_else(|| panic!("missing {norm_name}"));
+            let wlen = (wt.rows * wt.cols) as u32;
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new().addr(x).addr(wt.qs).addr(nb.a).addr(q).addr(d).addr(s).u32(dm.h as u32).u32(wlen).f32(self.cpu.cfg.eps);
+            self.g.dispatch("rmsnorm_q8", &p, (n * dm.s) as u32);
+            self.g.barrier();
+            // Sub-blocks are contiguous across dm.s streams, so (n*s, h) == (n, r) in Q8_0 layout.
+            self.g.seed_mvi_cache(nb.a, dm.r, dm.r, n, q, d, s);
+        } else {
+            self.rms(x, &norm_name, nb.a, n * dm.r, dm.h);
+        }
+        let down_w = *self.w.get(&down).unwrap_or_else(|| panic!("missing GPU weight {down}"));
+        if self.fuse_w4_ok(n)
+            && down_w.kind == "mv_q8"
+            && down_w.cols % 32 == 0
+            && up_cols % 32 == 0
+            && up_cols <= down_w.rows
+            && down_w.cols == dm.r
+        {
+            let (xq, xd) = self.g.mvi_quant(nb.a, dm.r, down_w.cols, n);
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new()
+                .addr(down_w.qs)
+                .addr(down_w.sc)
+                .addr(xq)
+                .addr(xd)
+                .addr(a.a)
+                .addr(a2.a)
+                .addr(q)
+                .addr(d)
+                .addr(s)
+                .u32(down_w.cols as u32)
+                .u32(down_w.rows as u32)
+                .u32(up_cols as u32)
+                .u32(n as u32)
+                .f32(1.0 / dm.s as f32);
+            self.g.tag_shape("hc_down_ew_q8", down_w.rows, down_w.cols);
+            self.g.dispatch("hc_down_ew_q8", &p, down_w.rows.div_ceil(32) as u32);
+            self.g.barrier();
+            self.g.seed_mvi_cache(a2.a, al, up_cols, n, q, d, s);
+        } else {
+            self.mm(&down, nb.a, a.a, n, 0, true);
+            self.ew_q8(a.a, a.a, a2.a, n, up_cols, al, 0, 1.0 / dm.s as f32);
+        }
+        let up_w = *self.w.get(&up_name).unwrap_or_else(|| panic!("missing GPU weight {up_name}"));
+        if self.fuse_w4_ok(n)
+            && up_w.kind == "mv_q8"
+            && up_w.cols % 32 == 0
+            && dm.h % 32 == 0
+            && up_w.rows == dm.s * dm.h
+        {
+            let (xq, xd) = self.g.mvi_quant(a2.a, al, up_w.cols, n);
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new()
+                .addr(up_w.qs)
+                .addr(up_w.sc)
+                .addr(xq)
+                .addr(xd)
+                .addr(nb.a)
+                .addr(m.a)
+                .addr(q)
+                .addr(d)
+                .addr(s)
+                .u32(up_w.cols as u32)
+                .u32(dm.h as u32)
+                .u32(dm.s as u32)
+                .u32(n as u32);
+            self.g.tag_shape("hc_up_combine_q8", up_w.rows, up_w.cols);
+            self.g.dispatch("hc_up_combine_q8", &p, (dm.h / 32) as u32);
+            self.g.barrier();
+            self.g.seed_mvi_cache(m.a, dm.h, dm.h, n, q, d, s);
+            if prefix.ends_with("hc_ffn") {
+                self.m_q8 = Some((m.a, n, q, d, s));
+            }
+        } else {
+            self.mm(&up_name, a2.a, u.a, n, al, true);
+            if self.fuse_glue_ok(n) && dm.h % 32 == 0 && dm.h <= 16384 && m.a % 16 == 0 {
+                let (q, d, s) = self.g.next_mvi_slot();
+                let p = Push::new().addr(u.a).addr(nb.a).addr(m.a).addr(q).addr(d).addr(s).u32(dm.h as u32).u32(dm.s as u32).u32(n as u32);
+                self.g.dispatch("hc_combine_q8", &p, groups(n * (dm.h / 32), 4));
+                self.g.barrier();
+                self.g.seed_mvi_cache(m.a, dm.h, dm.h, n, q, d, s);
+                if prefix.ends_with("hc_ffn") {
+                    self.m_q8 = Some((m.a, n, q, d, s));
+                }
+            } else {
+                let p = Push::new().addr(u.a).addr(nb.a).addr(m.a).u32(dm.h as u32).u32(dm.s as u32).u32(n as u32);
+                self.g.dispatch("hc_combine", &p, groups(n * dm.h, 256));
+                self.g.barrier();
+            }
+        }
         al
     }
 
@@ -99,30 +233,68 @@ impl GpuModel {
         let ss = self.ssm[l].unwrap();
         let a_neg = self.w[&format!("blk.{l}.ssm_a")].qs;
         let dt = self.w[&format!("blk.{l}.ssm_dt.bias")].qs;
-        let p = Push::new()
-            .addr(ss.a)
-            .addr(mixed.a)
-            .addr(ba.a)
-            .addr(a_neg)
-            .addr(dt)
-            .addr(o.a)
-            .u32(dm.d as u32)
-            .u32(dm.kh as u32)
-            .u32(dm.vh as u32)
-            .u32(n as u32)
-            .u32(dm.ch as u32)
-            .u32((2 * dm.vh) as u32)
-            .u32((dm.vh * dm.d) as u32)
-            .addr(self.ck_of(ss.a))
-            .u32(self.ck_t)
-            .u32(self.ck_n)
-            .u32(self.ck_stride(ss.a));
-        self.g.dispatch("gdn_step", &p, (dm.vh * dm.d / 32) as u32);
+        if self.gdn_lazy && self.ck_t != u32::MAX {
+            let (Some(ss_b), Some(sq), Some(sb)) = (
+                self.ssm_b.get(l).copied().flatten(),
+                self.gdn_save_qkv.get(l).copied().flatten(),
+                self.gdn_save_ba.get(l).copied().flatten(),
+            ) else {
+                unreachable!("gdn_lazy buffers missing for layer {l}");
+            };
+            let save_n = n.saturating_sub(1).min(self.ck_cap) as u32;
+            let p = Push::new()
+                .addr(ss.a)
+                .addr(ss_b.a)
+                .addr(mixed.a)
+                .addr(ba.a)
+                .addr(a_neg)
+                .addr(dt)
+                .addr(o.a)
+                .addr(sq.a)
+                .addr(sb.a)
+                .u32(dm.d as u32)
+                .u32(dm.kh as u32)
+                .u32(dm.vh as u32)
+                .u32(n as u32)
+                .u32(dm.ch as u32)
+                .u32((2 * dm.vh) as u32)
+                .u32((dm.vh * dm.d) as u32)
+                .u32(save_n);
+            self.g.dispatch("gdn_step_lazy", &p, (dm.vh * dm.d / 32) as u32);
+        } else {
+            let p = Push::new()
+                .addr(ss.a)
+                .addr(mixed.a)
+                .addr(ba.a)
+                .addr(a_neg)
+                .addr(dt)
+                .addr(o.a)
+                .u32(dm.d as u32)
+                .u32(dm.kh as u32)
+                .u32(dm.vh as u32)
+                .u32(n as u32)
+                .u32(dm.ch as u32)
+                .u32((2 * dm.vh) as u32)
+                .u32((dm.vh * dm.d) as u32)
+                .addr(self.ck_of(ss.a))
+                .u32(self.ck_t)
+                .u32(self.ck_n)
+                .u32(self.ck_stride(ss.a));
+            self.g.dispatch("gdn_step", &p, (dm.vh * dm.d / 32) as u32);
+        }
         self.g.barrier();
         let nw = self.w[&format!("blk.{l}.ssm_norm.weight")].qs;
-        let p = Push::new().addr(o.a).addr(nw).addr(qkvz.at(dm.ch)).addr(y2.a).u32(dm.d as u32).f32(eps).u32(dm.vh as u32).u32((dm.vh * dm.d) as u32).u32(dm.qkvz as u32).u32(self.cpu.cfg.gate_silu as u32);
-        self.g.dispatch("gated_norm", &p, (n * dm.vh) as u32);
-        self.g.barrier();
+        if self.fuse_glue_ok(n) && dm.d == 128 && (dm.vh * dm.d) <= 16384 && y2.a % 16 == 0 {
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new().addr(o.a).addr(nw).addr(qkvz.at(dm.ch)).addr(y2.a).addr(q).addr(d).addr(s).u32(dm.d as u32).f32(eps).u32(dm.vh as u32).u32((dm.vh * dm.d) as u32).u32(dm.qkvz as u32).u32(self.cpu.cfg.gate_silu as u32);
+            self.g.dispatch("gated_norm_q8", &p, (n * dm.vh) as u32);
+            self.g.barrier();
+            self.g.seed_mvi_cache(y2.a, dm.vh * dm.d, dm.vh * dm.d, n, q, d, s);
+        } else {
+            let p = Push::new().addr(o.a).addr(nw).addr(qkvz.at(dm.ch)).addr(y2.a).u32(dm.d as u32).f32(eps).u32(dm.vh as u32).u32((dm.vh * dm.d) as u32).u32(dm.qkvz as u32).u32(self.cpu.cfg.gate_silu as u32);
+            self.g.dispatch("gated_norm", &p, (n * dm.vh) as u32);
+            self.g.barrier();
+        }
         self.mm(&format!("blk.{l}.ssm_out.weight"), y2.a, y.a, n, 0, true);
     }
 
@@ -576,6 +748,70 @@ impl GpuModel {
     }
 
     pub(super) fn layer_pre(&mut self, l: usize, pos0: usize, n: usize, fuse_sg: bool) -> usize {
+        self.layer_pre_ex(l, pos0, n, fuse_sg, false)
+    }
+
+    fn shexp_gu_ew(&mut self, l: usize, n: usize, m: B, gsh: B, ush: B, hm: B) {
+        let dm = self.dm;
+        let gname = format!("blk.{l}.ffn_gate_shexp.weight");
+        let uname = format!("blk.{l}.ffn_up_shexp.weight");
+        let wg = *self.w.get(&gname).unwrap_or_else(|| panic!("missing GPU weight {gname}"));
+        let wu = *self.w.get(&uname).unwrap_or_else(|| panic!("missing GPU weight {uname}"));
+        if self.fuse_w4_ok(n)
+            && wg.kind == "mv_q8"
+            && wu.kind == "mv_q8"
+            && dm.h % 32 == 0
+            && dm.ff % 32 == 0
+            && wg.cols == dm.h
+            && wu.cols == dm.h
+            && wg.rows == dm.ff
+            && wu.rows == dm.ff
+        {
+            let (xq, xd) = self.g.mvi_quant(m.a, dm.h, dm.h, n);
+            let (q, d, s) = self.g.next_mvi_slot();
+            let p = Push::new()
+                .addr(wg.qs)
+                .addr(wg.sc)
+                .addr(wu.qs)
+                .addr(wu.sc)
+                .addr(xq)
+                .addr(xd)
+                .addr(hm.a)
+                .addr(q)
+                .addr(d)
+                .addr(s)
+                .u32(dm.h as u32)
+                .u32(dm.ff as u32)
+                .u32(n as u32);
+            self.g.tag_shape("shexp_gu_ew_q8", dm.ff, dm.h);
+            self.g.dispatch("shexp_gu_ew_q8", &p, (dm.ff / 32) as u32);
+            self.g.barrier();
+            self.g.seed_mvi_cache(hm.a, dm.ff, dm.ff, n, q, d, s);
+            return;
+        }
+        self.mm(&gname, m.a, gsh.a, n, 0, false);
+        self.mm(&uname, m.a, ush.a, n, 0, true);
+        self.ew_q8(gsh.a, ush.a, hm.a, n, dm.ff, dm.ff, 3, 1.0);
+    }
+
+    pub(super) fn run_shexp(&mut self, l: usize, n: usize, fuse_sg: bool) {
+        let dm = self.dm;
+        let (m, gsh, ush, hm, sg, sh) = (self.s("m"), self.s("gsh"), self.s("ush"), self.s("hmid"), self.s("sg"), self.s("sh"));
+        if let Some((_, _, q, d, s)) = self.m_q8.filter(|&(ma, cn, _, _, _)| ma == m.a && cn == n) {
+            self.g.seed_mvi_cache(m.a, dm.h, dm.h, n, q, d, s);
+        }
+        if !fuse_sg {
+            if self.w.contains_key(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+                self.mm(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), m.a, sg.a, n, 0, false);
+            } else {
+                self.ew(sg.a, sg.a, sg.a, sg.a, n, 14, 1, 30.0);
+            }
+        }
+        self.shexp_gu_ew(l, n, m, gsh, ush, hm);
+        self.mm(&format!("blk.{l}.ffn_down_shexp.weight"), hm.a, sh.a, n, 0, true);
+    }
+
+    pub(super) fn layer_pre_ex(&mut self, l: usize, pos0: usize, n: usize, fuse_sg: bool, defer_shexp: bool) -> usize {
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
         let dm = self.dm;
@@ -639,6 +875,10 @@ impl GpuModel {
             return al;
         }
         self.mm(&format!("blk.{l}.ffn_gate_inp.weight"), m.a, lg.a, n, 0, false);
+        if defer_shexp {
+            self.g.barrier();
+            return al;
+        }
         if !fuse_sg {
             if self.w.contains_key(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
                 self.mm(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), m.a, sg.a, n, 0, false);
@@ -646,9 +886,7 @@ impl GpuModel {
                 self.ew(sg.a, sg.a, sg.a, sg.a, n, 14, 1, 30.0);
             }
         }
-        self.mm(&format!("blk.{l}.ffn_gate_shexp.weight"), m.a, gsh.a, n, 0, false);
-        self.mm(&format!("blk.{l}.ffn_up_shexp.weight"), m.a, ush.a, n, 0, true);
-        self.ew(gsh.a, ush.a, ush.a, hm.a, n * dm.ff, 3, 1, 1.0);
+        self.shexp_gu_ew(l, n, m, gsh, ush, hm);
         self.mm(&format!("blk.{l}.ffn_down_shexp.weight"), hm.a, sh.a, n, 0, true);
         al
     }
@@ -832,16 +1070,33 @@ impl GpuModel {
             self.copy_states(0, 0)?;
         }
         let plain_or_gemma = self.plain() || c.gemma;
+        let last_tap_l = if zs && self.drafter.is_some() && !self.pipe {
+            self.tap_layers.iter().copied().max().map(|t| t + 1)
+        } else {
+            None
+        };
+        let mut draft_ctx_done = false;
         for l in 0..c.n_layer {
             let fuse_fin = zs && !plain_or_gemma && self.sg_fusable(l);
-            let al = self.layer_pre(l, pos0, n, fuse_fin);
+            let defer_shexp = zs && !plain_or_gemma && !self.dense[l] && self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight"));
+            let al = self.layer_pre_ex(l, pos0, n, fuse_fin, defer_shexp);
+            let hoist_draft = !draft_ctx_done && last_tap_l == Some(l);
             if zs && self.dense[l] {
                 self.dense_out(n);
                 self.ffn_back(l, al, n);
+                if hoist_draft {
+                    self.tap_row = 0;
+                    self.draft_ctx(pos0, n);
+                    draft_ctx_done = true;
+                }
                 continue;
             }
             if zs {
-                self.record_zs_moe(l, n, al, fuse_fin)?;
+                let dpos = if hoist_draft { Some(pos0) } else { None };
+                self.record_zs_moe(l, n, al, fuse_fin, defer_shexp, dpos)?;
+                if hoist_draft {
+                    draft_ctx_done = true;
+                }
                 if !fuse_fin {
                     if self.late_run {
                         self.write_late(l, al, n);
@@ -860,7 +1115,7 @@ impl GpuModel {
             self.ffn_back(l, al, n);
         }
         let _ = (dm, x);
-        if self.drafter.is_some() {
+        if !draft_ctx_done && self.drafter.is_some() {
             self.tap_row = 0;
             self.draft_ctx(pos0, n);
         }

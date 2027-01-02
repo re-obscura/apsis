@@ -51,6 +51,7 @@ pub enum Profile {
     Safe512k,
     Fast256k,
     Zs256k,
+    Turbo256k,
 }
 
 impl Profile {
@@ -59,7 +60,8 @@ impl Profile {
             "512k" | "safe" | "default" => Ok(Profile::Safe512k),
             "256k" | "fast" => Ok(Profile::Fast256k),
             "256k-zs" | "zs" | "zs256k" => Ok(Profile::Zs256k),
-            other => Err(format!("unknown profile '{other}' (expected: 512k | 256k | 256k-zs)")),
+            "256k-turbo" | "turbo" | "turbo256k" => Ok(Profile::Turbo256k),
+            other => Err(format!("unknown profile '{other}' (expected: 512k | 256k | 256k-zs | 256k-turbo)")),
         }
     }
 
@@ -67,7 +69,7 @@ impl Profile {
     pub fn default_context(self) -> usize {
         match self {
             Profile::Safe512k => 524_288,
-            Profile::Fast256k | Profile::Zs256k => 262_144,
+            Profile::Fast256k | Profile::Zs256k | Profile::Turbo256k => 262_144,
         }
     }
 
@@ -116,6 +118,9 @@ impl Profile {
                 set_default("LMX_KBLK_SOA", "1");
                 set_default("LMX_MTP_API", "1");
                 set_default("LMX_MTP_N", "2");
+                set_default("LMX_MTP_NGRAM", "1");
+                set_default("LMX_NGRAM", "1");
+                set_default("LMX_Q6K_NATIVE", "1");
                 set_default("LMX_NOTURBO", "1");
                 set_default("LMX_LCNU", "0");
                 set_default("LMX_NOZS", "0");
@@ -123,9 +128,44 @@ impl Profile {
                 set_default("LMX_ZS_NOGUARD", "1");
                 set_default("LMX_IDX_DP4A", "1");
                 set_default("LMX_MOE_DP4A", "1");
+                set_default("LMX_FUSE_GLUE", "1");
                 set_default("LMX_LATE_SHARE", "0.2");
                 set_default("LMX_ZS_BATCH", "1");
-                set_default("LMX_DECAY", "0.98");
+                set_default("LMX_DECAY", "0.996");
+                set_default("LMX_GDN_LAZY", "1");
+                set_default("LMX_ATTN_DP4A", "1");
+                set_default("LMX_ROUTE_SHARE", "1");
+                set_default("LMX_KVC_FAST", "1");
+            }
+            Profile::Turbo256k => {
+                set_default("LMX_IDX_CTX", "262144");
+                set_default("LMX_MARGIN_MB", "120");
+                set_default("LMX_KVC_BLOCKS", "16384");
+                set_default("LMX_PREFILL_SWAPS", "0.5");
+                set_default("LMX_TOPK_COMPACT", "1");
+                set_default("LMX_KBLK_SOA", "1");
+                set_default("LMX_MTP_API", "0");
+                set_default("LMX_NOTURBO", "0");
+                set_default("LMX_DRAFT_Q4", "0");
+                set_default("LMX_DVOCAB", "65536");
+                set_default("LMX_NGRAM", "1");
+                set_default("LMX_Q6K_NATIVE", "1");
+                set_default("LMX_LCNU", "0");
+                set_default("LMX_NOZS", "0");
+                set_default("LMX_ZS_BAR", "1");
+                set_default("LMX_ZS_NOGUARD", "1");
+                set_default("LMX_IDX_DP4A", "1");
+                set_default("LMX_MOE_DP4A", "1");
+                set_default("LMX_FUSE_GLUE", "1");
+                set_default("LMX_LATE_SHARE", "0.2");
+                set_default("LMX_ZS_BATCH", "1");
+                set_default("LMX_DECAY", "0.996");
+                set_default("LMX_GDN_LAZY", "1");
+                set_default("LMX_ATTN_DP4A", "1");
+                set_default("LMX_ROUTE_SHARE", "1");
+                set_default("LMX_DTOPK16", "1");
+                set_default("LMX_KVC_FAST", "1");
+                set_default("LMX_RING_F16", "1");
             }
         }
     }
@@ -252,9 +292,151 @@ pub fn moe_dp4a() -> bool {
     *V.get_or_init(|| env_bool("LMX_MOE_DP4A", false))
 }
 
+#[allow(dead_code)]
+pub fn fuse_glue() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_FUSE_GLUE", false))
+}
+
+#[allow(dead_code)]
+pub fn mtp_ngram() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_MTP_NGRAM", false))
+}
+
+#[allow(dead_code)]
+pub fn draft_argmax() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_DRAFT_ARGMAX", false))
+}
+
+#[allow(dead_code)]
+pub fn gdn_lazy() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_GDN_LAZY", false))
+}
+
+#[allow(dead_code)]
+pub fn attn_dp4a() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_ATTN_DP4A", false))
+}
+
+#[allow(dead_code)]
+pub fn route_share() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_ROUTE_SHARE", false))
+}
+
+#[allow(dead_code)]
+pub fn dtopk16() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_DTOPK16", false))
+}
+
+#[allow(dead_code)]
+pub fn kvc_fast() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_KVC_FAST", false))
+}
+
+#[allow(dead_code)]
+pub fn kvc_copy_fast() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_KVC_COPY_FAST", true))
+}
+
+#[allow(dead_code)]
+pub fn ring_f16() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_bool("LMX_RING_F16", false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::Profile;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    // Every env var read or defaulted by `Profile::apply_env_defaults` (plus M5).
+    const PROFILE_KEYS: &[&str] = &[
+        // Common baseline
+        "LMX_KV_HOST",
+        "LMX_STREAM",
+        "LMX_DFCK",
+        "LMX_ATTN_BATCH",
+        "LMX_KBLK_Q8",
+        "LMX_MOE_M4",
+        "LMX_MOE_M5",
+        "LMX_MOE_CB8",
+        "LMX_MOE_CBK",
+        "LMX_DNB",
+        "LMX_KQ_NATIVE",
+        "LMX_KQ5_NATIVE",
+        // Profile-specific
+        "LMX_IDX_CTX",
+        "LMX_MARGIN_MB",
+        "LMX_KVC_BLOCKS",
+        "LMX_NOZS",
+        "LMX_PREFILL_SWAPS",
+        "LMX_TOPK_COMPACT",
+        "LMX_KBLK_SOA",
+        "LMX_MTP_API",
+        "LMX_MTP_N",
+        "LMX_MTP_NGRAM",
+        "LMX_NOTURBO",
+        "LMX_DRAFT_Q4",
+        "LMX_DVOCAB",
+        "LMX_NGRAM",
+        "LMX_Q6K_NATIVE",
+        "LMX_LCNU",
+        "LMX_ZS_BAR",
+        "LMX_ZS_NOGUARD",
+        "LMX_IDX_DP4A",
+        "LMX_MOE_DP4A",
+        "LMX_FUSE_GLUE",
+        "LMX_LATE_SHARE",
+        "LMX_ZS_BATCH",
+        "LMX_DECAY",
+        "LMX_GDN_LAZY",
+        "LMX_ATTN_DP4A",
+        "LMX_ROUTE_SHARE",
+        "LMX_DTOPK16",
+        "LMX_KVC_FAST",
+        "LMX_RING_F16",
+    ];
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn clear(keys: &'static [&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+            for &k in keys {
+                unsafe { std::env::remove_var(k) };
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    fn with_clean_w3_env(f: impl FnOnce()) {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::clear(PROFILE_KEYS);
+        f();
+    }
 
     #[test]
     fn profile_parse_accepts_aliases() {
@@ -263,6 +445,86 @@ mod tests {
         assert_eq!(Profile::parse("256k").unwrap(), Profile::Fast256k);
         assert_eq!(Profile::parse("256k-zs").unwrap(), Profile::Zs256k);
         assert_eq!(Profile::parse("zs").unwrap(), Profile::Zs256k);
+        assert_eq!(Profile::parse("256k-turbo").unwrap(), Profile::Turbo256k);
+        assert_eq!(Profile::parse("turbo").unwrap(), Profile::Turbo256k);
         assert!(Profile::parse("nope").is_err());
+    }
+
+    #[test]
+    fn turbo256k_sets_wave3_defaults_and_respects_overrides() {
+        with_clean_w3_env(|| {
+            Profile::Turbo256k.apply_env_defaults();
+            assert_eq!(std::env::var("LMX_NGRAM").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_DECAY").as_deref(), Ok("0.996"));
+            assert_eq!(std::env::var("LMX_DVOCAB").as_deref(), Ok("65536"));
+            assert_eq!(std::env::var("LMX_DRAFT_Q4").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_DFCK").as_deref(), Ok("4"));
+            assert_eq!(std::env::var("LMX_GDN_LAZY").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_ATTN_DP4A").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_ROUTE_SHARE").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_DTOPK16").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_KVC_FAST").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_RING_F16").as_deref(), Ok("1"));
+        });
+
+        with_clean_w3_env(|| {
+            unsafe {
+                std::env::set_var("LMX_NGRAM", "0");
+                std::env::set_var("LMX_DECAY", "0.95");
+                std::env::set_var("LMX_DVOCAB", "248320");
+                std::env::set_var("LMX_DRAFT_Q4", "1");
+                std::env::set_var("LMX_DFCK", "5");
+                std::env::set_var("LMX_GDN_LAZY", "0");
+                std::env::set_var("LMX_ATTN_DP4A", "0");
+                std::env::set_var("LMX_ROUTE_SHARE", "0");
+                std::env::set_var("LMX_DTOPK16", "0");
+                std::env::set_var("LMX_KVC_FAST", "0");
+                std::env::set_var("LMX_RING_F16", "0");
+            }
+            Profile::Turbo256k.apply_env_defaults();
+            assert_eq!(std::env::var("LMX_NGRAM").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_DECAY").as_deref(), Ok("0.95"));
+            assert_eq!(std::env::var("LMX_DVOCAB").as_deref(), Ok("248320"));
+            assert_eq!(std::env::var("LMX_DRAFT_Q4").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_DFCK").as_deref(), Ok("5"));
+            assert_eq!(std::env::var("LMX_GDN_LAZY").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_ATTN_DP4A").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_ROUTE_SHARE").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_DTOPK16").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_KVC_FAST").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_RING_F16").as_deref(), Ok("0"));
+        });
+    }
+
+    #[test]
+    fn zs256k_sets_wave3_defaults_and_respects_overrides() {
+        with_clean_w3_env(|| {
+            Profile::Zs256k.apply_env_defaults();
+            assert_eq!(std::env::var("LMX_NGRAM").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_DECAY").as_deref(), Ok("0.996"));
+            assert_eq!(std::env::var("LMX_GDN_LAZY").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_ATTN_DP4A").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_ROUTE_SHARE").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LMX_KVC_FAST").as_deref(), Ok("1"));
+            assert!(std::env::var_os("LMX_DVOCAB").is_none());
+            assert!(std::env::var_os("LMX_DTOPK16").is_none());
+            assert!(std::env::var_os("LMX_RING_F16").is_none());
+        });
+
+        with_clean_w3_env(|| {
+            unsafe {
+                std::env::set_var("LMX_DECAY", "0.97");
+                std::env::set_var("LMX_GDN_LAZY", "0");
+                std::env::set_var("LMX_ATTN_DP4A", "0");
+                std::env::set_var("LMX_ROUTE_SHARE", "0");
+                std::env::set_var("LMX_KVC_FAST", "0");
+            }
+            Profile::Zs256k.apply_env_defaults();
+            assert_eq!(std::env::var("LMX_DECAY").as_deref(), Ok("0.97"));
+            assert_eq!(std::env::var("LMX_GDN_LAZY").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_ATTN_DP4A").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_ROUTE_SHARE").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LMX_KVC_FAST").as_deref(), Ok("0"));
+        });
     }
 }

@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Decode-only fused hc_down / hc_down_inject (mv_q8) + ew_q8 (op=0: silu(a*alpha)).
+// Eliminates the ew_q8 dispatch and barrier after hc_down (80 dispatches + 80
+// barriers per decode step).
+//
+// Exact semantics matching layers.rs:
+//   - Writes RAW GEMV output to `a[t * rows + row]` for ALL rows [0, rows)
+//     (including inject tail rows [qcols, rows), which hc_write reads from `a`).
+//   - Writes `silu(raw * alpha)` to `y[t * rows + row]` for ALL rows [0, rows).
+//   - Quantizes `y[t, 0..qcols]` (qcols <= rows, multiple of 32) into Q8_0 (q, d, s).
+//
+// Geometry: 1 WG (1024 threads = 32 warps) owns 1 output sub-block of 32 rows
+// (row = wg * 32 + warp_id). Each warp loops across cols with 0 barriers using
+// subgroupAdd() and keeps all 32 warps active for maximum GDDR6 latency hiding
+// when rows = 260 (9 WGs). Single barrier before Q8_0 quantize.
+//
+// Dispatch: (ceil(rows / 32), 1, 1)
+// Push constant size: 92 bytes (<= 128B).
+
+layout(local_size_x = 1024) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;       //  0 (8B): hc_down weights (mv_q8 qs, [rows, cols])
+    F32R wsc;    //  8 (8B): hc_down scales  (mv_q8 sc, [rows, cols/32])
+    U32 xq;      // 16 (8B): quantized n int8 (from mvi_cache)
+    F32R xd;     // 24 (8B): quantized n scales (from mvi_cache)
+    F32 a;       // 32 (8B): raw GEMV output a [n_tok * rows] (read by hc_write)
+    F32 y;       // 40 (8B): epilogue output a2 [n_tok * rows] (silu(a * alpha))
+    U32 q;       // 48 (8B): output Q8_0 q [n_tok * (qcols/32) * 8 u32s]
+    F32 d;       // 56 (8B): output Q8_0 d [n_tok * (qcols/32)]
+    F32 s;       // 64 (8B): output Q8_0 s [n_tok * (qcols/32)]
+    uint cols;   // 72 (4B): input cols r (e.g. 8192; multiple of 32)
+    uint rows;   // 76 (4B): output rows al (e.g. 260)
+    uint qcols;  // 80 (4B): quantized prefix cols = up_cols (e.g. 256; multiple of 32, <= rows)
+    uint n_tok;  // 84 (4B): tokens (1..8)
+    float alpha; // 88 (4B): silu input scale (1.0 / s = 0.25)
+} p;
+
+const uint NT = 8u;
+
+shared float sh_y[NT * 32u];
+
+uint pack4(vec4 a, float inv) {
+    ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
+    return (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u) | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+    uint warp = tid >> 5u; // 0..31 (one warp per output row)
+    uint lane = tid & 31u; // 0..31
+    uint row = (b << 5u) + warp;
+    uint nb_in = p.cols >> 5u;
+    uint nb_out = p.qcols >> 5u;
+    uint nt = min(p.n_tok, NT);
+    bool do_q = b < nb_out;
+
+    float acc[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+
+    if (row < p.rows) {
+        U4R w4 = U4R(uvec2(p.w));
+        U4R xq4 = U4R(uvec2(p.xq));
+        uint wrow4 = (row * p.cols) >> 4u;
+        uint srow = row * nb_in;
+        uint xrow4 = p.cols >> 4u;
+
+        for (uint ci = lane; ci < nb_in; ci += 32u) {
+            uint wi = wrow4 + (ci << 1u);
+            uvec4 wa = w4.v[wi];
+            uvec4 wb = w4.v[wi + 1u];
+            float ws = p.wsc.v[srow + ci];
+            for (uint t = 0u; t < nt; t++) {
+                uint qb = t * xrow4 + (ci << 1u);
+                uvec4 xa = xq4.v[qb];
+                uvec4 xb = xq4.v[qb + 1u];
+                int dp = dotPacked4x8EXT(int(wa.x), int(xa.x)) + dotPacked4x8EXT(int(wa.y), int(xa.y))
+                       + dotPacked4x8EXT(int(wa.z), int(xa.z)) + dotPacked4x8EXT(int(wa.w), int(xa.w))
+                       + dotPacked4x8EXT(int(wb.x), int(xb.x)) + dotPacked4x8EXT(int(wb.y), int(xb.y))
+                       + dotPacked4x8EXT(int(wb.z), int(xb.z)) + dotPacked4x8EXT(int(wb.w), int(xb.w));
+                acc[t] += float(dp) * ws * p.xd.v[t * nb_in + ci];
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = subgroupAdd(acc[t]);
+
+    if (lane == 0u && row < p.rows) {
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            if (t < nt) {
+                uint o = t * p.rows + row;
+                float raw = acc[t];
+                p.a.v[o] = raw;
+                float av = raw * p.alpha;
+                float yv = av * (1.0 / (1.0 + exp(-av)));
+                p.y.v[o] = yv;
+                if (do_q) sh_y[t * 32u + warp] = yv;
+            }
+        }
+    }
+
+    if (!do_q) return;
+    barrier();
+
+    // 8 threads per token quantize the 32-element output sub-block into Q8_0 (q, d, s).
+    if (tid < nt * 8u) {
+        uint t = tid >> 3u;
+        uint l = tid & 7u;
+        uint o = t * 32u + (l << 2u);
+        vec4 v = vec4(sh_y[o], sh_y[o + 1u], sh_y[o + 2u], sh_y[o + 3u]);
+        float am = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        float sm = (v.x + v.y) + (v.z + v.w);
+        am = max(am, subgroupShuffleXor(am, 4u));
+        am = max(am, subgroupShuffleXor(am, 2u));
+        am = max(am, subgroupShuffleXor(am, 1u));
+        sm += subgroupShuffleXor(sm, 4u);
+        sm += subgroupShuffleXor(sm, 2u);
+        sm += subgroupShuffleXor(sm, 1u);
+        float dd = am / 127.0;
+        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+        uint si = t * nb_out + b;
+        p.q.v[si * 8u + l] = pack4(v, inv);
+        if (l == 0u) {
+            p.d.v[si] = dd;
+            p.s.v[si] = sm;
+        }
+    }
+}

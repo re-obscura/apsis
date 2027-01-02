@@ -8,6 +8,86 @@ pub(super) fn expert_slot_bytes(exp_sizes: &[[usize; 3]], layer: usize) -> u64 {
         .max(1)
 }
 
+pub(super) static GLOBAL_SLOTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// LMX_GLOBAL_SLOTS: default off (0/false/off/unset = equal-VRAM-per-class partitioning).
+pub(super) fn global_slots_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+pub(super) fn global_slots_on() -> bool {
+    *GLOBAL_SLOTS.get_or_init(|| global_slots_parse(std::env::var("LMX_GLOBAL_SLOTS").ok().as_deref()))
+}
+
+/// Global density-optimal per-class expert slot counts from saved usage counts.
+/// Ranks every non-dense `(layer, expert)` by `usage / class_size` (hits/MiB) and
+/// greedily packs classes within `free` bytes, skipping classes that no longer fit.
+/// Returns `None` when `usage` is missing, malformed, non-finite, negative, all zero,
+/// or when no slot fits inside `free` (caller reverts to equal-VRAM-per-class layout).
+pub(super) fn global_slot_counts(
+    usage: &[f32],
+    dense: &[bool],
+    layer_class: &[usize],
+    class_size: &[u64],
+    ne: usize,
+    free: u64,
+) -> Option<Vec<usize>> {
+    let nl = dense.len();
+    if nl == 0
+        || ne == 0
+        || class_size.is_empty()
+        || free == 0
+        || layer_class.len() != nl
+        || usage.len() != nl * ne
+    {
+        return None;
+    }
+    if !usage.iter().all(|x| x.is_finite() && *x >= 0.0) {
+        return None;
+    }
+    let mib_denom = (1u64 << 20) as f32;
+    let mut ranked: Vec<(f32, usize, usize)> = Vec::with_capacity(nl * ne);
+    let mut has_pos = false;
+    for l in 0..nl {
+        if dense[l] {
+            continue;
+        }
+        let ci = layer_class[l];
+        let cs = class_size.get(ci).copied()?;
+        if cs == 0 {
+            continue;
+        }
+        let mib = cs as f32 / mib_denom;
+        let base = l * ne;
+        for e in 0..ne {
+            let k = base + e;
+            let u = usage[k];
+            if u > 0.0 {
+                has_pos = true;
+            }
+            ranked.push((u / mib, k, ci));
+        }
+    }
+    if !has_pos || ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut counts = vec![0usize; class_size.len()];
+    let mut spent = 0u64;
+    let min_cs = class_size.iter().copied().filter(|&s| s > 0).min()?;
+    for (_, _, ci) in ranked {
+        let cs = class_size[ci];
+        if spent.saturating_add(cs) <= free {
+            spent += cs;
+            counts[ci] += 1;
+            if free - spent < min_cs {
+                break;
+            }
+        }
+    }
+    counts.iter().any(|&n| n > 0).then_some(counts)
+}
+
 /// LCNU probability estimate for one (layer, expert): EMA of "routed on this
 /// layer visit" blended with smoothed visit frequency and prior nu/ne
 /// (α=0.3, β=0.5, prior weight 4).
@@ -99,16 +179,18 @@ pub(super) fn warm_picks_w<W: Fn(usize) -> f32>(
     let mut picks = Vec::new();
     let mut ahead = Vec::new();
     for key in cand {
-        if picks.len() < max && !free.iter().all(|f| f.is_empty()) {
+        let can_pick = picks.len() < max && !free.iter().all(|f| f.is_empty());
+        if can_pick {
             if let Some(slot) = free[layer_class[key / ne]].pop() {
                 picks.push((key, slot));
                 continue;
             }
         }
-        if ahead.len() >= max {
+        if ahead.len() < max {
+            ahead.push(key);
+        } else if !can_pick {
             break;
         }
-        ahead.push(key);
     }
     (picks, ahead)
 }
@@ -652,5 +734,169 @@ pub fn warm_report_begin(total: usize) {
 
 pub fn warm_report_end() {
     WARM_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod warm_bug_tests {
+    use super::*;
+
+    #[test]
+    fn warm_picks_fills_larger_class_even_when_smaller_class_is_full() {
+        // Class 0 layers (0..4): small experts (1 MiB), high density.
+        // Class 1 layers (4..6): large experts (2 MiB), lower density.
+        let ne = 8usize;
+        let exp_sizes = vec![[512 << 10, 512 << 10, 0]; 4]
+            .into_iter()
+            .chain(vec![[1 << 20, 1 << 20, 0]; 2])
+            .collect::<Vec<_>>();
+        let dense = vec![false; 6];
+        let layer_class = vec![0, 0, 0, 0, 1, 1];
+        let mut counts = vec![0.0f32; 6 * ne];
+        // Make all class 0 experts strictly denser than class 1 experts.
+        for l in 0..4 {
+            for e in 0..ne {
+                counts[l * ne + e] = 100.0;
+            }
+        }
+        for l in 4..6 {
+            for e in 0..ne {
+                counts[l * ne + e] = 1.0;
+            }
+        }
+        let slot_of = HashMap::new();
+        // Class 0 has ZERO free slots; class 1 has 3 free slots.
+        let free = vec![vec![], vec![10, 11, 12]];
+        let (picks, ahead) = warm_picks_w(&|k| counts[k], &exp_sizes, ne, &dense, &layer_class, &slot_of, 4, free);
+        assert_eq!(picks.len(), 3, "must fill all 3 free slots in class 1 despite >max denser class 0 candidates");
+        for &(key, _slot) in &picks {
+            assert_eq!(layer_class[key / ne], 1);
+        }
+        assert_eq!(ahead.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod global_slot_tests {
+    use super::*;
+
+    fn equal_vram_counts(layer_class: &[usize], class_size: &[u64], ne: usize, free: u64) -> Vec<usize> {
+        let nl = layer_class.len();
+        class_size
+            .iter()
+            .enumerate()
+            .map(|(ci, &cs)| {
+                let lc = layer_class.iter().filter(|&&x| x == ci).count();
+                let share = free * lc as u64 / nl as u64;
+                ((share / cs.max(1)) as usize).min(lc * ne)
+            })
+            .collect()
+    }
+
+    fn captured_mass(usage: &[f32], dense: &[bool], layer_class: &[usize], ne: usize, counts: &[usize]) -> f64 {
+        let mut total = 0.0f64;
+        for (ci, &cap) in counts.iter().enumerate() {
+            let mut vals: Vec<f32> = Vec::new();
+            for l in 0..dense.len() {
+                if !dense[l] && layer_class[l] == ci {
+                    vals.extend_from_slice(&usage[l * ne..(l + 1) * ne]);
+                }
+            }
+            vals.sort_by(|a, b| b.total_cmp(a));
+            total += vals.into_iter().take(cap).map(|x| x as f64).sum::<f64>();
+        }
+        total
+    }
+
+    #[test]
+    fn global_slots_env_parsing_defaults_off() {
+        assert!(!global_slots_parse(None));
+        for v in ["", "0", "false", "OFF", " no "] {
+            assert!(!global_slots_parse(Some(v)), "expected off for {v:?}");
+        }
+        for v in ["1", "true", "on", " TRUE ", "On"] {
+            assert!(global_slots_parse(Some(v)), "expected on for {v:?}");
+        }
+    }
+
+    #[test]
+    fn global_slot_counts_strictly_dominates_equal_vram_partition() {
+        // 2 classes: 4 light layers (1 MiB) and 4 heavy layers (1.5 MiB), 16 experts each.
+        let ne = 16usize;
+        let dense = vec![false; 8];
+        let class_size = vec![1u64 << 20, 3u64 << 19]; // 1 MiB, 1.5 MiB
+        let layer_class = vec![0, 0, 0, 0, 1, 1, 1, 1];
+        let mut usage = vec![0.0f32; 8 * ne];
+        // Light layers have skewed hot experts; heavy layers have flatter, colder tail.
+        for l in 0..4 {
+            for e in 0..ne {
+                usage[l * ne + e] = if e < 12 { 10.0 + (12 - e) as f32 } else { 0.5 };
+            }
+        }
+        for l in 4..8 {
+            for e in 0..ne {
+                usage[l * ne + e] = if e < 4 { 12.0 } else { 1.0 };
+            }
+        }
+        let free = 48u64 << 20; // 48 MiB
+        let eq = equal_vram_counts(&layer_class, &class_size, ne, free);
+        let opt = global_slot_counts(&usage, &dense, &layer_class, &class_size, ne, free).unwrap();
+        assert_eq!(eq, vec![24, 16]);
+        // Budget & per-class capacity invariants.
+        let spent: u64 = opt.iter().zip(&class_size).map(|(&n, &cs)| n as u64 * cs).sum();
+        assert!(spent <= free);
+        assert!(opt[0] <= 4 * ne && opt[1] <= 4 * ne);
+        // Light class gets ALL 48 hot experts (12*4) because density >= 10/1.0 > 1/1.5;
+        // heavy class gets only its 16 hot experts (4*4); wait budget=48 MiB => 48*1 > 24+24.
+        // Actually light has 48 hot @ 10..21 hits/MiB, heavy has 16 hot @ 8 hits/MiB => opt == [48, 0].
+        assert_eq!(opt, vec![48, 0]);
+        let eq_mass = captured_mass(&usage, &dense, &layer_class, ne, &eq);
+        let opt_mass = captured_mass(&usage, &dense, &layer_class, ne, &opt);
+        assert!(opt_mass > eq_mass, "opt_mass={opt_mass} must exceed eq_mass={eq_mass}");
+
+        // Deterministic repeat.
+        assert_eq!(global_slot_counts(&usage, &dense, &layer_class, &class_size, ne, free), Some(opt));
+    }
+
+    #[test]
+    fn global_slot_counts_skips_dense_and_fills_residual_bytes() {
+        let ne = 4usize;
+        let dense = vec![true, false, false];
+        let class_size = vec![1u64 << 20, 2u64 << 20];
+        let layer_class = vec![0, 0, 1];
+        let mut usage = vec![0.0f32; 3 * ne];
+        // Dense layer 0 has huge usage that MUST be ignored.
+        for e in 0..ne {
+            usage[e] = 1000.0;
+        }
+        // Layer 1 (class 0, 1 MiB): 2 hot (5/MiB), 2 cold (1/MiB).
+        usage[ne] = 5.0;
+        usage[ne + 1] = 5.0;
+        usage[ne + 2] = 1.0;
+        usage[ne + 3] = 1.0;
+        // Layer 2 (class 1, 2 MiB): 1 hot (6/MiB), 3 cold (0.5/MiB).
+        usage[2 * ne] = 12.0;
+        usage[2 * ne + 1] = 1.0;
+        usage[2 * ne + 2] = 1.0;
+        usage[2 * ne + 3] = 1.0;
+
+        // Free = 5 MiB: picks class 1 (2 MiB, d=6), then 2x class 0 (2 MiB, d=5),
+        // leaving 1 MiB residual which packs 1x class 0 (d=1). Total = [3, 1].
+        let got = global_slot_counts(&usage, &dense, &layer_class, &class_size, ne, 5u64 << 20).unwrap();
+        assert_eq!(got, vec![3, 1]);
+        assert!(got[0] <= ne); // Dense layer 0 excluded from class 0 cap.
+    }
+
+    #[test]
+    fn global_slot_counts_returns_none_on_invalid_or_empty_usage() {
+        let dense = vec![false; 2];
+        let class_size = vec![1u64 << 20, 2u64 << 20];
+        let layer_class = vec![0, 1];
+        assert_eq!(global_slot_counts(&[], &dense, &layer_class, &class_size, 2, 4u64 << 20), None);
+        assert_eq!(global_slot_counts(&[0.0; 4], &dense, &layer_class, &class_size, 2, 4u64 << 20), None);
+        assert_eq!(global_slot_counts(&[1.0, f32::NAN, 1.0, 1.0], &dense, &layer_class, &class_size, 2, 4u64 << 20), None);
+        assert_eq!(global_slot_counts(&[1.0, -0.5, 1.0, 1.0], &dense, &layer_class, &class_size, 2, 4u64 << 20), None);
+        assert_eq!(global_slot_counts(&[1.0; 4], &dense, &layer_class, &class_size, 2, 512u64 << 10), None);
+        assert_eq!(global_slot_counts(&[1.0; 4], &dense, &layer_class, &class_size, 2, 0), None);
+    }
 }
 

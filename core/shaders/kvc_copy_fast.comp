@@ -1,0 +1,107 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+// Flattened K+V persistent KV-block copy with TPG=16 (default) or 32 threads per task.
+// For standard head geometry (nv = 136 uvec4s per K or V block), flattening K+V gives
+// 272 uvec4s = 16 * 17 EXACTLY, eliminating the 87.5% tail waste of kvc_copy_t64 where
+// 56/64 threads went idle on the final 8 uvec4s. Every iteration keeps full 128B-aligned
+// coalesced PCIe reads/writes in flight across both K and V.
+// Exact same push constant and buffer layout as kvc_copy_new.comp.
+layout(local_size_x = 256) in;
+
+#ifndef KVC_TPG
+#define KVC_TPG 16u
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    U32 kc;
+    U32 vc;
+    U32 kg;
+    U32 vg;
+    U32 tasks; // u32[4*S] (slot, block) pairs
+    U32 cnt;   // u32[3]: tasks count, overflow next, hits
+    uint pt;
+    uint n_kv;
+    uint hw;
+} p;
+
+const uint MAX_TASKS = 8208u;
+const uint TPG = KVC_TPG;
+const uint GROUPS = 256u / TPG;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gi = tid / TPG;
+    uint lane = tid - gi * TPG;
+    uint n = min(p.cnt.v[0], MAX_TASKS);
+    uint rw = p.n_kv * p.hw;
+    uint total = 4u * rw;
+    uint task_stride = gl_NumWorkGroups.x * GROUPS;
+
+    if ((rw & 3u) == 0u) {
+        uint nv = total >> 2u;
+        uint nv2 = nv << 1u;
+        V4 kdst = V4(uvec2(p.kg));
+        V4 vdst = V4(uvec2(p.vg));
+        for (uint t = gl_WorkGroupID.x * GROUPS + gi; t < n; t += task_stride) {
+            uint slot = p.tasks.v[2u * t];
+            uint b = p.tasks.v[2u * t + 1u];
+            uint kpos = b * 4u;
+            uint pg = kpos / p.pt;
+            V4 ks = V4(uvec2(p.kc.v[2u * pg], p.kc.v[2u * pg + 1u]));
+            V4 vs = V4(uvec2(p.vc.v[2u * pg], p.vc.v[2u * pg + 1u]));
+            uint s4 = ((kpos % p.pt) * rw) >> 2u;
+            uint d4 = (slot * total) >> 2u;
+            uint i = lane;
+            for (; i + TPG < nv2; i += 2u * TPG) {
+                uint i0 = i;
+                uint i1 = i + TPG;
+                bool is_v0 = i0 >= nv;
+                bool is_v1 = i1 >= nv;
+                uint o0 = is_v0 ? (i0 - nv) : i0;
+                uint o1 = is_v1 ? (i1 - nv) : i1;
+                V4 s0 = is_v0 ? vs : ks;
+                V4 d0 = is_v0 ? vdst : kdst;
+                V4 s1 = is_v1 ? vs : ks;
+                V4 d1 = is_v1 ? vdst : kdst;
+                uvec4 x0 = s0.v[s4 + o0];
+                uvec4 x1 = s1.v[s4 + o1];
+                d0.v[d4 + o0] = x0;
+                d1.v[d4 + o1] = x1;
+            }
+            for (; i < nv2; i += TPG) {
+                bool is_v = i >= nv;
+                uint oo = is_v ? (i - nv) : i;
+                V4 ss = is_v ? vs : ks;
+                V4 dd = is_v ? vdst : kdst;
+                dd.v[d4 + oo] = ss.v[s4 + oo];
+            }
+        }
+    } else {
+        uint total2 = total << 1u;
+        for (uint t = gl_WorkGroupID.x * GROUPS + gi; t < n; t += task_stride) {
+            uint slot = p.tasks.v[2u * t];
+            uint b = p.tasks.v[2u * t + 1u];
+            uint kpos = b * 4u;
+            KVP sk = kv_page(p.kc, kpos, p.pt);
+            KVP sv = kv_page(p.vc, kpos, p.pt);
+            uint src0 = (kpos % p.pt) * rw;
+            uint dst0 = slot * total;
+            for (uint i = lane; i < total2; i += TPG) {
+                if (i < total) {
+                    p.kg.v[dst0 + i] = sk.v[src0 + i];
+                } else {
+                    uint o = i - total;
+                    p.vg.v[dst0 + o] = sv.v[src0 + o];
+                }
+            }
+        }
+    }
+}

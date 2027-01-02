@@ -1,0 +1,186 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Pass 1 of GPU top-16 reduction for Turbo draft_cands.
+// Reads logits[n_tok * cols] (FP32) once per token across `parts` workgroups
+// and emits exact top-16 (u32 id, f32 val) pairs per (token, part) using
+// Rust f32::total_cmp descending order with smallest token id winning ties.
+//
+// Dispatch: (parts, n_tok, 1)
+// Output `part`: uvec2[n_tok * parts * 16], each element = (id, floatBitsToUint(val)).
+// Unused slots (when a chunk has < 16 elements) carry id = 0xFFFFFFFFu.
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;      //   0 (8B): logits[n_tok * cols]
+    U32 part;   //   8 (8B): output uvec2[n_tok * parts * 16]
+    uint cols;  //  16 (4B): vocab size (dv)
+    uint parts; //  20 (4B): number of workgroups per token (>= 1)
+} p;
+
+const uint K = 16u;
+const uint CAP = 1280u;
+const uint NONE = 0xFFFFFFFFu;
+
+shared uint sh_k[CAP];
+shared uint sh_i[CAP];
+shared uint sh_cnt;
+shared uint sh_cut_k;
+shared uint sh_cut_i;
+shared uint sh_out_k[K];
+shared uint sh_out_i[K];
+shared uint red_k[32];
+shared uint red_i[32];
+shared uint red_pos[32];
+shared uint red_ok[32];
+
+// Bijective order-preserving map from IEEE-754 f32 bits to u32 matching Rust f32::total_cmp.
+uint total_key(float x) {
+    uint b = floatBitsToUint(x);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+uint inv_total_key(uint k) {
+    return (k & 0x80000000u) != 0u ? (k & 0x7FFFFFFFu) : ~k;
+}
+
+bool better(uint ka, uint ia, uint kb, uint ib) {
+    if (ia == NONE) return false;
+    if (ib == NONE) return true;
+    return ka > kb || (ka == kb && ia < ib);
+}
+
+void compact_top16(uint tid) {
+    uint cnt = sh_cnt;
+    for (uint r = 0u; r < K; r++) {
+        uint lk = 0u;
+        uint li = NONE;
+        uint lp = NONE;
+        for (uint j = tid; j < cnt; j += 256u) {
+            uint id = sh_i[j];
+            if (id != NONE) {
+                uint kk = sh_k[j];
+                if (better(kk, id, lk, li)) {
+                    lk = kk;
+                    li = id;
+                    lp = j;
+                }
+            }
+        }
+        bool lvalid = (li != NONE);
+        bool any_v = subgroupAny(lvalid);
+        uint mk = subgroupMax(lvalid ? lk : 0u);
+        uint mi = subgroupMin((lvalid && lk == mk) ? li : NONE);
+        uint mp = subgroupMin((lvalid && lk == mk && li == mi) ? lp : NONE);
+        if (subgroupElect()) {
+            red_ok[gl_SubgroupID] = any_v ? 1u : 0u;
+            red_k[gl_SubgroupID] = mk;
+            red_i[gl_SubgroupID] = mi;
+            red_pos[gl_SubgroupID] = mp;
+        }
+        barrier();
+        if (tid == 0u) {
+            uint bk = 0u;
+            uint bi = NONE;
+            uint bp = NONE;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                if (red_ok[s] != 0u && better(red_k[s], red_i[s], bk, bi)) {
+                    bk = red_k[s];
+                    bi = red_i[s];
+                    bp = red_pos[s];
+                }
+            }
+            sh_out_k[r] = bk;
+            sh_out_i[r] = bi;
+            if (bp != NONE) {
+                sh_i[bp] = NONE;
+            }
+        }
+        barrier();
+    }
+    if (tid < K) {
+        sh_k[tid] = sh_out_k[tid];
+        sh_i[tid] = sh_out_i[tid];
+    }
+    if (tid == 0u) {
+        uint valid_n = 0u;
+        for (uint r = 0u; r < K; r++) {
+            if (sh_out_i[r] != NONE) valid_n++;
+        }
+        sh_cnt = K;
+        if (valid_n == K) {
+            sh_cut_k = sh_out_k[K - 1u];
+            sh_cut_i = sh_out_i[K - 1u];
+        } else {
+            sh_cut_k = 0u;
+            sh_cut_i = NONE;
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint pid = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint chunk = (p.cols + p.parts - 1u) / p.parts;
+    uint c0 = pid * chunk;
+    uint c1 = min(c0 + chunk, p.cols);
+    uint row_base = tok * p.cols;
+
+    if (tid == 0u) {
+        sh_cnt = 0u;
+        sh_cut_k = 0u;
+        sh_cut_i = NONE;
+    }
+    barrier();
+
+    for (uint base = c0; base < c1; base += 256u) {
+        uint idx = base + tid;
+        bool cand = false;
+        uint key = 0u;
+        if (idx < c1) {
+            key = total_key(p.x.v[row_base + idx]);
+            cand = better(key, idx, sh_cut_k, sh_cut_i);
+        }
+        uvec4 b = subgroupBallot(cand);
+        uint w_cnt = subgroupBallotBitCount(b);
+        uint w_off = 0u;
+        if (w_cnt > 0u) {
+            if (subgroupElect()) {
+                w_off = atomicAdd(sh_cnt, w_cnt);
+            }
+            w_off = subgroupBroadcastFirst(w_off);
+            if (cand) {
+                uint pos = w_off + subgroupBallotExclusiveBitCount(b);
+                sh_k[pos] = key;
+                sh_i[pos] = idx;
+            }
+        }
+        barrier();
+        if (sh_cnt + 256u > CAP) {
+            compact_top16(tid);
+        }
+    }
+
+    if (sh_cnt > 0u) {
+        compact_top16(tid);
+    }
+
+    if (tid < K) {
+        uint id = (sh_cnt > 0u) ? sh_out_i[tid] : NONE;
+        uint val_bits = (id != NONE) ? inv_total_key(sh_out_k[tid]) : 0u;
+        uint out_idx = ((tok * p.parts + pid) * K + tid) * 2u;
+        p.part.v[out_idx] = id;
+        p.part.v[out_idx + 1u] = val_bits;
+    }
+}

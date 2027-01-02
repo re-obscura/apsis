@@ -1,0 +1,85 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Lossless GDN lazy replay on partial reject (acc < k).
+// Replays exact steps t = 0..n_steps-1 (pass n_steps = acc + 1) starting from
+// `state_in` (state_a) using compact `save_qkv` + `save_ba` captured by
+// gdn_step_lazy.comp, matching gdn_step.comp's exact FP32 arithmetic order
+// bit-for-bit. Writes ONLY the committed state to `state_out`.
+//
+// Dispatch: (v_heads * d / 32, 1, 1)  [d == 128]
+// Push constant size: 72 bytes.
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32R state_in;   //   0 (8B): initial state_a [v_heads * d * d]
+    F32 state_out;   //   8 (8B): committed output state [v_heads * d * d] (may alias state_in or state_b)
+    F32R save_qkv;   //  16 (8B): saved mixed qkv [n_steps * qkv_stride]
+    F32R save_ba;    //  24 (8B): saved beta/alpha [n_steps * ba_stride]
+    F32R a_neg;      //  32 (8B): ssm_a [v_heads]
+    F32R dt;         //  40 (8B): ssm_dt.bias [v_heads]
+    uint d;          //  48 (4B): 128
+    uint k_heads;    //  52 (4B)
+    uint v_heads;    //  56 (4B)
+    uint n_steps;    //  60 (4B): number of steps to replay (acc + 1)
+    uint qkv_stride; //  64 (4B)
+    uint ba_stride;  //  68 (4B)
+} p;
+
+const uint R = 32u;
+
+shared float ks[128];
+shared float rkv[128];
+
+void main() {
+    uint tiles = p.d / 32u;
+    uint n = gl_WorkGroupID.x / tiles;
+    uint lid = gl_LocalInvocationID.x;
+    uint lc = lid & 31u;
+    uint rg = lid >> 5u;
+    uint j = (gl_WorkGroupID.x % tiles) * 32u + lc;
+    uint d = p.d;
+    uint kh = n % p.k_heads;
+    uint qk = p.k_heads * d;
+    uint sbase = n * d * d;
+    uint r0 = rg * R;
+    float an = p.a_neg.v[n];
+    float dtb = p.dt.v[n];
+
+    float st[R];
+    for (uint i = 0u; i < R; i++) {
+        st[i] = p.state_in.v[sbase + (r0 + i) * d + j];
+    }
+
+    // Exact same FP32 arithmetic order as gdn_step.comp (bit-exact state).
+    for (uint t = 0u; t < p.n_steps; t++) {
+        uint qb = t * p.qkv_stride;
+        barrier();
+        ks[lid] = p.save_qkv.v[qb + qk + kh * d + lid];
+        barrier();
+        uint bb = t * p.ba_stride;
+        float beta = 1.0 / (1.0 + exp(-p.save_ba.v[bb + n]));
+        float x = p.save_ba.v[bb + p.v_heads + n] + dtb;
+        float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        float decay = exp(an * sp);
+        float kv = 0.0;
+        for (uint i = 0u; i < R; i++) kv += st[i] * decay * ks[r0 + i];
+        rkv[lid] = kv;
+        barrier();
+        kv = rkv[lc] + rkv[32u + lc] + rkv[64u + lc] + rkv[96u + lc];
+        float vj = p.save_qkv.v[qb + 2u * qk + n * d + j];
+        float delta = beta * (vj - kv);
+        for (uint i = 0u; i < R; i++) {
+            float s = st[i] * decay + ks[r0 + i] * delta;
+            st[i] = s;
+        }
+    }
+
+    for (uint i = 0u; i < R; i++) {
+        p.state_out.v[sbase + (r0 + i) * d + j] = st[i];
+    }
+}

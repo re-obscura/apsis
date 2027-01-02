@@ -144,7 +144,7 @@ impl GpuModel {
     }
 
 
-    pub(super) fn run_experts(&mut self, l: usize, n: usize, both: Option<B>) {
+    pub(super) fn run_experts(&mut self, l: usize, n: usize, both: Option<B>, pre_shared: Option<B>) {
         let dm = self.dm;
         let (m, bh, yx) = (self.s("m"), self.s("bh"), self.s("yexp"));
         let [kg, kd] = self.exp_kind[l];
@@ -154,29 +154,61 @@ impl GpuModel {
         let tab = self.zs.as_ref().unwrap().tab;
         if let Some(o) = both {
             let dp4a_on = self.g.moe_dp4a && crate::config::moe_dp4a();
-            let use_dp4a_gu = dp4a_on && kg == 8 && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
-            let use_dp4a_dn = dp4a_on && kd == 8 && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
-            let p = Push::new().addr(tab.a).addr(o.a).u32(n as u32).u32(dm.nu as u32).u32(ts as u32);
-            self.g.dispatch("share1", &p, 1);
-            if use_dp4a_gu {
-                let (mq, md, ms) = (self.s("mq"), self.s("md"), self.s("ms"));
-                let total = n * dm.h / 32;
-                let pq = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32).u32(dm.h as u32);
-                self.g.dispatch("q8rows", &pq, groups(total, 32));
+            let rpw_gu = rows_gu();
+            let rpw_dn = rows_dn();
+            let gu_dp4a = dp4a_pipe_rows("moen_gu", kg, n, rpw_gu);
+            let dn_dp4a = dp4a_pipe_rows("moen_down", kd, n, rpw_dn);
+            let use_dp4a_gu = dp4a_on && !gu_dp4a.is_empty() && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
+            let use_dp4a_dn = dp4a_on && !dn_dp4a.is_empty() && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
+            let cached_q8 = self.m_q8.filter(|&(ma, cn, _, _, _)| ma == m.a && cn == n).map(|(_, _, q, d, _)| (q, d));
+            if pre_shared.is_none() {
+                let p = Push::new().addr(tab.a).addr(o.a).u32(n as u32).u32(dm.nu as u32).u32(ts as u32);
+                self.g.dispatch("share1", &p, 1);
             }
-            self.g.barrier();
+            let (mq_a, md_a, need_bar) = if use_dp4a_gu {
+                if let Some((q, d)) = cached_q8 {
+                    (q, d, pre_shared.is_none())
+                } else {
+                    let (mq, md, ms) = (self.s("mq"), self.s("md"), self.s("ms"));
+                    let total = n * dm.h / 32;
+                    let pq = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32).u32(dm.h as u32);
+                    self.g.dispatch("q8rows", &pq, groups(total, 32));
+                    (mq.a, md.a, true)
+                }
+            } else {
+                (0, 0, pre_shared.is_none())
+            };
+            if need_bar {
+                self.g.barrier();
+            }
             if use_dp4a_gu {
-                let (mq, md) = (self.s("mq"), self.s("md"));
-                let p = Push::new().addr(o.a).addr(mq.a).addr(md.a).addr(o.at(512)).addr(bh.a).addr(grid).addr(self.ebias).u32(dm.h as u32).u32(dm.ff as u32).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                self.g.dispatch2(dp4a_pipe("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+                let p = Push::new().addr(o.a).addr(mq_a).addr(md_a).addr(o.at(512)).addr(bh.a).addr(grid).addr(self.ebias).u32(dm.h as u32).u32(dm.ff as u32).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                if let Some(ind) = pre_shared {
+                    self.g.dispatch_indirect(gu_dp4a, ind.b, 0, &p);
+                } else {
+                    self.g.dispatch2(gu_dp4a, &p, groups(dm.ff, rpw_gu as usize), (n * dm.nu) as u32);
+                }
             } else {
                 let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+                if let Some(ind) = pre_shared {
+                    self.g.dispatch_indirect(expert_pipe_n("moen_gu", kg, n), ind.b, 0, &p);
+                } else {
+                    self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+                }
             }
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(bh.a).addr(yx.a).addr(o.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            let dn_pipe = if use_dp4a_dn { dp4a_pipe("moen_down", kd, n) } else { expert_pipe_n("moen_down", kd, n) };
-            self.g.dispatch2(dn_pipe, &p, groups(dm.h, 16), (n * dm.nu) as u32);
+            if use_dp4a_dn {
+                if let Some(ind) = pre_shared {
+                    self.g.dispatch_indirect(dn_dp4a, ind.b, 12, &p);
+                } else {
+                    self.g.dispatch2(dn_dp4a, &p, groups(dm.h, rpw_dn as usize), (n * dm.nu) as u32);
+                }
+            } else if let Some(ind) = pre_shared {
+                self.g.dispatch_indirect(expert_pipe_n("moen_down", kd, n), ind.b, 12, &p);
+            } else {
+                self.g.dispatch2(expert_pipe_n("moen_down", kd, n), &p, groups(dm.h, 16), (n * dm.nu) as u32);
+            }
         }
         let alone = if both.is_some() { 0 } else { n };
         for t in 0..alone {
@@ -371,8 +403,8 @@ impl GpuModel {
         if items > 0 {
             let int8 = self.g.dot8 && crate::config::dot8() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             let dp4a_on = !int8 && self.g.moe_dp4a && crate::config::moe_dp4a();
-            let use_dp4a_gu = dp4a_on && kg == 8 && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
-            let use_dp4a_dn = dp4a_on && kd == 8 && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
+            let use_dp4a_gu = dp4a_on && !dp4a_pipe("moen_gu", kg, n).is_empty() && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
+            let use_dp4a_dn = dp4a_on && !dp4a_pipe("moen_down", kd, n).is_empty() && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
             self.g.update_u32(meta.b, 0, &self.moe_tab);
             self.g.update_u32(meta.b, (ho.pairs * 4) as u64, &self.moe_pairs);
             let pw_bytes: &[u8] = unsafe { std::slice::from_raw_parts(self.moe_pw.as_ptr() as *const u8, self.moe_pw.len() * 4) };

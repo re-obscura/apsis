@@ -1,0 +1,282 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Decode-only sparse Q8 KV attention using INT8 DP4A for Q.K and coalesced
+// 4-byte vectorized P.V loads. Drop-in ABI replacement for attn_batch_part.comp
+// when kvq != 0 && hd <= 256 (multiple of 32) && group <= 8 && split <= 64.
+// Exact same output layout `part` so attn_comb.comp runs unmodified.
+//
+// Dispatch: (n_kv * ns, sub, 1)
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+KVP kv_scr(U32 buf, uint row, uint hw) {
+    uvec2 a = uvec2(buf);
+    uint boff = row * hw * 4u;
+    uint lo = a.x + boff;
+    a.y += lo < a.x ? 1u : 0u;
+    a.x = lo;
+    return KVP(a);
+}
+
+layout(push_constant) uniform P {
+    F32 q;          //   0 (8B)
+    F32 part;       //   8 (8B)
+    U32 kg;         //  16 (8B)
+    U32 vg;         //  24 (8B)
+    U32 remap;      //  32 (8B)
+    uint pos0;      //  40 (4B)
+    uint n_kv;      //  44 (4B)
+    uint hd;        //  48 (4B)
+    uint group;     //  52 (4B)
+    uint nsel;      //  56 (4B)
+    float scale;    //  60 (4B)
+    uint kvq;       //  64 (4B) must be != 0 (Q8 KV)
+    uint split;     //  68 (4B) <= 64
+    uint ns;        //  72 (4B)
+    uint n_head;    //  76 (4B)
+} p;
+
+const uint G = 8u;
+const uint TK = 64u;
+const uint MAX_QW = 64u;   // hd / 4 for hd <= 256
+const uint MAX_BLK = 8u;   // hd / 32 for hd <= 256
+
+shared uint q_i8[G * MAX_QW];
+shared float q_d[G * MAX_BLK];
+shared uint k_row[TK];
+shared float ps[G * TK];
+shared float mrun[G];
+shared float lrun[G];
+// Reusable reduction scratch: 2 heads x 1024 floats = 8 KB (exact for hd=128 (8x128) and hd=256 (4x256)).
+shared float pv_red[2u * 1024u];
+
+uint pack4_i8(vec4 a, float inv) {
+    ivec4 q = clamp(ivec4(roundEven(a * inv)), ivec4(-127), ivec4(127));
+    return (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u)
+         | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+}
+
+void main() {
+    uint tk = gl_WorkGroupID.y;
+    uint kvh = gl_WorkGroupID.x / p.ns;
+    uint sp = gl_WorkGroupID.x % p.ns;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = p.pos0 + tk;
+    uint nk = p.nsel * 4u + (pos & 3u) + 1u;
+    uint k0 = sp * p.split;
+    uint k1 = min(k0 + p.split, nk);
+    uint cnt = k1 > k0 ? k1 - k0 : 0u;
+    uint stride = p.hd + 2u;
+    uint token_base = tk * (p.n_head * p.ns * stride);
+
+    if (cnt == 0u) {
+        for (uint h = 0u; h < p.group; h++) {
+            uint pb = token_base + ((kvh * p.group + h) * p.ns + sp) * stride;
+            if (tid == 0u) {
+                p.part.v[pb] = -3.0e38;
+                p.part.v[pb + 1u] = 0.0;
+            }
+            if (tid < p.hd) {
+                p.part.v[pb + 2u + tid] = 0.0;
+            }
+        }
+        return;
+    }
+
+    uint hw = kv_words(p.hd, 1u);
+    uint qw = p.hd >> 2u;
+    uint nblk = p.hd >> 5u;
+    uint h0 = kvh * p.group;
+
+    // (a) Quantize G query heads to Q8_0 in shared memory: 8 lanes per 32-dim block.
+    // Total lanes needed = G * nblk * 8 (256 for hd=128, 512 for hd=256).
+    uint q_lanes = G * nblk * 8u;
+    for (uint i = tid; i < q_lanes; i += 256u) {
+        uint hb = i >> 3u;
+        uint w8 = i & 7u;
+        uint h = hb / nblk;
+        uint blk = hb - h * nblk;
+        uint d = blk * 32u + w8 * 4u;
+        vec4 a = vec4(0.0);
+        if (h < p.group) {
+            uint qb = (tk * p.n_head + h0 + h) * p.hd + d;
+            a = vec4(p.q.v[qb], p.q.v[qb + 1u], p.q.v[qb + 2u], p.q.v[qb + 3u]);
+        }
+        float am = max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w)));
+        am = max(am, subgroupShuffleXor(am, 4u));
+        am = max(am, subgroupShuffleXor(am, 2u));
+        am = max(am, subgroupShuffleXor(am, 1u));
+        float dd = am / 127.0;
+        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+        q_i8[h * MAX_QW + blk * 8u + w8] = pack4_i8(a, inv);
+        if (w8 == 0u) {
+            q_d[h * MAX_BLK + blk] = dd;
+        }
+    }
+
+    // (c) Cache resolved K/V row indices for this split in shared memory.
+    if (tid < cnt) {
+        uint jx = k0 + tid;
+        uint rb = tk * (p.nsel + 1u);
+        uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2u)] : p.remap.v[rb + p.nsel];
+        uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+        k_row[tid] = (slot * 4u + r) * p.n_kv + kvh;
+    }
+    barrier();
+
+    // (b) Q.K via INT8 DP4A with 8 lanes per key (100% coalesced 32B sector K loads).
+    // Each K word is loaded once and dotted against all G=8 query heads.
+    uint kgroup = tid >> 3u; // 0..31
+    uint kl = tid & 7u;      // 0..7 (maps to 8 u32 words = 32 dims per block)
+    for (uint pass = 0u; pass < 2u; pass++) {
+        uint jj = kgroup + pass * 32u;
+        bool valid = jj < cnt;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        if (valid) {
+            KVP kr = kv_scr(p.kg, k_row[jj], hw);
+            for (uint blk = 0u; blk < nblk; blk++) {
+                int kw = int(kr.v[blk * 8u + kl]);
+                float ksc = kv_scale(kr, 0u, p.hd, blk);
+                uint qoff = blk * 8u + kl;
+                int b0 = dotPacked4x8EXT(kw, int(q_i8[0u * MAX_QW + qoff]));
+                int b1 = dotPacked4x8EXT(kw, int(q_i8[1u * MAX_QW + qoff]));
+                int b2 = dotPacked4x8EXT(kw, int(q_i8[2u * MAX_QW + qoff]));
+                int b3 = dotPacked4x8EXT(kw, int(q_i8[3u * MAX_QW + qoff]));
+                int b4 = dotPacked4x8EXT(kw, int(q_i8[4u * MAX_QW + qoff]));
+                int b5 = dotPacked4x8EXT(kw, int(q_i8[5u * MAX_QW + qoff]));
+                int b6 = dotPacked4x8EXT(kw, int(q_i8[6u * MAX_QW + qoff]));
+                int b7 = dotPacked4x8EXT(kw, int(q_i8[7u * MAX_QW + qoff]));
+                b0 = subgroupClusteredAdd(b0, 8u);
+                b1 = subgroupClusteredAdd(b1, 8u);
+                b2 = subgroupClusteredAdd(b2, 8u);
+                b3 = subgroupClusteredAdd(b3, 8u);
+                b4 = subgroupClusteredAdd(b4, 8u);
+                b5 = subgroupClusteredAdd(b5, 8u);
+                b6 = subgroupClusteredAdd(b6, 8u);
+                b7 = subgroupClusteredAdd(b7, 8u);
+                if (kl == 0u) {
+                    a0 += float(b0) * (ksc * q_d[0u * MAX_BLK + blk]);
+                    a1 += float(b1) * (ksc * q_d[1u * MAX_BLK + blk]);
+                    a2 += float(b2) * (ksc * q_d[2u * MAX_BLK + blk]);
+                    a3 += float(b3) * (ksc * q_d[3u * MAX_BLK + blk]);
+                    a4 += float(b4) * (ksc * q_d[4u * MAX_BLK + blk]);
+                    a5 += float(b5) * (ksc * q_d[5u * MAX_BLK + blk]);
+                    a6 += float(b6) * (ksc * q_d[6u * MAX_BLK + blk]);
+                    a7 += float(b7) * (ksc * q_d[7u * MAX_BLK + blk]);
+                }
+            }
+        }
+        if (kl == 0u) {
+            ps[0u * TK + jj] = valid ? a0 * p.scale : -3.0e38;
+            ps[1u * TK + jj] = valid ? a1 * p.scale : -3.0e38;
+            ps[2u * TK + jj] = valid ? a2 * p.scale : -3.0e38;
+            ps[3u * TK + jj] = valid ? a3 * p.scale : -3.0e38;
+            ps[4u * TK + jj] = valid ? a4 * p.scale : -3.0e38;
+            ps[5u * TK + jj] = valid ? a5 * p.scale : -3.0e38;
+            ps[6u * TK + jj] = valid ? a6 * p.scale : -3.0e38;
+            ps[7u * TK + jj] = valid ? a7 * p.scale : -3.0e38;
+        }
+    }
+    barrier();
+
+    // Fused warp-per-head softmax max, exp, and sum (single barrier).
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    float s_lo = lane < cnt ? ps[warp * TK + lane] : -3.0e38;
+    float s_hi = (lane + 32u) < cnt ? ps[warp * TK + lane + 32u] : -3.0e38;
+    float mx = subgroupMax(max(s_lo, s_hi));
+    float e_lo = lane < cnt ? exp(s_lo - mx) : 0.0;
+    float e_hi = (lane + 32u) < cnt ? exp(s_hi - mx) : 0.0;
+    ps[warp * TK + lane] = e_lo;
+    ps[warp * TK + lane + 32u] = e_hi;
+    float ls = subgroupAdd(e_lo + e_hi);
+    if (lane == 0u) {
+        mrun[warp] = mx;
+        lrun[warp] = ls;
+    }
+    barrier();
+
+    // Vectorized coalesced P.V: 4 dims (1 u32 word) per lane, 1 fp16 scale unpack per 32 dims.
+    // For hd <= 128 (qw <= 32): 8 groups of 32 threads (each group = 1 warp).
+    // For hd > 128  (qw <= 64): 4 groups of 64 threads (each group = 2 warps).
+    uint gsize = (qw <= 32u) ? 32u : 64u;
+    uint kgroups = 256u / gsize;
+    uint kg = tid / gsize;
+    uint d4 = tid % gsize;
+    bool dlive = d4 < qw;
+    uint vblk = d4 >> 3u;
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+    vec4 acc4 = vec4(0.0), acc5 = vec4(0.0), acc6 = vec4(0.0), acc7 = vec4(0.0);
+    if (dlive) {
+        for (uint k = kg; k < cnt; k += kgroups) {
+            KVP vr = kv_scr(p.vg, k_row[k], hw);
+            vec4 vv = kv_q4(vr.v[d4]) * kv_scale(vr, 0u, p.hd, vblk);
+            acc0 += ps[0u * TK + k] * vv;
+            acc1 += ps[1u * TK + k] * vv;
+            acc2 += ps[2u * TK + k] * vv;
+            acc3 += ps[3u * TK + k] * vv;
+            acc4 += ps[4u * TK + k] * vv;
+            acc5 += ps[5u * TK + k] * vv;
+            acc6 += ps[6u * TK + k] * vv;
+            acc7 += ps[7u * TK + k] * vv;
+        }
+    }
+
+    // Write mrun/lrun headers once.
+    if (tid < p.group) {
+        uint pb = token_base + ((kvh * p.group + tid) * p.ns + sp) * stride;
+        p.part.v[pb] = mrun[tid];
+        p.part.v[pb + 1u] = lrun[tid];
+    }
+
+    // Reduce across `kgroups` in 4 passes of 2 heads (8 KB scratch).
+    uint hd_slot = (gsize == 32u) ? 128u : 256u;
+    for (uint hb = 0u; hb < p.group; hb += 2u) {
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        if (hb == 0u)      { a0 = acc0; a1 = acc1; }
+        else if (hb == 2u) { a0 = acc2; a1 = acc3; }
+        else if (hb == 4u) { a0 = acc4; a1 = acc5; }
+        else               { a0 = acc6; a1 = acc7; }
+        if (dlive) {
+            uint base0 = kg * hd_slot + d4 * 4u;
+            uint base1 = 1024u + base0;
+            pv_red[base0]      = a0.x; pv_red[base0 + 1u] = a0.y;
+            pv_red[base0 + 2u] = a0.z; pv_red[base0 + 3u] = a0.w;
+            pv_red[base1]      = a1.x; pv_red[base1 + 1u] = a1.y;
+            pv_red[base1 + 2u] = a1.z; pv_red[base1 + 3u] = a1.w;
+        }
+        barrier();
+        if (tid < p.hd) {
+            float s0 = 0.0;
+            float s1 = 0.0;
+            for (uint g = 0u; g < kgroups; g++) {
+                s0 += pv_red[g * hd_slot + tid];
+                s1 += pv_red[1024u + g * hd_slot + tid];
+            }
+            uint pb0 = token_base + ((kvh * p.group + hb) * p.ns + sp) * stride;
+            p.part.v[pb0 + 2u + tid] = s0;
+            if (hb + 1u < p.group) {
+                uint pb1 = token_base + ((kvh * p.group + hb + 1u) * p.ns + sp) * stride;
+                p.part.v[pb1 + 2u + tid] = s1;
+            }
+        }
+        if (hb + 2u < p.group) {
+            barrier();
+        }
+    }
+}

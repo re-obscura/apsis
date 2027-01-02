@@ -801,125 +801,135 @@ impl Model {
             // most threads idle: split every token task until there are ~8 tasks
             // per worker. Rows are independent, so this only changes who
             // computes which (pair, row), never the result.
-            let np_mul = std::env::var("LMX_EXPNP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).max(1);
+            let np_mul = std::env::var("LMX_EXPNP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).max(1);
             let target = (pool.size() * np_mul).max(ntasks0);
             let npart = target.div_ceil(ntasks0.max(1)).clamp(1, ff.min(hid));
             let ntasks = ntasks0 * npart;
-            let mid_ptr = OutPtr(s.mid.as_mut_ptr());
+            let dkp = kernels::k_path(down_w.ty, ff);
+            let dq8 = !dkp && kernels::needs_q8(down_w.ty);
+            if dkp {
+                s.qmidk.resize_with(np, || kernels::Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() });
+            } else if dq8 {
+                s.qmid.resize_with(np, || Some(kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() }));
+                for p in 0..np {
+                    if s.qmid[p].is_none() {
+                        s.qmid[p] = Some(kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() });
+                    }
+                }
+            }
+            unsafe { scratch_len(&mut s.outs, np * hid) };
+            struct RawMut<T>(*mut T);
+            unsafe impl<T> Send for RawMut<T> {}
+            unsafe impl<T> Sync for RawMut<T> {}
+            impl<T> RawMut<T> {
+                #[inline(always)]
+                fn as_ptr(&self) -> *mut T {
+                    self.0
+                }
+            }
+            let mid_mut = RawMut(s.mid.as_mut_ptr());
+            let qmidk_mut = RawMut(s.qmidk.as_mut_ptr());
+            let qmid_mut = RawMut(s.qmid.as_mut_ptr());
+            let out_ptr = OutPtr(s.outs.as_mut_ptr());
             let offs = &s.offs;
             let order = &s.order;
             let chunks = &s.chunks;
-            pool.run(ntasks, |task| {
-                let ti = task / npart;
-                let part = task % npart;
-                let mut j = 0;
-                while chunks[j + 1] <= ti {
-                    j += 1;
-                }
-                let gi = order[j];
-                let (ex, list) = &groups[gi];
-                let ts = (ti - chunks[j]) * TG;
-                let te = (ts + TG).min(list.len());
-                let nt = te - ts;
-                let bias = eb.get(gi).and_then(|o| o.as_ref());
-                let r0 = ff * part / npart;
-                let r1 = ff * (part + 1) / npart;
-                if kp {
-                    let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| &qxk[list[ts + i % nt].0]);
-                    let mut gv = [0f32; TG];
-                    let mut uv = [0f32; TG];
-                    for r in r0..r1 {
-                        kernels::dot_k_multi(gate_w.ty, gate_w.row(ex * ff + r), &qks[..nt], &mut gv[..nt]);
-                        kernels::dot_k_multi(up_w.ty, up_w.row(ex * ff + r), &qks[..nt], &mut uv[..nt]);
-                        let (bg, bu) = match bias {
-                            Some(b) => (b[0][r], b[1][r]),
-                            None => (0.0, 0.0),
-                        };
-                        for i in 0..nt {
-                            let v = self.act(gv[i] + bg, uv[i] + bu);
-                            unsafe { mid_ptr.write((offs[gi] + ts + i) * ff + r, v) };
-                        }
+            let nq = if dkp || dq8 { np } else { 0 };
+            // Single-wakeup 3-phase execution:
+            //   1. gate + up projections -> s.mid
+            //   2. parallel intermediate quantization (s.mid -> s.qmidk / s.qmid)
+            //   3. down projections -> s.outs
+            // All three phases share one pool wakeup and lock-free spin barriers.
+            pool.run_three_phase(
+                ntasks,
+                |task| {
+                    let ti = task / npart;
+                    let part = task % npart;
+                    let mut j = 0;
+                    while chunks[j + 1] <= ti {
+                        j += 1;
                     }
-                } else {
-                    let xs: [&[f32]; TG] = std::array::from_fn(|i| {
-                        let t = list[ts + i % nt].0;
-                        &ms[t * hid..(t + 1) * hid]
-                    });
-                    let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qx[list[ts + i % nt].0].as_ref());
-                    let mut gv = [0f32; TG];
-                    let mut uv = [0f32; TG];
-                    dot_scratch(|scratch| {
+                    let gi = order[j];
+                    let (ex, list) = &groups[gi];
+                    let ts = (ti - chunks[j]) * TG;
+                    let te = (ts + TG).min(list.len());
+                    let nt = te - ts;
+                    let bias = eb.get(gi).and_then(|o| o.as_ref());
+                    let r0 = ff * part / npart;
+                    let r1 = ff * (part + 1) / npart;
+                    if kp {
+                        let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| &qxk[list[ts + i % nt].0]);
+                        let mut gv = [0f32; TG];
+                        let mut uv = [0f32; TG];
                         for r in r0..r1 {
-                            kernels::dot_rows_multi(gate_w.ty, gate_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut gv[..nt], scratch);
-                            kernels::dot_rows_multi(up_w.ty, up_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut uv[..nt], scratch);
+                            kernels::dot_k_multi(gate_w.ty, gate_w.row(ex * ff + r), &qks[..nt], &mut gv[..nt]);
+                            kernels::dot_k_multi(up_w.ty, up_w.row(ex * ff + r), &qks[..nt], &mut uv[..nt]);
                             let (bg, bu) = match bias {
                                 Some(b) => (b[0][r], b[1][r]),
                                 None => (0.0, 0.0),
                             };
                             for i in 0..nt {
                                 let v = self.act(gv[i] + bg, uv[i] + bu);
-                                unsafe { mid_ptr.write((offs[gi] + ts + i) * ff + r, v) };
+                                unsafe { *mid_mut.as_ptr().add((offs[gi] + ts + i) * ff + r) = v };
                             }
                         }
-                    });
-                }
-            });
-            let dkp = kernels::k_path(down_w.ty, ff);
-            s.qmid.clear();
-            s.qmidk.clear();
-            if dkp {
-                s.qmidk.resize_with(np, || kernels::Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() });
-                for p in 0..np {
-                    kernels::quantize_k_into(&s.mid[p * ff..(p + 1) * ff], &mut s.qmidk[p]);
-                }
-            } else if kernels::needs_q8(down_w.ty) {
-                s.qmid.resize_with(np, || None);
-                for p in 0..np {
-                    let slot = s.qmid[p].get_or_insert_with(|| kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() });
-                    kernels::quantize_into(&s.mid[p * ff..(p + 1) * ff], slot);
-                }
-            }
-            let mid = &s.mid;
-            let qmid = &s.qmid;
-            let qmidk = &s.qmidk;
-            unsafe { scratch_len(&mut s.outs, np * hid) };
-            let out_ptr = OutPtr(s.outs.as_mut_ptr());
-            pool.run(ntasks, |task| {
-                let ti = task / npart;
-                let part = task % npart;
-                let mut j = 0;
-                while chunks[j + 1] <= ti {
-                    j += 1;
-                }
-                let gi = order[j];
-                let (ex, _) = &groups[gi];
-                let ts = (ti - chunks[j]) * TG;
-                let te = (ts + TG).min(groups[gi].1.len());
-                let nt = te - ts;
-                let base = offs[gi] + ts;
-                let bias = eb.get(gi).and_then(|o| o.as_ref());
-                let r0 = hid * part / npart;
-                let r1 = hid * (part + 1) / npart;
-                if dkp {
-                    let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| &qmidk[base + i % nt]);
-                    let mut dv = [0f32; TG];
-                    for r in r0..r1 {
-                        kernels::dot_k_multi(down_w.ty, down_w.row(ex * hid + r), &qks[..nt], &mut dv[..nt]);
-                        let bd = match bias {
-                            Some(b) => b[2][r],
-                            None => 0.0,
-                        };
-                        for i in 0..nt {
-                            unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
-                        }
+                    } else {
+                        let xs: [&[f32]; TG] = std::array::from_fn(|i| {
+                            let t = list[ts + i % nt].0;
+                            &ms[t * hid..(t + 1) * hid]
+                        });
+                        let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qx[list[ts + i % nt].0].as_ref());
+                        let mut gv = [0f32; TG];
+                        let mut uv = [0f32; TG];
+                        dot_scratch(|scratch| {
+                            for r in r0..r1 {
+                                kernels::dot_rows_multi(gate_w.ty, gate_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut gv[..nt], scratch);
+                                kernels::dot_rows_multi(up_w.ty, up_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut uv[..nt], scratch);
+                                let (bg, bu) = match bias {
+                                    Some(b) => (b[0][r], b[1][r]),
+                                    None => (0.0, 0.0),
+                                };
+                                for i in 0..nt {
+                                    let v = self.act(gv[i] + bg, uv[i] + bu);
+                                    unsafe { *mid_mut.as_ptr().add((offs[gi] + ts + i) * ff + r) = v };
+                                }
+                            }
+                        });
                     }
-                } else {
-                    let xs: [&[f32]; TG] = std::array::from_fn(|i| &mid[(base + i % nt) * ff..(base + i % nt + 1) * ff]);
-                    let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qmid.get(base + i % nt).and_then(|o| o.as_ref()));
-                    let mut dv = [0f32; TG];
-                    dot_scratch(|scratch| {
+                },
+                nq,
+                |p| {
+                    let row = unsafe { std::slice::from_raw_parts(mid_mut.as_ptr().add(p * ff), ff) };
+                    if dkp {
+                        let dst = unsafe { &mut *qmidk_mut.as_ptr().add(p) };
+                        kernels::quantize_k_into(row, dst);
+                    } else {
+                        let slot = unsafe { (*qmid_mut.as_ptr().add(p)).as_mut().unwrap() };
+                        kernels::quantize_into(row, slot);
+                    }
+                },
+                ntasks,
+                |task| {
+                    let ti = task / npart;
+                    let part = task % npart;
+                    let mut j = 0;
+                    while chunks[j + 1] <= ti {
+                        j += 1;
+                    }
+                    let gi = order[j];
+                    let (ex, _) = &groups[gi];
+                    let ts = (ti - chunks[j]) * TG;
+                    let te = (ts + TG).min(groups[gi].1.len());
+                    let nt = te - ts;
+                    let base = offs[gi] + ts;
+                    let bias = eb.get(gi).and_then(|o| o.as_ref());
+                    let r0 = hid * part / npart;
+                    let r1 = hid * (part + 1) / npart;
+                    if dkp {
+                        let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| unsafe { &*qmidk_mut.as_ptr().add(base + i % nt) });
+                        let mut dv = [0f32; TG];
                         for r in r0..r1 {
-                            kernels::dot_rows_multi(down_w.ty, down_w.row(ex * hid + r), &xs[..nt], &qs[..nt], &mut dv[..nt], scratch);
+                            kernels::dot_k_multi(down_w.ty, down_w.row(ex * hid + r), &qks[..nt], &mut dv[..nt]);
                             let bd = match bias {
                                 Some(b) => b[2][r],
                                 None => 0.0,
@@ -928,9 +938,25 @@ impl Model {
                                 unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
                             }
                         }
-                    });
-                }
-            });
+                    } else {
+                        let xs: [&[f32]; TG] = std::array::from_fn(|i| unsafe { std::slice::from_raw_parts(mid_mut.as_ptr().add((base + i % nt) * ff), ff) });
+                        let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| if dq8 { unsafe { (*qmid_mut.as_ptr().add(base + i % nt)).as_ref() } } else { None });
+                        let mut dv = [0f32; TG];
+                        dot_scratch(|scratch| {
+                            for r in r0..r1 {
+                                kernels::dot_rows_multi(down_w.ty, down_w.row(ex * hid + r), &xs[..nt], &qs[..nt], &mut dv[..nt], scratch);
+                                let bd = match bias {
+                                    Some(b) => b[2][r],
+                                    None => 0.0,
+                                };
+                                for i in 0..nt {
+                                    unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
+                                }
+                            }
+                        });
+                    }
+                },
+            );
             // Combine inline in group order, then token order: every y[t]
             // accumulates in exactly the sequence of the old `ent` list
             // (bit-identical), without a third pool.run or its index arrays.

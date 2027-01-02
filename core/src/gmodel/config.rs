@@ -344,19 +344,146 @@ pub(super) fn cbk_pipe(name: &'static str, kind: u32, n: usize, m4: bool, m5: bo
         .unwrap_or("")
 }
 
-pub fn dp4a_pipe(name: &'static str, kind: u32, n: usize) -> &'static str {
-    if kind != 8u32 || n > 8 {
+pub(super) fn rows_gu() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("LMX_ROWS_GU").ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(8) => 8,
+        Some(64) => 64,
+        _ => 32,
+    })
+}
+
+pub(super) fn rows_dn() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("LMX_ROWS_DN").ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(16) => 16,
+        Some(128) => 128,
+        _ => 64,
+    })
+}
+
+pub fn dp4a_pipe_rows(name: &'static str, kind: u32, n: usize, rpw: u32) -> &'static str {
+    if n > 8 {
         return "";
     }
-    match (name, m4_on() && n <= 4, m5_on() && n == 5) {
-        ("moen_gu", true, _) => "moen_gu_dp4a_m4",
-        ("moen_gu", false, true) => "moen_gu_dp4a_m5",
-        ("moen_gu", false, false) => "moen_gu_dp4a",
-        ("moen_down", true, _) => "moen_down_dp4a_m4",
-        ("moen_down", false, true) => "moen_down_dp4a_m5",
-        ("moen_down", false, false) => "moen_down_dp4a",
+    let m4 = m4_on() && n <= 4;
+    let m5 = m5_on() && n == 5;
+    match (name, kind, rpw, m4, m5) {
+        ("moen_gu", 8, 8, true, _) => "moen_gu_dp4a_m4",
+        ("moen_gu", 8, 8, false, true) => "moen_gu_dp4a_m5",
+        ("moen_gu", 8, 8, false, false) => "moen_gu_dp4a",
+        ("moen_gu", 8, 32, true, _) => "moen_gu_dp4a_r32_m4",
+        ("moen_gu", 8, 32, false, true) => "moen_gu_dp4a_r32_m5",
+        ("moen_gu", 8, 32, false, false) => "moen_gu_dp4a_r32",
+        ("moen_gu", 8, 64, true, _) => "moen_gu_dp4a_r64_m4",
+        ("moen_gu", 8, 64, false, true) => "moen_gu_dp4a_r64_m5",
+        ("moen_gu", 8, 64, false, false) => "moen_gu_dp4a_r64",
+
+        ("moen_gu", 7, 8, true, _) => "moen_gu_dp4a_k7_m4",
+        ("moen_gu", 7, 8, false, true) => "moen_gu_dp4a_k7_m5",
+        ("moen_gu", 7, 8, false, false) => "moen_gu_dp4a_k7",
+        ("moen_gu", 7, 32, true, _) => "moen_gu_dp4a_k7_r32_m4",
+        ("moen_gu", 7, 32, false, true) => "moen_gu_dp4a_k7_r32_m5",
+        ("moen_gu", 7, 32, false, false) => "moen_gu_dp4a_k7_r32",
+        ("moen_gu", 7, 64, true, _) => "moen_gu_dp4a_k7_r64_m4",
+        ("moen_gu", 7, 64, false, true) => "moen_gu_dp4a_k7_r64_m5",
+        ("moen_gu", 7, 64, false, false) => "moen_gu_dp4a_k7_r64",
+
+        ("moen_gu", 6, 8, true, _) => "moen_gu_dp4a_k6_m4",
+        ("moen_gu", 6, 8, false, true) => "moen_gu_dp4a_k6_m5",
+        ("moen_gu", 6, 8, false, false) => "moen_gu_dp4a_k6",
+        ("moen_gu", 6, 32, true, _) => "moen_gu_dp4a_k6_r32_m4",
+        ("moen_gu", 6, 32, false, true) => "moen_gu_dp4a_k6_r32_m5",
+        ("moen_gu", 6, 32, false, false) => "moen_gu_dp4a_k6_r32",
+        ("moen_gu", 6, 64, true, _) => "moen_gu_dp4a_k6_r64_m4",
+        ("moen_gu", 6, 64, false, true) => "moen_gu_dp4a_k6_r64_m5",
+        ("moen_gu", 6, 64, false, false) => "moen_gu_dp4a_k6_r64",
+
+        ("moen_gu", 5, 8, true, _) => "moen_gu_dp4a_k5_m4",
+        ("moen_gu", 5, 8, false, true) => "moen_gu_dp4a_k5_m5",
+        ("moen_gu", 5, 8, false, false) => "moen_gu_dp4a_k5",
+        ("moen_gu", 5, 32, true, _) => "moen_gu_dp4a_k5_r32_m4",
+        ("moen_gu", 5, 32, false, true) => "moen_gu_dp4a_k5_r32_m5",
+        ("moen_gu", 5, 32, false, false) => "moen_gu_dp4a_k5_r32",
+        ("moen_gu", 5, 64, true, _) => "moen_gu_dp4a_k5_r64_m4",
+        ("moen_gu", 5, 64, false, true) => "moen_gu_dp4a_k5_r64_m5",
+        ("moen_gu", 5, 64, false, false) => "moen_gu_dp4a_k5_r64",
+
+        ("moen_gu", 4, 8, true, _) => "moen_gu_dp4a_k4_m4",
+        ("moen_gu", 4, 8, false, true) => "moen_gu_dp4a_k4_m5",
+        ("moen_gu", 4, 8, false, false) => "moen_gu_dp4a_k4",
+        ("moen_gu", 4, 32, true, _) => "moen_gu_dp4a_k4_r32_m4",
+        ("moen_gu", 4, 32, false, true) => "moen_gu_dp4a_k4_r32_m5",
+        ("moen_gu", 4, 32, false, false) => "moen_gu_dp4a_k4_r32",
+        ("moen_gu", 4, 64, true, _) => "moen_gu_dp4a_k4_r64_m4",
+        ("moen_gu", 4, 64, false, true) => "moen_gu_dp4a_k4_r64_m5",
+        ("moen_gu", 4, 64, false, false) => "moen_gu_dp4a_k4_r64",
+
+        ("moen_gu", 17, 8, true, _) => "moen_gu_dp4a_k17_m4",
+        ("moen_gu", 17, 8, false, true) => "moen_gu_dp4a_k17_m5",
+        ("moen_gu", 17, 8, false, false) => "moen_gu_dp4a_k17",
+        ("moen_gu", 17, 32, true, _) => "moen_gu_dp4a_k17_r32_m4",
+        ("moen_gu", 17, 32, false, true) => "moen_gu_dp4a_k17_r32_m5",
+        ("moen_gu", 17, 32, false, false) => "moen_gu_dp4a_k17_r32",
+        ("moen_gu", 17, 64, true, _) => "moen_gu_dp4a_k17_r64_m4",
+        ("moen_gu", 17, 64, false, true) => "moen_gu_dp4a_k17_r64_m5",
+        ("moen_gu", 17, 64, false, false) => "moen_gu_dp4a_k17_r64",
+
+        ("moen_down", 8, 16, true, _) => "moen_down_dp4a_m4",
+        ("moen_down", 8, 16, false, true) => "moen_down_dp4a_m5",
+        ("moen_down", 8, 16, false, false) => "moen_down_dp4a",
+        ("moen_down", 8, 64, true, _) => "moen_down_dp4a_r64_m4",
+        ("moen_down", 8, 64, false, true) => "moen_down_dp4a_r64_m5",
+        ("moen_down", 8, 64, false, false) => "moen_down_dp4a_r64",
+        ("moen_down", 8, 128, true, _) => "moen_down_dp4a_r128_m4",
+        ("moen_down", 8, 128, false, true) => "moen_down_dp4a_r128_m5",
+        ("moen_down", 8, 128, false, false) => "moen_down_dp4a_r128",
+
+        ("moen_down", 7, 16, true, _) => "moen_down_dp4a_k7_m4",
+        ("moen_down", 7, 16, false, true) => "moen_down_dp4a_k7_m5",
+        ("moen_down", 7, 16, false, false) => "moen_down_dp4a_k7",
+        ("moen_down", 7, 64, true, _) => "moen_down_dp4a_k7_r64_m4",
+        ("moen_down", 7, 64, false, true) => "moen_down_dp4a_k7_r64_m5",
+        ("moen_down", 7, 64, false, false) => "moen_down_dp4a_k7_r64",
+        ("moen_down", 7, 128, true, _) => "moen_down_dp4a_k7_r128_m4",
+        ("moen_down", 7, 128, false, true) => "moen_down_dp4a_k7_r128_m5",
+        ("moen_down", 7, 128, false, false) => "moen_down_dp4a_k7_r128",
+
+        ("moen_down", 6, 16, true, _) => "moen_down_dp4a_k6_m4",
+        ("moen_down", 6, 16, false, true) => "moen_down_dp4a_k6_m5",
+        ("moen_down", 6, 16, false, false) => "moen_down_dp4a_k6",
+        ("moen_down", 6, 64, true, _) => "moen_down_dp4a_k6_r64_m4",
+        ("moen_down", 6, 64, false, true) => "moen_down_dp4a_k6_r64_m5",
+        ("moen_down", 6, 64, false, false) => "moen_down_dp4a_k6_r64",
+        ("moen_down", 6, 128, true, _) => "moen_down_dp4a_k6_r128_m4",
+        ("moen_down", 6, 128, false, true) => "moen_down_dp4a_k6_r128_m5",
+        ("moen_down", 6, 128, false, false) => "moen_down_dp4a_k6_r128",
+
+        ("moen_down", 5, 16, true, _) => "moen_down_dp4a_k5_m4",
+        ("moen_down", 5, 16, false, true) => "moen_down_dp4a_k5_m5",
+        ("moen_down", 5, 16, false, false) => "moen_down_dp4a_k5",
+        ("moen_down", 5, 64, true, _) => "moen_down_dp4a_k5_r64_m4",
+        ("moen_down", 5, 64, false, true) => "moen_down_dp4a_k5_r64_m5",
+        ("moen_down", 5, 64, false, false) => "moen_down_dp4a_k5_r64",
+        ("moen_down", 5, 128, true, _) => "moen_down_dp4a_k5_r128_m4",
+        ("moen_down", 5, 128, false, true) => "moen_down_dp4a_k5_r128_m5",
+        ("moen_down", 5, 128, false, false) => "moen_down_dp4a_k5_r128",
+
+        ("moen_down", 4, 16, true, _) => "moen_down_dp4a_k4_m4",
+        ("moen_down", 4, 16, false, true) => "moen_down_dp4a_k4_m5",
+        ("moen_down", 4, 16, false, false) => "moen_down_dp4a_k4",
+        ("moen_down", 4, 64, true, _) => "moen_down_dp4a_k4_r64_m4",
+        ("moen_down", 4, 64, false, true) => "moen_down_dp4a_k4_r64_m5",
+        ("moen_down", 4, 64, false, false) => "moen_down_dp4a_k4_r64",
+        ("moen_down", 4, 128, true, _) => "moen_down_dp4a_k4_r128_m4",
+        ("moen_down", 4, 128, false, true) => "moen_down_dp4a_k4_r128_m5",
+        ("moen_down", 4, 128, false, false) => "moen_down_dp4a_k4_r128",
         _ => "",
     }
+}
+
+pub fn dp4a_pipe(name: &'static str, kind: u32, n: usize) -> &'static str {
+    dp4a_pipe_rows(name, kind, n, if name == "moen_gu" { 8 } else { 16 })
 }
 
 pub fn expert_pipe_n(name: &'static str, kind: u32, n: usize) -> &'static str {

@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Parallel top-k candidate compaction pass 2: prefix-sum partition counts and
+// scatter (u >> 20) >= prefix12 into cand in exact ascending block order.
+// On total > CAP, sets state[4]=CAP and state[5]=1 and skips scatter (exact overflow semantics).
+layout(local_size_x = 256) in;
+
+const uint CAP = 4096u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer CAND2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32V { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    F32 sc;
+    U32V sc4;
+    U32 state;
+    U32 cnt;
+    CAND2 cand;
+    uint pos0;
+    uint nsel;
+    uint stride;
+    uint pcount;
+} p;
+
+shared uint s0[256];
+shared uint s1[256];
+shared uint base_off;
+shared uint total_cnt;
+shared uint head_cnt;
+
+// Inclusive prefix sum over 256 lanes; result in s0[lid], total in s0[255].
+#define SCAN256(V) \
+    s0[lid] = (V); barrier(); \
+    s1[lid] = s0[lid] + (lid >= 1u ? s0[lid - 1u] : 0u); barrier(); \
+    s0[lid] = s1[lid] + (lid >= 2u ? s1[lid - 2u] : 0u); barrier(); \
+    s1[lid] = s0[lid] + (lid >= 4u ? s0[lid - 4u] : 0u); barrier(); \
+    s0[lid] = s1[lid] + (lid >= 8u ? s1[lid - 8u] : 0u); barrier(); \
+    s1[lid] = s0[lid] + (lid >= 16u ? s0[lid - 16u] : 0u); barrier(); \
+    s0[lid] = s1[lid] + (lid >= 32u ? s1[lid - 32u] : 0u); barrier(); \
+    s1[lid] = s0[lid] + (lid >= 64u ? s0[lid - 64u] : 0u); barrier(); \
+    s0[lid] = s1[lid] + (lid >= 128u ? s1[lid - 128u] : 0u); barrier();
+
+void main() {
+    uint pid = gl_WorkGroupID.x;
+    uint tk = gl_WorkGroupID.y;
+    uint cb = (p.pos0 + tk) >> 2;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+
+    if (lid == 0u) {
+        uint boff = 0u;
+        uint tot = 0u;
+        uint cbase = tk * p.pcount;
+        for (uint j = 0u; j < p.pcount; j++) {
+            uint c = p.cnt.v[cbase + j];
+            if (j < pid) boff += c;
+            tot += c;
+        }
+        base_off = boff;
+        total_cnt = tot;
+        if (pid == 0u) {
+            p.state.v[tk * 8u + 4u] = min(tot, CAP);
+            p.state.v[tk * 8u + 5u] = tot > CAP ? 1u : 0u;
+        }
+    }
+    barrier();
+    if (total_cnt > CAP) return;
+
+    uint base = tk * p.stride;
+    uint p12 = p.state.v[tk * 8u + 0u] >> 20u;
+    uint cb_base = tk * CAP;
+
+    uint first_w = (base + 3u) & ~3u;
+    uint pad = min(first_w - base, cb);
+    uint last_w = (base + cb) & ~3u;
+    uint n4 = last_w > first_w ? (last_w - first_w) >> 2u : 0u;
+    uint tail_b = n4 > 0u ? last_w - base : pad;
+
+    uint q_per = (n4 + p.pcount - 1u) / p.pcount;
+    uint q_lo = min(pid * q_per, n4);
+    uint q_hi = min(q_lo + q_per, n4);
+    uint q_len = q_hi - q_lo;
+
+    uint run = base_off;
+    if (pid == 0u) {
+        if (lid == 0u) {
+            uint cnt = 0u;
+            for (uint b = 0u; b < pad; b++) {
+                uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+                if ((u >> 20u) >= p12) {
+                    p.cand.v[cb_base + run + cnt] = uvec2(b, u);
+                    cnt++;
+                }
+            }
+            head_cnt = cnt;
+        }
+        barrier();
+        run += head_cnt;
+    }
+
+    uint wbase4 = first_w >> 2u;
+    uint iters = (q_len + 255u) >> 8u;
+    for (uint it = 0u; it < iters; it++) {
+        uint rel = it * 256u + lid;
+        uint q = q_lo + rel;
+        uint b0 = pad + q * 4u;
+        uvec4 u4 = uvec4(0u);
+        uint f0 = 0u, f1 = 0u, f2 = 0u, f3 = 0u;
+        if (rel < q_len) {
+            uvec4 bits = p.sc4.v[wbase4 + q];
+            u4 = floatBitsToUint(max(uintBitsToFloat(bits), vec4(0.0)));
+            f0 = (u4.x >> 20u) >= p12 ? 1u : 0u;
+            f1 = (u4.y >> 20u) >= p12 ? 1u : 0u;
+            f2 = (u4.z >> 20u) >= p12 ? 1u : 0u;
+            f3 = (u4.w >> 20u) >= p12 ? 1u : 0u;
+        }
+        uint m = f0 + f1 + f2 + f3;
+        SCAN256(m)
+        barrier();
+        uint total = s0[255];
+        uint pos = run + s0[lid] - m;
+        if (rel < q_len) {
+            if (f0 != 0u) { p.cand.v[cb_base + pos] = uvec2(b0, u4.x); pos++; }
+            if (f1 != 0u) { p.cand.v[cb_base + pos] = uvec2(b0 + 1u, u4.y); pos++; }
+            if (f2 != 0u) { p.cand.v[cb_base + pos] = uvec2(b0 + 2u, u4.z); pos++; }
+            if (f3 != 0u) { p.cand.v[cb_base + pos] = uvec2(b0 + 3u, u4.w); }
+        }
+        run += total;
+        barrier();
+    }
+
+    if (pid == p.pcount - 1u && lid == 0u) {
+        uint cnt = run;
+        for (uint b = tail_b; b < cb; b++) {
+            uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+            if ((u >> 20u) >= p12) {
+                p.cand.v[cb_base + cnt] = uvec2(b, u);
+                cnt++;
+            }
+        }
+    }
+}
