@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 350" width="1200" height="350" role="img" aria-label="Agent Loop, Safety and Tool Pipeline">
+<title>Agent Loop, Safety and Tool Pipeline</title>
+<defs>
+<style>.s{font-family:'IBM Plex Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}.m{font-family:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace}</style>
+<marker id="ap" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7" fill="none" stroke="#60605a" stroke-width="1.2"/></marker>
+</defs>
+<rect width="1200" height="350" fill="#000"/>
+<rect x=".5" y=".5" width="1199" height="349" fill="none" stroke="#1e1e1c"/>
+<path fill="none" stroke="#383834" stroke-width="1" d="M0.5,10.5V0.5H10.5M1189.5,0.5H1199.5V10.5M0.5,339.5V349.5H10.5M1189.5,349.5H1199.5V339.5"/>
+<rect x="40" y="29" width="6" height="6" fill="#ee7b63"/>
+<text class="m" x="56" y="36" fill="#f4f2ec" font-size="11.5" font-weight="500" letter-spacing="2.4">AGENT LOOP, SAFETY &amp; TOOL PIPELINE</text>
+<text class="m" x="1160" y="36" text-anchor="end" fill="#77766f" font-size="9.2" letter-spacing="1.4">5-STAGE EXECUTION  &#183;  FAIL-CLOSED BY DEFAULT</text>
+<line x1="40" y1="52" x2="1160" y2="52" stroke="#222220"/>
+<g>
+<rect x="40" y="74" width="178" height="222" rx="2" fill="#0a0a09" stroke="#222220"/>
+<rect x="40" y="74" width="178" height="2" fill="#f4f2ec"/>
+<text class="m" x="54" y="94" fill="#77766f" font-size="8.2" letter-spacing="1.4">01</text>
+<text class="m" x="54" y="112" fill="#f4f2ec" font-size="11" font-weight="600" letter-spacing="1">INPUT</text>
+<line x1="54" y1="122" x2="204" y2="122" stroke="#1d1d1b"/>
+<rect x="54" y="135" width="150" height="26" fill="#121211" stroke="#262623"/>
+<text class="s" x="64" y="152" fill="#f4f2ec" font-size="11">Prompt</text>
+<rect x="54" y="167" width="150" height="26" fill="#121211" stroke="#262623"/>
+<text class="s" x="64" y="184" fill="#cfcdc7" font-size="10.8">Durable Queue</text>
+<text class="m" x="196" y="184" text-anchor="end" fill="#77766f" font-size="7.8">queue.json</text>
+<rect x="54" y="199" width="150" height="26" fill="#121211" stroke="#262623"/>
+<text class="s" x="64" y="216" fill="#cfcdc7" font-size="11">Mid-turn Steer</text>
+<rect x="54" y="231" width="150" height="26" fill="#121211" stroke="#262623"/>
+<text class="m" x="64" y="248" fill="#cfcdc7" font-size="10.2">/slash</text>
+<text class="m" x="196" y="248" text-anchor="end" fill="#77766f" font-size="8.2">32 cmds</text>
+<rect x="54" y="263" width="150" height="26" fill="#121211" stroke="#262623"/>
+<text class="m" x="64" y="280" fill="#cfcdc7" font-size="10.2">@file</text>
+<text class="m" x="196" y="280" text-anchor="end" fill="#77766f" font-size="8.2">attach</text>
+</g>
+<line x1="220" y1="185" x2="239" y2="185" stroke="#60605a" marker-end="url(#ap)"/>
+<g>
+<rect x="242" y="74" width="196" height="222" rx="2" fill="#0a0a09" stroke="#222220"/>
+<rect x="242" y="74" width="196" height="2" fill="#cfcdc7"/>
+<text class="m" x="256" y="94" fill="#77766f" font-size="8.2" letter-spacing="1.4">02</text>
+<text class="m" x="256" y="112" fill="#f4f2ec" font-size="11" font-weight="600" letter-spacing="1">PLAN &amp; GUARD</text>
+<line x1="256" y1="122" x2="424" y2="122" stroke="#1d1d1b"/>
+<rect x="256" y="135" width="168" height="34" fill="#121211" stroke="#262623"/>
+<text class="s" x="266" y="150" fill="#f4f2ec" font-size="10.6" font-weight="500">Modes</text>
+<text class="m" x="266" y="163" fill="#97968f" font-size="8.6">Act  /  Plan  /  Goal</text>
+<rect x="256" y="176" width="168" height="34" fill="#121211" stroke="#262623"/>
+<text class="s" x="266" y="191" fill="#f4f2ec" font-size="10.6" font-weight="500">Shell AST Parser</text>
+<text class="m" x="266" y="204" fill="#97968f" font-size="8.3">commands &#183; pipes &#183; redirs</text>
+<rect x="256" y="217" width="168" height="38" fill="#141110" stroke="#4a2e28"/>
+<text class="s" x="266" y="232" fill="#f4f2ec" font-size="10.6" font-weight="500">Permissions 2.0</text>
+<text class="m" x="266" y="246" fill="#ee7b63" font-size="8.8">deny &gt; ask &gt; allow</text>
+<rect x="256" y="262" width="168" height="27" fill="#121211" stroke="#262623"/>
+<text class="s" x="266" y="279" fill="#cfcdc7" font-size="10.6">Auto Classifier</text>
+</g>
+<line x1="440" y1="185" x2="459" y2="185" stroke="#60605a" marker-end="url(#ap)"/>
+<g>
+<rect x="462" y="74" width="186" height="222" rx="2" fill="#0a0a09" stroke="#222220"/>
+<rect x="462" y="74" width="186" height="2" fill="#a9cda4"/>
+<text class="m" x="476" y="94" fill="#77766f" font-size="8.2" letter-spacing="1.4">03</text>
+<text class="m" x="476" y="112" fill="#f4f2ec" font-size="11" font-weight="600" letter-spacing="1">HOOKS</text>
+<line x1="476" y1="122" x2="634" y2="122" stroke="#1d1d1b"/>
+<rect x="476" y="135" width="158" height="36" fill="#121211" stroke="#262623"/>
+<text class="s" x="486" y="151" fill="#f4f2ec" font-size="10.6" font-weight="500">13 Lifecycle Events</text>
+<text class="m" x="486" y="164" fill="#a9cda4" font-size="8.6">command  /  http</text>
+<rect x="476" y="179" width="158" height="40" fill="#160f0d" stroke="#542e26"/>
+<text class="m" x="486" y="196" fill="#ee7b63" font-size="9.2" font-weight="500">onError: &quot;deny&quot;</text>
+<text class="s" x="486" y="210" fill="#97968f" font-size="9.6">Fail-closed enforcement</text>
+<rect x="476" y="227" width="158" height="27" fill="#121211" stroke="#262623"/>
+<text class="m" x="486" y="244" fill="#cfcdc7" font-size="9.1">updatedInput</text>
+<rect x="476" y="260" width="158" height="27" fill="#121211" stroke="#262623"/>
+<text class="m" x="486" y="277" fill="#cfcdc7" font-size="9.1">additionalContext</text>
+</g>
+<line x1="650" y1="185" x2="669" y2="185" stroke="#60605a" marker-end="url(#ap)"/>
+<g>
+<rect x="672" y="74" width="274" height="222" rx="2" fill="#0a0a09" stroke="#282825"/>
+<rect x="672" y="74" width="137" height="2" fill="#86c486"/>
+<rect x="809" y="74" width="137" height="2" fill="#ee7b63"/>
+<text class="m" x="686" y="94" fill="#77766f" font-size="8.2" letter-spacing="1.4">04</text>
+<text class="m" x="686" y="112" fill="#f4f2ec" font-size="11" font-weight="600" letter-spacing="1">20 CANONICAL TOOLS</text>
+<line x1="686" y1="122" x2="932" y2="122" stroke="#1d1d1b"/>
+<rect x="684" y="130" width="250" height="54" fill="#0c130d" stroke="#2e4a31"/>
+<circle cx="695" cy="142" r="2.5" fill="#86c486"/>
+<text class="m" x="703" y="145" fill="#86c486" font-size="8" font-weight="500" letter-spacing="1.1">READ-ONLY &#183; PARALLEL</text>
+<text class="m" x="694" y="161" fill="#d7ebd5" font-size="9">read &#183; search &#183; lsp &#183; view_image</text>
+<text class="m" x="694" y="175" fill="#a9cda4" font-size="9">skill &#183; job(list/out) &#183; mcp(meta)</text>
+<rect x="684" y="190" width="250" height="24" fill="#121211" stroke="#2d2d2a"/>
+<text class="m" x="694" y="205.5" fill="#97968f" font-size="7.8" letter-spacing=".9">STATE</text>
+<text class="m" x="736" y="205.5" fill="#cfcdc7" font-size="9">todo &#183; task &#183; plan.md</text>
+<rect x="684" y="220" width="250" height="69" fill="#160f0d" stroke="#543028"/>
+<circle cx="695" cy="232" r="2.5" fill="#ee7b63"/>
+<text class="m" x="703" y="235" fill="#ee7b63" font-size="8" font-weight="500" letter-spacing="1.1">MUTATING &#183; SERIAL BARRIER</text>
+<text class="m" x="694" y="252" fill="#f5d2ca" font-size="8.9">edit &#183; write &#183; patch &#183; bash</text>
+<text class="m" x="694" y="266" fill="#f5d2ca" font-size="8.9">run_code (+cua) &#183; workflow</text>
+<text class="m" x="694" y="280" fill="#eeac9e" font-size="8">exit_plan_mode &#183; web_* &#183; agent &#183; question</text>
+</g>
+<line x1="948" y1="185" x2="967" y2="185" stroke="#60605a" marker-end="url(#ap)"/>
+<g>
+<rect x="970" y="74" width="190" height="222" rx="2" fill="#0a0a09" stroke="#222220"/>
+<rect x="970" y="74" width="190" height="2" fill="#86c486"/>
+<text class="m" x="984" y="94" fill="#77766f" font-size="8.2" letter-spacing="1.4">05</text>
+<text class="m" x="984" y="112" fill="#f4f2ec" font-size="11" font-weight="600" letter-spacing="1">PERSISTENCE</text>
+<line x1="984" y1="122" x2="1146" y2="122" stroke="#1d1d1b"/>
+<rect x="984" y="135" width="162" height="30" fill="#121211" stroke="#262623"/>
+<text class="m" x="993" y="149" fill="#a9cda4" font-size="9">session.jsonl</text>
+<text class="s" x="993" y="160" fill="#77766f" font-size="8.4">append-only log</text>
+<rect x="984" y="171" width="162" height="30" fill="#121211" stroke="#262623"/>
+<text class="m" x="993" y="185" fill="#cfcdc7" font-size="9">spill</text>
+<text class="s" x="993" y="196" fill="#77766f" font-size="8.4">head / tail truncation</text>
+<rect x="984" y="207" width="162" height="32" fill="#121211" stroke="#262623"/>
+<text class="s" x="993" y="221" fill="#f4f2ec" font-size="9.8" font-weight="500">File Snapshots</text>
+<text class="m" x="993" y="233" fill="#97968f" font-size="8.1">/undo &#183; /rewind &#183; /diff</text>
+<rect x="984" y="245" width="162" height="20" fill="#121211" stroke="#262623"/>
+<text class="m" x="993" y="258" fill="#cfcdc7" font-size="8.6">approvals.jsonl</text>
+<rect x="984" y="270" width="162" height="20" fill="#121211" stroke="#262623"/>
+<text class="m" x="993" y="283" fill="#cfcdc7" font-size="8.6">tasks.json &#183; plan.md</text>
+</g>
+<line x1="40" y1="312" x2="1160" y2="312" stroke="#222220"/>
+<text class="m" x="600" y="331" text-anchor="middle" fill="#97968f" font-size="9.2" letter-spacing=".6">Loop guard (3 / 5 / 8 repeats)   &#183;   Deterministic local titles   &#183;   Verbatim tool-call round-trip</text>
+</svg>

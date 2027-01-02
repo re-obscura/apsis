@@ -1,299 +1,341 @@
-# Apsis Shell
+<p align="center">
+  <sub>
+    <a href="#kv-cache">KV CACHE</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#pipeline">PIPELINE</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#desktop">DESKTOP</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#launcher">LAUNCHER</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#quick-start">QUICK START</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#tools">TOOLS</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#reference">REFERENCE</a>
+  </sub>
+</p>
 
-A lightweight, KV-cache-first agent harness for the local single-slot `apsis-core` engine
-(`127.0.0.1:8789`, Qwen4-35B-A3B on an RTX 2060 6 GB). It is split into a Rust core
-(`apsis-shell-core`), an HTTP/1.1 + SSE daemon (`apsis-shelld`), a CLI/TUI (`apsis-shell`),
-and a native GPU desktop console built with Blood (`gui/`).
+<br />
 
-The immutable static prefix (system prompt + 20 canonical tool schemas) is **7,927 chars
-(~1,982 estimated tokens)**, keeping cold prefill short and warm KV-cache reuse high.
+<p align="center">
+  <strong>Apsis Shell — the agent runtime and desktop console of the Apsis platform.</strong><br />
+  A KV-cache-first Rust harness and native Blood GPU console built for local single-slot inference.
+</p>
 
-## One-click launcher
+Apsis Shell pairs a compact, event-sourced Rust agent core (`apsis-shell-core`) and an HTTP/1.1 + SSE daemon (`apsis-shelld`) with three thin surfaces: an interactive CLI/TUI (`apsis-shell`), an editor-ready ACP v1 stdio server, and a native **Blood** GPU desktop console (`apsis-shell-gui`). Every design choice protects the single KV-cache slot of **`apsis-core`** (`127.0.0.1:8789`, Qwen4-35B-A3B on a 6 GB RTX 2060 at up to **`104.8 tok/s` `p12k` / `103.1 tok/s` `p36k`** under default `--profile 256k-turbo`) — keeping cold prefills short, reasoning round-trips bit-exact, and warm turns fast across multi-step engineering sessions.
 
-The launcher installs desktop entries for **Apsis Shell** and starts the whole stack while
-reusing an already-running engine:
+> [!NOTE]
+> **Prefix budget verified (`./bin/apsis-shell bench-prefix`):** **`7,927 chars` (`~1,982 est tok`)** across the immutable system prompt (`852 chars`) and **20 canonical tools** (`7,075 chars`) — **2.95× smaller and ~15.5 s faster cold start** than OpenCode's `dummy_req.jsonl` (`23,399 chars / ~5,850 tok / 23.40 s @ 250 tok/s`). Codebase at HEAD `f82542d`: **56,130 LOC** (3 Rust crates + 12-file Blood GUI), **`196 passed; 0 failed`** (`cargo test --release --workspace`).
+
+Part of the **Apsis** platform: **Apsis Core** serves local Qwen4-35B-A3B inference, and **Apsis Forge** handles hardware calibration, model downloads, and profile setup. This repository is the agent runtime, daemon, CLI/TUI, ACP server, and desktop console that sit on top.
+
+<br />
+
+<a id="kv-cache"></a>
+
+### KV-Cache-First by Design
+
+**On a single-slot local GPU, one mutated prefix byte turns a 170 ms turn into an 8-second cold prefill.**
+
+<p align="center">
+  <img src="../docs/assets/shell-kv-cache.svg" alt="Apsis Shell static KV-cache prefix vs OpenCode baseline and six cache invariants" width="100%" />
+</p>
+
+General-purpose coding harnesses rebuild system prompts dynamically, sort tool arrays loosely, or fire hidden title-generation calls into the same slot. Apsis Shell treats the KV cache as a first-class invariant audited on every step by `CacheGuard`:
+
+| # | Invariant | How Apsis Shell enforces it |
+|---:|---|---|
+| **1** | **Stable leading prefix** | Fixed `STATIC_SYSTEM_PROMPT` (`852 chars`) + **20 canonical tools** (`7,075 chars`) serialized in strict alphabetical order (`preserve_order`). Dynamic context (`cwd`, git branch, `AGENTS.md` up to 8 KiB, digest-gated skills catalog, memory) is injected only into the first user message. |
+| **2** | **Verbatim round-trip** | `reasoning_content` and raw `tool_calls[].function.arguments` are persisted and replayed to `apsis-core` verbatim — zero repacking, zero whitespace normalization. |
+| **3** | **No side requests in the slot** | Session titles are derived locally and deterministically. Parallel subagents target the optional `secondary_engine_url` so the primary slot is never evicted. |
+| **4** | **Turbo / MTP / `dmax`-friendly defaults** | Requests always carry non-empty `tools[]`, `effort != off`, and `temperature = 0.0` by default — unlocking DFlash2 `turbo-universal` Q8 (`256k-turbo`, `104.8 tok/s` @ `p12k`) or native `blk.40` speculative decoding (`256k-zs`) and GPU argmax. |
+| **5** | **Append-only history + insert-time spill** | Oversized tool outputs spill to disk once at insertion time with a compact head/tail notice. Prior messages are never rewritten retroactively. |
+| **6** | **Cache-safe compaction** | Summarization replays the exact prefix plus a trailing instruction (`live` hit), then replaces the active slice with `<compacted-summary>` and `<recent-messages>` (`base` hit). |
+
+<br />
+
+<a id="pipeline"></a>
+
+### Agent Loop, Safety &amp; Tools
+
+**Every tool call — direct, `run_code`, or `cua.*` — passes through the same deterministic safety gate.**
+
+<p align="center">
+  <img src="../docs/assets/shell-pipeline.svg" alt="Apsis Shell tool execution pipeline from model output through Permissions 2.0, Shell AST, hooks, execution, and spill" width="100%" />
+</p>
+
+Independent read-only tool calls batch in parallel while mutating calls execute serially with pre-edit file snapshots for instant `/undo` and `/rewind`. Between model output and disk/process side effects sit four layered mechanisms:
+
+- **Permissions 2.0 &amp; modes** — sandbox presets (`read_only`, `workspace_write`, `full_access`) paired with approval policies (`ask`, `auto`, `never`, `unattended`) and named presets (`safe`, `default`, `auto`, `never`, `yolo`). Wildcard `Tool(pattern)` rules honor strict `deny &gt; ask &gt; allow` precedence and persist with mode `0600` in `.apsis/permissions.local.json`. `Plan` mode blocks mutating tools until `exit_plan_mode` or `/build`.
+- **Shell AST &amp; auto classifier** — `shell_ast.rs` parses shell commands with quote, heredoc, redirection, pipe, substitution (`$(...)`, backticks, `<(...)`, `$'...'`), and wrapper (`env`, `sudo`, `nohup`, `timeout`, `xargs`, `sh -c`, `find -exec`) awareness. In `auto` policy, risky non-destructive commands escalate to `Ask` with a concrete reason (`auto_classifier = false` or `APSIS_AUTO_CLASSIFIER=0` disables).
+- **13 lifecycle hooks** — `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `PreCompact`, `PostCompact`, `Notification`, `SubagentStart`, and `SubagentStop`. Supports `command` (exit `2` blocks) and `http` (`url`, `headers`, `allowedEnvVars`) hooks with fail-closed `onError: "deny"`, plus `updatedInput`, `updatedToolOutput`, and `additionalContext`.
+- **Insert-time spill &amp; lazy MCP** — outputs exceeding `spill_max_bytes` (default `12 KiB`) spill once to session storage with a head/tail pointer. External MCP tool schemas stay behind the single lazy `mcp` meta-tool so connecting ten MCP servers adds **0 tokens** to the static prefix.
+
+<br />
+
+<a id="desktop"></a>
+
+### Desktop Console, TUI &amp; Live Streaming
+
+**Built natively in Blood over Vulkan/wgpu with live argument streaming and zero browser bloat.**
+
+The desktop console (`apsis-shell-gui`) uses a monochrome **1.618fr : 1fr** golden-ratio split (`55 px` header, `680 px` reading column, IBM Plex fonts) across three focused screens: **Agent**, **Monitor**, and a redesigned **MCP &amp; Skills** view (4-KPI strip + lazy token-savings table).
+
+- **Live `apsis-core` streaming extensions** — the engine emits `apsis_tool_progress` during `tool_prep` (`index`, `call_id`, `name`, `path`, `arguments_bytes`) so running `write`/`edit`/`patch` cards display the target path and growing byte count *while the model is still generating arguments*. During long prefills, `apsis_prefill_progress` (`percent`, `read_tokens`, `total_tokens`, `reused_tokens`, `new_tokens`, `prefill_tok_s`, `elapsed_ms`) drives a minimalist smoothed progress strip that appears **only** when estimated or actual prefill is `>= 5 s` and fades out on the first decoded token.
+- **Rich Agent transcript** — streaming Markdown (headings, emphasis, inline/fenced code, tables, lists, blockquotes, rules), clickable links (`xdg-open`), drag text selection with `Ctrl+C` clipboard copy (`selection.blood`), left scroll-invariant turn-navigation tick rail, and smooth auto-follow with a "Jump to latest" pill.
+- **Per-session working directory (`DIR` picker)** — `POST /api/sessions/:id/cwd` rebinds permissions, MCP, skills, hooks, and the subagent runner, injects a `<system-reminder>` notice without rewriting history, and refreshes dynamic daemon endpoints (`/api/files`, `/api/vcs/diff`, `/api/skills`, `/api/agents`, `/api/commands`, `/api/plugins`, `/api/mcp`).
+- **Interactive workflow controls** — command palette (`Ctrl+K`, fuzzy search with All / Actions / Sessions tabs), per-session draft preservation, durable prompt queue (`manual?` flag for client-owned items) with click-to-edit + mid-turn **Steer**, inline approval cards (`y` / `a` / `n` + reject feedback audited in `approvals.jsonl`), multi-select questions with custom "Other", two-source `/diff` overlay (last turn vs working tree) with per-file review marks and rewind, double-Esc stop, explicit autonomy confirmation with risk checkbox, context meter (85% warning + inline Compact), and grouped shortcut help (`Ctrl+/`).
+- **Themes &amp; locales** — Dark + English defaults; `Ctrl+T` toggles Light/Dark and `Ctrl+L` toggles EN/RU live (persisted in `~/.apsis/gui.prefs`; `APSIS_THEME` / `APSIS_LANG` override at startup).
+- **TUI &amp; ACP v1** — running `apsis-shell` with no subcommand opens the full terminal UI (palette, session picker, transcript filter, reasoning toggle, metrics table, modal questions). `apsis-shell acp` serves Agent Client Protocol v1 over stdio for editor integrations.
+
+<br />
+
+<a id="launcher"></a>
+
+### One-Click Launcher
+
+`launcher/apsis-app` installs desktop entries for **Apsis Shell** (and **Apsis Forge**) and manages the stack while reusing an already-running engine. Runtime binaries live in `bin/`, logs in `~/.apsis/logs/{engine,daemon,gui}.log`.
 
 ```bash
-apsis start      # engine (if needed) + daemon + GUI
+apsis start      # start engine (if needed) + daemon + GUI (X11/XWayland)
 apsis restart    # restart daemon and GUI, keep the engine loaded
 apsis stop       # stop GUI and daemon (engine stays loaded)
 apsis stop-all   # stop everything, including the engine
-apsis status     # engine / daemon / GUI status
-apsis logs       # log directory
+apsis status     # engine / daemon / GUI health summary
+apsis logs       # print log directory and list log files
+apsis forge      # launch the Apsis Forge desktop console
 ```
 
-Sources and icons are in `launcher/`; `launcher/install.sh` reinstalls the shortcut.
-Runtime binaries live in `bin/` (`apsis-shelld`, `apsis-shell`, `apsis-shell-gui`), logs in
-`~/.apsis/logs/{engine,daemon,gui}.log`. The GUI is started through X11/XWayland so the window
-is visible to the window manager and computer-use tools.
+Reinstall desktop shortcuts and icons with `./launcher/install.sh`.
 
-## Quick start
+<br />
+
+<a id="quick-start"></a>
+
+### Quick Start
+
+Global flags accepted by every command: `--workspace <DIR>`, `--engine-url <URL>`, `--daemon <ADDR>`.
 
 ```bash
-# Interactive TUI
-./target/release/apsis-shell
+# Interactive TUI (default)
+./bin/apsis-shell
 
-# Headless single prompt (text | json | stream-json; modes build/plan/goal)
-./target/release/apsis-shell run "explain the crates/apsis-shell-core layout"
-./target/release/apsis-shell run --output-format json --permission-mode safe "list project files"
-./target/release/apsis-shell run --output-format stream-json --mode plan "design a refactor"
+# Headless single prompt (text | json | stream-json; modes: build | plan | goal)
+./bin/apsis-shell run "explain the crates/apsis-shell-core layout"
+./bin/apsis-shell run --output-format json --permission-mode safe "list project files"
+./bin/apsis-shell run --output-format stream-json --mode plan --effort high "design a refactor"
 
-# HTTP/1.1 + SSE daemon (default 127.0.0.1:8790)
-./target/release/apsis-shell daemon --bind 127.0.0.1:8790
-./target/release/apsis-shelld --bind 127.0.0.1:8790
+# HTTP/1.1 + SSE daemon (default 127.0.0.1:8790) and native Blood GUI
+./bin/apsis-shell daemon --bind 127.0.0.1:8790     # add --remote for bearer-auth remote bind
+./bin/apsis-shell gui                              # auto-spawns daemon; add --demo or --bind
+./bin/apsis-shell acp                              # ACP v1 stdio server for editors
 
-# Native Blood GPU GUI (starts the embedded daemon when needed)
-./target/release/apsis-shell gui
-./target/release/apsis-shell gui --demo
+# Prefix audit (optional --compare <req.json> and --live GET /v1/stats)
+./bin/apsis-shell bench-prefix
+./bin/apsis-shell bench-prefix --live
 
-# Static prefix size report
-./target/release/apsis-shell bench-prefix
+# Sessions, MCP (with OAuth 2.0 PKCE), skills, plugins, memory, export & diagnostics
+./bin/apsis-shell sessions
+./bin/apsis-shell export active
+./bin/apsis-shell mcp [--reload]
+./bin/apsis-shell mcp auth <server>
+./bin/apsis-shell skills
+./bin/apsis-shell plugins [--json] list|search|install|remove|scaffold
+./bin/apsis-shell memory [list|search|add|forget|consolidate]
+./bin/apsis-shell doctor | status | config
 
-# ACP v1 stdio server for editor integrations
-./target/release/apsis-shell acp
-
-# Sessions, MCP, skills, plugins, memory, diagnostics
-./target/release/apsis-shell sessions
-./target/release/apsis-shell mcp
-./target/release/apsis-shell mcp --reload
-./target/release/apsis-shell mcp auth <server>     # Authorization Code + PKCE
-./target/release/apsis-shell skills
-./target/release/apsis-shell plugins [--json]
-./target/release/apsis-shell plugins search [q]
-./target/release/apsis-shell plugins scaffold my-pack
-./target/release/apsis-shell plugins install <path|git-url|marketplace-name> [--force]
-./target/release/apsis-shell plugins remove <name>
-./target/release/apsis-shell memory [list|search|add|forget|consolidate]
-./target/release/apsis-shell doctor | ./target/release/apsis-shell status | ./target/release/apsis-shell config
-./target/release/apsis-shell workflow list|validate|run|runs
-./target/release/apsis-shell remote token|show
+# Scheduled prompts, DAG workflows & remote control plane
+./bin/apsis-shell schedule list|add|remove|run
+./bin/apsis-shell workflow list|validate|run|runs
+./bin/apsis-shell remote status | token [--rotate] | url
 ```
 
-Addresses and profile can be overridden with `APSIS_API` (default `http://127.0.0.1:8789`),
-`APSIS_MODEL`, `APSIS_EFFORT`, `APSIS_DAEMON`, and global `--workspace` / `--engine-url` flags.
+<br />
 
-## Architecture
+<a id="tools"></a>
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the engine wire protocol, subsystem contracts, and
-daemon API.
+### Reference
 
-```text
-shell/
-├── crates/
-│   ├── apsis-shell-core/     # Static prefix (20 tools), CacheGuard, EngineClient, sessions, permissions,
-│   │                         # hooks, MCP, skills, plugins, memory, code mode, LSP, CUA, workflows, agent
-│   ├── apsis-shell-daemon/   # `apsis-shelld`: REST + SSE API on 127.0.0.1:8790
-│   └── apsis-shell-cli/      # `apsis-shell`: CLI, TUI, ACP stdio, daemon/GUI launch, bench-prefix
-└── gui/                      # Native Blood GPU console (Agent / Monitor / MCP & Skills)
-```
+<a id="reference"></a>
 
-GUI build:
+<details>
+  <summary><strong>All 20 Canonical Tools (strict alphabetical order)</strong></summary>
 
-```bash
-./gui/build.sh check apsis_shell.main
-./gui/build.sh build apsis_shell.main -o /tmp/apsis-shell-gui
-```
+  <br />
 
-### Themes and locales
+| Tool | Purpose | Key Contract |
+|---|---|---|
+| `agent` | Subagent orchestration | `spawn\|fork\|send\|wait\|list`; serial on single slot, parallel via `secondary_engine_url` |
+| `bash` | Shell execution | Quote-aware AST checks, timeout-to-background, `workdir`, `background` |
+| `edit` | Targeted text replacement | Fuzzy-tolerant quotes/whitespace/CRLF, diff metadata, rewind snapshot |
+| `exit_plan_mode` | Submit plan for approval | Leaves `Plan` mode and switches to `Build` mode on approval |
+| `job` | Background shell jobs | `start\|status\|list\|output\|kill` |
+| `lsp` | Language Server Protocol | Read-only `diagnostics\|definition\|references\|implementation\|hover` (1-based UTF-16) |
+| `mcp` | Lazy MCP meta-tool | `list\|describe\|call\|resources\|read_resource\|prompts\|prompt` (0-token schema cost) |
+| `patch` | Multi-hunk patching | `*** Begin Patch` format with snapshot and unified diff metadata |
+| `question` | Clarifying prompt | Blocking multiple-choice card surfaced to TUI / GUI / ACP |
+| `read` | File / directory read | Line-numbered slice (`offset`, `limit`) or directory listing |
+| `run_code` | JavaScript Code Mode (PTC) | Node.js `--permission` sandbox with `await tools.*` and `cua.*` bridges |
+| `search` | Code search | Regex or glob search with bounded result caps |
+| `skill` | Skills loader | List/load digest-gated skills; `allowed-tools` grants scoped session rules |
+| `task` | Persistent task board | `create\|update\|get\|list\|delete` in `<session_dir>/tasks.json` (`/tasks`, `blocks`/`blocked_by`) |
+| `todo` | Session checklist | Structured checklist with `active_form` and `blocked_by` |
+| `view_image` | Images &amp; PDF inspection | Dimensions/EXIF/OCR; PDF metadata, `pdftotext -layout`, Tesseract OCR fallback |
+| `web_fetch` | HTTP fetch | Returns `text`, `markdown` (default), or `html` |
+| `web_search` | Web search | Returns titles, URLs, and snippets |
+| `workflow` | Local DAG workflows | `.apsis/workflows/*.toml\|json`: `list\|validate\|run` |
+| `write` | Create or overwrite file | Full write with parent dir creation, diff metadata, rewind snapshot |
 
-- Dark theme and English are the defaults; light theme and Russian can be toggled live.
-- `Ctrl+T` toggles the theme (dark/light), `Ctrl+L` toggles the language (English/Russian);
-  both are also available in the command palette (`Ctrl+K`). Full shortcut help: `Ctrl+/`.
-- Preferences are persisted in `~/.apsis/gui.prefs` (`theme=dark|light`, `lang=ru|en`).
-  `APSIS_THEME=light|dark` and `APSIS_LANG=en|ru` override the file at startup.
-- On language change, interface text, demo fixtures, and daemon-sourced data are reloaded in
-  the selected language; the theme swaps the monochrome palette and native window theme.
+</details>
 
-### Desktop console capabilities
+<details>
+  <summary><strong>Power Subsystems (`run_code`, `cua.*`, `lsp`, PDF+OCR, `task`, workflows, plugins, memory, skills)</strong></summary>
 
-- **Command palette (`Ctrl+K`)**: fuzzy search, All / Actions / Sessions scope tabs, grouped
-  results, direct session entries, and session plan / working-tree diff actions.
-- **Sessions**: per-session draft preservation, `Up/Down/Enter` picker navigation, search,
-  rename, fork, delete, resume.
-- **Agent transcript**: streaming Markdown rendering (headings, emphasis, inline and fenced
-  code, tables, lists, blockquotes, links, rules), clickable links that open in the browser,
-  drag selection with `Ctrl+C` copy, live progress while file tool arguments stream
-  (`Write`/`Edit`/`Patch` path and size), automatic smooth follow with a
-  "Jump to latest" button and pause on manual scroll.
-- **Approvals**: inline card with call details; `y` run, `a` always allow in session, `n`
-  reject with optional feedback that is passed back to the model. Denied approvals are
-  audited in `<session>/approvals.jsonl`.
-- **Questions**: option descriptions, multi-select, custom "Other" answer, and skip.
-- **Queue**: queued prompts in the composer dock with click-to-edit and remove; backed by a
-  durable per-session queue. While busy, typing and pressing **Steer** injects the message
-  into the active turn instead of waiting for it to finish.
-- **Diff overlay (`/diff`)**: switch between last turn and working tree sources, per-file
-  review marks and collapsing, hunks, `+added/-removed` stats, and turn rewind.
-- **Context meter**: right-panel percentage with an 85% warning and inline Compact action.
-- **Double-Esc stop**: the first Esc arms "Esc again to stop", avoiding accidental cancels.
-- **Autonomy**: an explicit confirmation dialog with a risk checkbox before enabling.
-- **Grouped shortcut help (`Ctrl+/`)**: navigation, input/modes, approvals/queue, changes/view.
+  <br />
 
-### Plan, queue, permissions, and hooks
+- **Code Mode / PTC (`run_code`)** — executes JavaScript on Node.js (`PATH` or `APSIS_JS_RUNTIME`) with `await tools.<name>(args)` returning string content (throws on `is_error`), top-level `await`, and `[console]` capture. Nested `run_code` is forbidden. Runs under Node `--permission` with a scrubbed env and dedicated process group (`process`, `fetch`, `WebSocket`, `EventSource`, `XMLHttpRequest` hidden). Limits: 120 s default / 600 s max, 128 tool calls, code `<= 64 KB`, output `<= 48 KB` + spill. Mutating tool: blocked in `Plan` mode and `read_only` sandbox.
+- **Computer use (`cua.*` inside `run_code`)** — `help`, `list_windows`, `get_state`, `focus_window`, `move`, `click`, `drag`, `scroll`, `type`, `key`, `screenshot({ocr?,lang?,path?})`, `ocr({path,lang?})`. Linux X11/XWayland via `wmctrl`, `xdotool`, ImageMagick `import`, and Tesseract. Every call goes through permissions, hooks, and approvals as `toolName="cua"`.
+- **LSP (`lsp`)** — configured via `[lsp.servers.<id>]` or auto-detected (`rust-analyzer`, `pyright-langserver`/`pylsp`, `typescript-language-server`, `gopls`, `clangd`, etc.). Bounded stdio JSON-RPC session opens files transiently and shuts down cleanly. Disable with `lsp.enabled = false` or `APSIS_LSP=0`.
+- **PDF &amp; OCR (`view_image`)** — `%PDF-` files return `pdfinfo` metadata, `pdftotext -layout` (`pages: "1-3,5"`, default first 8, max 8), and `pdftoppm` (150 dpi) + Tesseract OCR fallback when no text layer exists or `ocr: true`. Raster images report dimensions/format/EXIF and optional EN/RU OCR.
+- **Task board (`task`)** — persistent per-session task board (`create|update|get|list|delete`) stored in `<session_dir>/tasks.json` with `owner`, `active_form`, `status` (`pending|in_progress|completed|cancelled`), and `blocks`/`blocked_by` dependencies; view anytime with `/tasks`.
+- **Workflows (`workflow`)** — `.apsis/workflows/*.toml|json` DAGs supporting `depends_on`, `{{steps.<id>.output}}` / `{{args.key}}` templates, `max_parallel` `1..16`, timeouts/output caps, and persisted run history (`apsis-shell workflow list|validate|run|runs`, `/api/workflows`).
+- **Plugins &amp; marketplace** — `.apsis/plugins/<name>/plugin.json` (or `.claude-plugin/plugin.json`) bundles `commands`, `agents`, `skills`, `hooks`, `mcp`/`mcpServers`, and `instructions` with root-containment validation and `${APSIS_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_ROOT}` expansion. Local marketplace (`~/.apsis/marketplace.json` and `<workspace>/.apsis/marketplace.json`) powers `plugins search|install|remove|scaffold`. Arbitrary plugin UI widgets are intentionally excluded so the Blood GUI stays a crisp 1:1 design.
+- **Auto-memory** — `.apsis/memory/{user,feedback,project,reference}.md` + generated `MEMORY.md` index. Explicit `Remember that ...` phrases persist automatically (`auto_memory = false` or `APSIS_AUTO_MEMORY=0` disables), deduplicated with `24`/type and `64` total caps; `/memory consolidate` compacts on demand.
+- **Skills isolation** — six discovery roots with frontmatter `when_to_use`, `paths`, `context`, and `allowed-tools`, SHA-256 digest-gated catalog, and hot reload. Set `skills_include_home_agents = false` in `.apsis/config.toml` to hide `~/.agents/skills` while keeping `~/.apsis/skills` and workspace roots.
 
-- **Session plan**: `<session_dir>/plan.md`, `/plan show|view|set <text>|clear`
-  (`/plan <task>` enters plan mode), `GET/PUT/POST /api/sessions/:id/plan`. In plan mode the
-  agent can call `exit_plan_mode` to submit the plan for approval and switch to build mode.
-- **Durable queue**: `POST /api/sessions/:id/queue` (`manual?: bool`),
-  `PATCH /api/sessions/:id/queue/:qid`, `DELETE` (one or all), persisted in
-  `<session_dir>/queue.json` so it survives restarts. Regular queued prompts auto-drain;
-  `manual` items are owned by the GUI client. **Steering**: `POST /api/sessions/:id/steer`
-  or `/prompt` with `steer: true` while busy.
-- **Permissions**: `/permission safe|default|auto|never|yolo` (plus `sandbox` / `approval`
-  subcommands), `/permissions list|add|remove <allow|ask|deny> <pattern>`; saved rules use
-  mode `0600` in `.apsis/permissions.local.json`; approvals are logged to
-  `<session_dir>/approvals.jsonl`.
-- **Hooks**: events `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`,
-  `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `PreCompact`,
-  `PostCompact`, `Notification`, `SubagentStart`, `SubagentStop`. Types: `command` and `http`
-  (`url`, `headers`, `allowedEnvVars`); `onError: "deny"` makes failures fail-closed;
-  `updatedInput`, `updatedToolOutput`, and `additionalContext` are honored; `/hooks` lists
-  configured hooks.
-- **Skills**: six discovery roots, frontmatter `when_to_use`, `paths`, `context`,
-  `allowed-tools`, SHA-256 digest-gated catalog, and hot reload. Set
-  `skills_include_home_agents = false` in `.apsis/config.toml` to hide the shared
-  `~/.agents/skills` compatibility root while keeping `~/.apsis/skills` and workspace skills.
-- **Agents and commands**: `.apsis/agents/*.md` and `.apsis/commands/*.md` join the built-in
-  registries and `/api/agents`, `/api/commands`.
-- **Todo**: `active_form` and `blocked_by` fields in the checklist tool and GUI panel.
-- **Task board**: `task` tool with `create|update|get|list|delete` actions, persistent
-  `<session_dir>/tasks.json`, owner/dependency fields (`blocks`, `blocked_by`), statuses
-  `pending|in_progress|completed|cancelled`, and `/tasks` to print the board.
-- **CLI run**: `--output-format text|json|stream-json`, `--mode build|plan|goal`, `--effort`,
-  `--permission-mode safe|default|auto|never|yolo`; JSON modes end with a single
-  `{"type":"result","ok":...}` line.
-- **Workflows**: `.apsis/workflows/*.toml|json` DAGs with `depends_on`, `{{steps.<id>.output}}`
-  templates, `max_parallel` 1..16, timeouts/output caps, persisted runs; exposed via the
-  `workflow` tool, CLI, and `/api/workflows`.
-- **Remote**: `[remote]` bind/token configuration, bearer authentication for non-loopback
-  peers, `apsis-shell remote token|show`, and `--remote` daemon mode.
+</details>
 
-## Six KV-cache invariants
+<details>
+  <summary><strong>All 32 Built-In Slash Commands</strong></summary>
 
-1. **Stable leading prefix** — fixed `STATIC_SYSTEM_PROMPT` (852 chars) and 20 canonical tools
-   (`agent`, `bash`, `edit`, `exit_plan_mode`, `job`, `lsp`, `mcp`, `patch`, `question`, `read`,
-   `run_code`, `search`, `skill`, `task`, `todo`, `view_image`, `web_fetch`, `web_search`, `workflow`,
-   `write`) in strict alphabetical order; dynamic context (`cwd`, git branch, `AGENTS.md` up to
-   8 KiB, skills catalog, memory) is injected only into the first user message.
-2. **Verbatim round-trip** — `reasoning_content` and raw `tool_calls[].function.arguments` are
-   returned to the engine without repacking or normalization.
-3. **No side requests in the same slot** — session titles are generated locally and
-   deterministically; parallel subagents use the optional `secondary_engine_url`.
-4. **MTP / `dmax` unlock** — non-empty `tools[]`, `effort != off`, and `temperature = 0.0` by default.
-5. **Append-only history + insert-time spill** — large tool outputs are spilled to disk once at
-   insertion time; past messages are never rewritten retroactively.
-6. **Cache-safe compaction** — summarization replays the same prefix with a trailing user
-   instruction (`live` hit), then replaces the active slice with `<compacted-summary>` and
-   `<recent-messages>` (`base` hit).
-
-## Slash commands and TUI keys
+  <br />
 
 | Command | Purpose |
 |---|---|
 | `/help` | Show command list |
-| `/new`, `/clear` | Start a new session (keeps `base` KV) |
-| `/compact [instructions]` | Cache-safe compaction; optional instructions guide the summary |
-| `/plan [show\|view\|set <text>\|clear\|msg]`, `/build`, `/goal` | Plan mode and `plan.md` artifact, build mode, autonomous goal |
-| `/effort` | Change `reasoning_effort` (warns about KV miss) |
-| `/temp` | Set sampling temperature |
-| `/permission [safe\|default\|auto\|never\|yolo]` | Sandbox and approval preset |
-| `/permissions [list\|add\|remove ...]` | Manage wildcard permission rules |
-| `/autonomy [on\|off\|status]` | Full autonomy: FullAccess + Unattended |
-| `/hooks` | List configured hook events and counts |
-| `/tasks` | Show the persisted task board |
-| `/mcp`, `/skills` | Show/reload MCP servers and discovered skills |
-| `/sessions`, `/resume`, `/fork` (`/branch`) | Session management and branching |
-| `/undo`, `/rewind [N]`, `/diff` | Rewind turns and inspect/compare changes |
-| `/rename`, `/init`, `/context`, `/doctor` | Session metadata, AGENTS.md, context breakdown, diagnostics |
-| `/remember [type] <fact>`, `/memory [list\|search\|add\|forget\|consolidate\|auto]` | Project auto-memory |
-| `/plugins` | List plugins and validation errors |
-| `/prune` | Locally stub old large tool outputs (opt-in microcompact) |
+| `/new`, `/clear` | Start a new session (preserves `base` KV) |
+| `/compact [instructions]` | Cache-safe compaction; optional focus instructions |
+| `/prune [keep]` | Locally stub old large tool outputs (opt-in microcompact) |
+| `/plan [show\|view\|set <text>\|clear\|msg]` | Inspect/update `plan.md` or enter `Plan` mode |
+| `/build` | Switch to `Build` (execution) mode |
+| `/goal <goal\|off>` | Autonomous goal loop until `GOAL_COMPLETE` |
+| `/effort <off\|low\|high\|xhigh>` | Change `reasoning_effort` (warns about KV miss) |
+| `/temp <0..2>` | Set sampling temperature |
+| `/permission [safe\|default\|auto\|never\|yolo]` | Set sandbox/approval preset (also `sandbox` / `approval`) |
+| `/permissions [list\|add\|remove ...]` | Manage wildcard `allow\|ask\|deny` rules |
+| `/autonomy [on\|off\|status]` | Toggle full autonomy (`full_access` + `unattended`) |
+| `/mcp [reload]` | Inspect or reload configured MCP servers |
+| `/skills` | List discovered skills |
+| `/sessions` | List saved sessions |
+| `/resume <id>` | Open an existing session |
+| `/fork` (`/branch`) | Branch current session lineage |
+| `/undo` | Undo the last turn and restore file snapshots |
+| `/rewind [N]` | Rewind `N` turns and restore snapshots |
+| `/diff` | Inspect last-turn file changes |
+| `/rename <title>` | Rename the active session |
+| `/remember [type] <fact>` | Save a fact into project auto-memory |
+| `/memory [list\|search\|add\|forget\|consolidate\|auto]` | Manage project auto-memory |
+| `/plugins` | List installed plugins and validation errors |
+| `/init` | Generate starter `AGENTS.md` |
+| `/context` | Show token/context breakdown |
+| `/doctor` | Diagnose workspace, tools, MCP, skills, hooks, engine |
 | `/stats` | Open the per-step metrics view |
-| `/exit`, `/quit` | Exit the TUI |
+| `/hooks` | List configured hook events and handler counts |
+| `/tasks` | Render the persisted task board (`tasks.json`) |
+| `/exit` | Exit the TUI |
+
+</details>
+
+<details>
+  <summary><strong>TUI &amp; Blood GUI Keyboard Shortcuts</strong></summary>
+
+  <br />
+
+**Blood Desktop GUI**
+
+| Key | Action |
+|---|---|
+| `Ctrl+K` | Command palette (fuzzy search; All / Actions / Sessions tabs) |
+| `Ctrl+T` | Toggle Dark / Light theme (persisted in `~/.apsis/gui.prefs`) |
+| `Ctrl+L` | Toggle English / Russian locale (persisted in `~/.apsis/gui.prefs`) |
+| `Ctrl+C` | Copy active drag-selected transcript text to clipboard |
+| `Ctrl+/` | Grouped shortcut help overlay |
+| `Esc` (×2) | Arm "Esc again to stop", then cancel active turn |
+| `y` / `a` / `n` | Inline approval card: approve / always allow in session / reject with feedback |
+| `Up` / `Down` / `Enter` | Navigate session picker and command palette |
+
+**Interactive TUI**
 
 | Key | Action |
 |---|---|
 | `F1`, `Ctrl+G`, `Ctrl+/` | Keyboard shortcut help |
-| `Ctrl+P`, `Ctrl+K` | Command palette (filter by name/description, `Up/Down`, `Enter`) |
+| `Ctrl+P`, `Ctrl+K` | Command palette |
 | `Ctrl+R` | Saved sessions picker (`Enter` runs `/resume <id>`) |
 | `Ctrl+F` | Transcript filter (`Enter` apply, `Esc` clear) |
-| `Ctrl+L` | Clear the transcript view (session preserved) |
-| `Ctrl+S` | Toggle the metrics table (`/stats`) |
+| `Ctrl+L` | Clear transcript view (session preserved) |
+| `Ctrl+S` | Toggle per-step metrics table (`/stats`) |
 | `Shift+Tab` | Toggle `Build` / `Plan` mode |
-| `F2`, `Ctrl+B` | Show/hide the telemetry sidebar |
-| `Ctrl+T` | Expand/collapse the `reasoning_content` block |
+| `F2`, `Ctrl+B` | Show/hide telemetry sidebar |
+| `Ctrl+T` | Expand/collapse `reasoning_content` block |
 | `Tab` | Complete slash command |
-| `Up`, `Down` | Input history (or completion selection) |
-| `PgUp`, `PgDn`, mouse wheel | Scroll transcript |
-| `Ctrl+U`, `Ctrl+W` | Clear input / delete previous word |
-| `Esc` | Cancel the active turn / clear filter / close modal |
+| `Up` / `Down` | Input history or completion selection |
+| `PgUp` / `PgDn`, mouse wheel | Scroll transcript |
+| `Ctrl+U` / `Ctrl+W` | Clear input / delete previous word |
+| `Esc` | Cancel active turn / clear filter / close modal |
 | `Ctrl+C` | Interrupt generation or return to idle |
 
-## Code Mode / PTC (`run_code`)
+</details>
 
-The canonical `run_code({ code, timeout_ms? })` tool executes a JavaScript program on Node.js
-(requires `node` in `PATH`, or an explicit `APSIS_JS_RUNTIME`; Node's permission model is only
-used for Node) and lets the model call a chain of tools in one step through
-`await tools.<name>(args)`. Methods resolve to the string content and throw on `is_error`.
-The result is the program's `return` value (top-level `await` works); `console.log` is
-collected under `[console]`.
+<details>
+  <summary><strong>Environment Variables &amp; Config Keys</strong></summary>
 
-Tool calls go through the same pipeline as direct calls: permissions, hooks, plan mode,
-approvals, spill, `question`, snapshots/undo, todo, and diff metadata. Nested `run_code` is
-forbidden. Limits: 120 s default / 600 s max, 128 tool calls per program, code <= 64 KB, output
-<= 48 KB plus spill. Node runs with `--permission`, a scrubbed environment, and its own
-process group killed on timeout/cancel; `process`, `fetch`, `WebSocket`, `EventSource`, and
-`XMLHttpRequest` are hidden from user code. `run_code` is a mutating tool: blocked in plan mode
-and read-only sandbox, subject to approval policy.
+  <br />
 
-- **LSP (`lsp`)**: read-only tool with `diagnostics | definition | references | implementation | hover`.
-  Positions use 1-based line/character with UTF-16 offsets. Servers are configured under
-  `[lsp.servers.<id>]` (`command`, `args`, `extensions`, `language_id`, `env`,
-  `initialization_options`) or auto-detected from `PATH` (`rust-analyzer`, `pyright-langserver`/
-  `pylsp`, `typescript-language-server`, `gopls`, `clangd`, etc.). Each call runs a bounded
-  stdio JSON-RPC session, opens the file transiently, answers server requests, and shuts down
-  cleanly. Disable with `lsp.enabled = false` or `APSIS_LSP=0`.
-- **PDF and images in `view_image`**: `%PDF-` input returns `pdfinfo` metadata, text extracted
-  with `pdftotext -layout` for the selected pages (`pages: "1-3,5"`, first 8 pages by default,
-  max 8), and OCR via `pdftoppm` (150 dpi) + Tesseract when no text layer exists or
-  `ocr: true`. Raster images report dimensions/format/EXIF and optional OCR (`lang` en/rus).
-- **Shell AST and auto-mode classifier**: `shell_ast.rs` is a quote-aware tokenizer/parser
-  (pipes, lists, redirections, heredocs, `$(...)`, backticks, `<(...)`, ANSI-C `$'...'`,
-  nested substitutions, wrappers such as `env`/`sudo`/`nohup`/`timeout`/`xargs`/`sh -c`/
-  `find -exec`). Read-only fast paths, destructive/catastrophic detectors, and the
-  deterministic auto-mode classifier are built on it. In `approval_policy = "auto"`, risky
-  non-destructive commands become `Ask` with a reason; explicit allow/deny rules take
-  precedence, `Unattended` auto-approves, and plan mode blocks mutations. Disable with
-  `auto_classifier = false` or `APSIS_AUTO_CLASSIFIER=0`.
-- **Computer use (`cua.*` inside `run_code`)**: `cua.help()`, `list_windows`, `get_state`,
-  `focus_window`, `move`, `click`, `drag`, `scroll`, `type`, `key`,
-  `screenshot({ocr?,lang?,path?})`, `ocr({path,lang?})`. Linux X11/XWayland via `wmctrl`,
-  `xdotool`, ImageMagick `import`, and Tesseract. Every call passes through the permission,
-  hook, and approval pipeline as `toolName="cua"`.
+Precedence: **CLI flags &gt; environment variables &gt; `<workspace>/.apsis/config.toml` &gt; `~/.apsis/config.toml` &gt; defaults**.
 
-## Plugins and auto-memory
+| Variable | Purpose |
+|---|---|
+| `APSIS_API` | Override `engine_url` (default `http://127.0.0.1:8789`) |
+| `APSIS_MODEL` | Override model id (default `qwen4-35b-a3b`) |
+| `APSIS_EFFORT` | Override `reasoning_effort` (`off\|low\|high\|xhigh`) |
+| `APSIS_DAEMON` | Override daemon bind/target (`127.0.0.1:8790`) |
+| `APSIS_REMOTE_BIND` / `APSIS_REMOTE_TOKEN` | Override `[remote]` bind address and bearer token |
+| `APSIS_THEME` / `APSIS_LANG` (`APSIS_LOCALE`) | Override GUI theme (`dark\|light`) and locale (`en\|ru`) |
+| `APSIS_DEMO` / `APSIS_SHELL_VIEW` | Launch GUI in synthetic demo mode / initial tab (`agent\|monitor\|extensions`) |
+| `APSIS_GUI_PORT` / `APSIS_SHELL_PORT` | Override GUI/daemon loopback port |
+| `APSIS_JS_RUNTIME` | Explicit JS runtime path for `run_code` (defaults to `node` in `PATH`) |
+| `APSIS_LSP` | Set `0` to disable `lsp` tool |
+| `APSIS_AUTO_CLASSIFIER` | Set `0` to disable deterministic shell auto-mode classifier |
+| `APSIS_AUTO_MEMORY` | Set `0` to disable automatic memory capture &amp; consolidation |
 
-- **Plugins**: `.apsis/plugins/<name>/plugin.json` (or `.claude-plugin/plugin.json`, project
-  and user roots) can combine `commands`, `agents`, `skills`, `hooks`, `mcp`/`mcpServers`, and
-  `instructions`; paths must stay inside the plugin root; hooks can use
-  `${APSIS_PLUGIN_ROOT}`/`${CLAUDE_PLUGIN_ROOT}`. Inspect with `apsis-shell plugins [--json]`,
-  `/plugins`, or `GET /api/plugins`.
-- **Local marketplace**: `~/.apsis/marketplace.json` and `<workspace>/.apsis/marketplace.json`
-  (`{"plugins":[{"name","version","description","source"|"path"|"url"}]}`).
-  `apsis-shell plugins search [q]` lists installed and catalog entries;
-  `apsis-shell plugins install <name|dir|git-url> [--name N] [--force]` copies and validates a
-  plugin into `.apsis/plugins/`; `remove` and `scaffold <name>` manage them. Arbitrary plugin
-  UI widgets are intentionally not loaded: the Blood GUI remains a fixed 1:1 design; plugin
-  commands appear in the palette and skills/agents in the registries.
-- **Auto-memory**: `.apsis/memory/{user,feedback,project,reference}.md` plus a generated
-  `MEMORY.md` index. Explicit `Remember that ...` directives (including the localized Russian
-  phrase accepted by the parser) are saved automatically (`auto_memory = false` or
-  `APSIS_AUTO_MEMORY=0` disables), deduplicated and consolidated with 24-per-type / 64-total
-  limits; `/memory consolidate` triggers manually.
+Key `.apsis/config.toml` fields: `engine_url`, `secondary_engine_url`, `model`, `profile` (`256k-turbo` default recommended; `256k-zs` for native MTP), `effort` (`high`), `temperature` (`0.0`), `context_window` (`262144`), `compact_threshold_ratio` (`0.85`), `compact_headroom_tokens` (`24576`), `compact_quote_tokens` (`3072`), `microcompact_ratio` (`0.0`), `microcompact_keep_last` (`4`), `spill_max_bytes` (`12288`), `read_default_lines` (`300`), `read_max_bytes` (`24576`), `bash_timeout_ms` (`60000`), `max_parallel_tool_calls` (`10`), `sandbox_mode` (`workspace_write`), `approval_policy` (`auto`), `daemon_bind` (`127.0.0.1:8790`), `sessions_dir`, `skills_dirs`, `skills_include_home_agents` (`true`), `auto_memory` (`true`), `auto_classifier` (`true`), `[permissions]`, `[lsp]`, `[remote]`, `engine_bin`, `engine_script`.
 
-## Build and test
+</details>
+
+<details>
+  <summary><strong>Repository Layout &amp; Build / Test Commands</strong></summary>
+
+  <br />
+
+```text
+shell/
+├── crates/
+│   ├── apsis-shell-core/     24 modules + 9 tool modules: prefix, CacheGuard, EngineClient,
+│   │                         sessions, permissions, shell_ast, hooks, MCP, skills, plugins,
+│   │                         memory, code_mode, cua, lsp, workflow, subagent, agent
+│   ├── apsis-shell-daemon/   `apsis-shelld`: HTTP/1.1 + SSE API, schedules, remote auth (4 files)
+│   └── apsis-shell-cli/      `apsis-shell`: TUI, headless run, ACP v1, GUI launch, bench-prefix
+├── gui/                      12-file native Blood GPU console (Agent / Monitor / MCP & Skills)
+└── launcher/                 `apsis-app`, `install.sh`, SVG icons
+```
 
 ```bash
+# Rust workspace tests (196 passed; 0 failed)
 cargo test --release --workspace
+
+# Blood desktop GUI check & build
+./gui/build.sh check apsis_shell.main
+./gui/build.sh build apsis_shell.main -o bin/apsis-shell-gui
+
+# Companion Blood console test suite
 cd ../forge && BLOOD_OFFLINE=1 ./build.sh test apps/apsis-forge/console_tests.blood
 ```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for Mermaid diagrams, the complete daemon API reference, core wire quirks, and headless GUI rendering instructions.
+
+</details>
+
+<br />
+
+<p align="center">
+  <sub>MIT License &middot; See <a href="../LICENSE"><code>LICENSE</code></a> &middot; <a href="ARCHITECTURE.md">Architecture</a> &middot; <a href="../core/README.md">Apsis Core</a> &middot; <a href="../forge/README.md">Apsis Forge</a></sub>
+</p>
