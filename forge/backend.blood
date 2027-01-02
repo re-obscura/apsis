@@ -717,9 +717,9 @@ priv struct EngineArg {
 priv fn build_engine_shell_cmd(variant_id: str, profile: ProfileKind, drafter: DrafterKind, port: u16) -> str {
     // Respect presence-only env vars (LMX_NOTURBO, LMX_ZS_BAR, LMX_KV_HOST): NEVER pass =0!
     let eff_profile: ProfileKind = match drafter {
-        .Mtp => profile
-        .Off => profile
-        _ => ProfileKind.Safe512k
+        .Mtp => if profile is .Turbo256k { ProfileKind.Zs256k } else { profile }
+        .Off => if profile is .Turbo256k { ProfileKind.Zs256k } else { profile }
+        _ => if profile is .Safe512k { ProfileKind.Safe512k } else { ProfileKind.Turbo256k }
     }
     let env_prefix = "LMX_MODELS=${MODELS_DIR}"
     match drafter {
@@ -733,7 +733,11 @@ priv fn build_engine_shell_cmd(variant_id: str, profile: ProfileKind, drafter: D
         }
         _ => {
             let dd = drafter_dir(drafter)
-            env_prefix.push(" LMX_MTP_API=0 LMX_DRAFTER=${dd}")
+            if eff_profile is .Safe512k {
+                env_prefix.push(" LMX_MTP_API=0 LMX_DRAFTER=${dd}")
+            } else {
+                env_prefix.push(" LMX_DRAFTER=${dd}")
+            }
         }
     }
     let prof_s = profile_cli(eff_profile)

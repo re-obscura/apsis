@@ -9,7 +9,7 @@ pub const QWEN4_DIR: str = "/home/reobscura/apsis/models/qwen4-35b-a3b"
 pub enum Tab { System, Model, Launch }
 
 @derive(Copy, Eq, Show)
-pub enum ProfileKind { Zs256k, Fast256k, Safe512k }
+pub enum ProfileKind { Turbo256k, Zs256k, Fast256k, Safe512k }
 
 @derive(Copy, Eq, Show)
 pub enum DrafterKind { Mtp, TurboUniversal, TurboDari, Turbo, TurboInco, Off }
@@ -224,8 +224,8 @@ pub struct State {
     pub variants: Vec<VariantSpec> = []
     pub drafters: Vec<DrafterSpec> = []
     pub selected_variant: u64 = 0u64
-    pub profile: ProfileKind = .Zs256k
-    pub drafter: DrafterKind = .Mtp
+    pub profile: ProfileKind = .Turbo256k
+    pub drafter: DrafterKind = .TurboUniversal
     pub effort: EffortKind = .Off
     pub port: u16 = 8789u16
     pub stats: EngineStats = EngineStats {}
@@ -728,6 +728,7 @@ pub fn system_snapshot(s: State) -> SystemSnapshot {
 
 pub fn profile_cli(p: ProfileKind) -> str {
     match p {
+        .Turbo256k => "256k-turbo"
         .Zs256k => "256k-zs"
         .Fast256k => "256k"
         .Safe512k => "512k"
@@ -736,6 +737,7 @@ pub fn profile_cli(p: ProfileKind) -> str {
 
 pub fn profile_label(p: ProfileKind) -> str {
     match p {
+        .Turbo256k => "256K-TURBO"
         .Zs256k => "256K-ZS"
         .Fast256k => "256K"
         .Safe512k => "512K"
@@ -744,6 +746,7 @@ pub fn profile_label(p: ProfileKind) -> str {
 
 pub fn profile_ctx(p: ProfileKind) -> u64 {
     match p {
+        .Turbo256k => 262144u64
         .Zs256k => 262144u64
         .Fast256k => 262144u64
         .Safe512k => 524288u64
@@ -834,8 +837,10 @@ pub fn default_drafters() -> Vec<DrafterSpec> {
     ds
 }
 
-// Calibrated to real RTX 2060 6 GB + Ryzen 7 5700G + IQ3_S measurements:
-//   256k-zs: 68.9 @ 11.7K, 62.1 @ 36.5K, 55.2 @ 252K, 2420 slots, 2.27 tok/ver.
+// Calibrated to real RTX 2060 6 GB + Ryzen 7 5700G + IQ3_S Wave 4 measurements:
+//   256k-turbo (Turbo Univ): 104.8 @ 15.9K, 103.1 @ 46.1K, 76.7 @ 1.7K, 2262 slots, 2.75 tok/ver.
+//   256k-zs (MTP):           76.6 @ 15.9K, 83.5 @ 46.1K, 70.9 @ 1.7K, 2557 slots, 2.27 tok/ver.
+//   base252 scales realistically from the measured 46.1K rates (~88.0 turbo, ~70.9 zs).
 // Scales smoothly for other VRAM/RAM/quant/profile/drafter selections.
 pub fn estimate(hw: HardwareInfo, v: VariantSpec, p: ProfileKind, d: DrafterKind) -> Estimate {
     let usable = clamp_f32(hw.gpu_usable_gb - hw.gpu_used_idle_gb, 1.0, 48.0)
@@ -843,33 +848,34 @@ pub fn estimate(hw: HardwareInfo, v: VariantSpec, p: ProfileKind, d: DrafterKind
     let dp4a_mult: f32 = if hw.gpu_dot8 { 1.0 } else { 0.84 }
 
     let (base11, base36, base252, prof_slots, base_kv, tpv_base): (f32, f32, f32, f32, f32, f32) = match p {
-        .Zs256k => (68.9, 62.1, 55.2, 2420.0, 0.62, 2.27)
+        .Turbo256k => (104.8, 103.1, 88.0, 2262.0, 0.62, 2.75)
+        .Zs256k => (76.6, 83.5, 70.9, 2557.0, 0.62, 2.27)
         .Fast256k => (61.2, 55.8, 49.0, 2380.0, 0.62, 2.22)
         .Safe512k => (51.6, 48.4, 42.8, 1980.0, 1.18, 1.95)
     }
 
     let draft_mult: f32 = match d {
-        .Mtp => 1.00
-        .TurboUniversal => if p is .Safe512k { 1.04 } else { 0.94 }
-        .TurboDari => if p is .Safe512k { 1.02 } else { 0.92 }
-        .Turbo => if p is .Safe512k { 1.00 } else { 0.90 }
-        .TurboInco => if p is .Safe512k { 0.98 } else { 0.88 }
+        .Mtp => if p is .Turbo256k { 0.80 } else { 1.00 }
+        .TurboUniversal => if p is .Turbo256k { 1.00 } else if p is .Safe512k { 1.04 } else { 0.94 }
+        .TurboDari => if p is .Turbo256k { 0.98 } else if p is .Safe512k { 1.02 } else { 0.92 }
+        .Turbo => if p is .Turbo256k { 0.96 } else if p is .Safe512k { 1.00 } else { 0.90 }
+        .TurboInco => if p is .Turbo256k { 0.94 } else if p is .Safe512k { 0.98 } else { 0.88 }
         .Off => 0.52
     }
 
     let tpv: f32 = match d {
-        .Mtp => tpv_base
-        .TurboUniversal => 2.15
-        .TurboDari => 2.08
-        .Turbo => 2.02
-        .TurboInco => 1.96
+        .Mtp => if p is .Turbo256k { 2.27 } else { tpv_base }
+        .TurboUniversal => if p is .Turbo256k { tpv_base } else { 2.15 }
+        .TurboDari => if p is .Turbo256k { 2.60 } else { 2.08 }
+        .Turbo => if p is .Turbo256k { 2.50 } else { 2.02 }
+        .TurboInco => if p is .Turbo256k { 2.40 } else { 1.96 }
         .Off => 1.00
     }
 
     let vram_turbo: f32 = match d {
         .Mtp => 0.0
         .Off => 0.0
-        _ => 0.74
+        _ => if p is .Turbo256k { 0.37 } else { 0.74 }
     }
 
     let is_small = v.model_id == "lfm2.5-8b-a1b" || v.model_id == "deepseek-r1-14b"
@@ -877,8 +883,11 @@ pub fn estimate(hw: HardwareInfo, v: VariantSpec, p: ProfileKind, d: DrafterKind
     let vram_kv: f32 = if is_small { 0.42 } else { base_kv }
     let cache_avail = clamp_f32(usable - vram_base - vram_kv - vram_turbo - 0.12, 0.0, 40.0)
     let slot_per_gb: f32 = if v.quant.starts_with("IQ4_XS") { 620.0 } else if v.quant.starts_with("Q4_K_M") { 570.0 } else if v.quant.starts_with("IQ2_XXS") { 1050.0 } else { 805.0 }
-    let raw_slots = if p is .Zs256k && v.quant.starts_with("IQ3_S") && d is .Mtp && hw.gpu_usable_gb > 5.5 && hw.gpu_usable_gb < 6.1 && hw.gpu_used_idle_gb < 0.08 {
-        2420.0
+    let is_ref_2060 = hw.gpu_usable_gb > 5.5 && hw.gpu_usable_gb < 6.1 && hw.gpu_used_idle_gb < 0.08
+    let raw_slots = if p is .Turbo256k && v.quant.starts_with("IQ3_S") && !(d is .Mtp) && !(d is .Off) && is_ref_2060 {
+        2262.0
+    } else if p is .Zs256k && v.quant.starts_with("IQ3_S") && d is .Mtp && is_ref_2060 {
+        2557.0
     } else if is_small {
         clamp_f32(cache_avail * 320.0, 64.0, 541.0)
     } else {

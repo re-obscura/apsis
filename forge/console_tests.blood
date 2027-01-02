@@ -76,29 +76,53 @@ test "estimate matches calibrated RTX 2060 numbers" {
     assert vs.len() == 2u64
     assert vs[0u64].id == "sc117-gsq-iq3_s"
     assert vs[1u64].id == "sc117-ud-iq4_xs"
+    let turbo = estimate(hw, vs[0u64], .Turbo256k, .TurboUniversal)
+    assert turbo.tok_11k > 104.0 && turbo.tok_11k < 105.5
+    assert turbo.tok_36k > 102.5 && turbo.tok_36k < 104.0
+    assert turbo.tok_252k >= 85.0 && turbo.tok_252k <= 90.0
+    assert turbo.slots == 2262u64
+    assert turbo.fits && turbo.verdict == "OPTIMAL"
     let est = estimate(hw, vs[0u64], .Zs256k, .Mtp)
-    assert est.tok_252k > 55.0 && est.tok_252k < 56.0
-    assert est.slots == 2420u64
+    assert est.tok_11k > 76.0 && est.tok_11k < 77.5
+    assert est.tok_36k > 83.0 && est.tok_36k < 84.0
+    assert est.tok_252k > 70.0 && est.tok_252k < 72.0
+    assert est.slots == 2557u64
     assert est.fits && est.verdict == "OPTIMAL"
     let safe = estimate(hw, vs[0u64], .Safe512k, .Mtp)
     assert safe.tok_252k < est.tok_252k
+    assert est.tok_252k < turbo.tok_252k
 }
 
 test "build_engine_shell_cmd uses profile and model path" {
+    let turbo_def = build_engine_shell_cmd("sc117-gsq-iq3_s", .Turbo256k, .TurboUniversal, 8789u16)
+    assert turbo_def.contains("LMX_MODELS=${MODELS_DIR}")
+    assert turbo_def.contains("LMX_DRAFTER=turbo-universal")
+    assert !turbo_def.contains("LMX_MTP_API=0")
+    assert turbo_def.contains("--profile 256k-turbo")
+    assert turbo_def.contains("--variant sc117-gsq-iq3_s")
+    assert turbo_def.contains("exec /home/reobscura/apsis/core/target/release/apsis-core api")
     let cmd = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .Mtp, 8789u16)
     assert cmd.contains("LMX_MODELS=${MODELS_DIR}")
     assert cmd.contains("--profile 256k-zs")
     assert cmd.contains("--variant sc117-gsq-iq3_s")
-    assert cmd.contains("exec /home/reobscura/apsis/core/target/release/apsis-core api")
+    let mtp_from_turbo = build_engine_shell_cmd("sc117-gsq-iq3_s", .Turbo256k, .Mtp, 8789u16)
+    assert mtp_from_turbo.contains("--profile 256k-zs")
     let safe = build_engine_shell_cmd("sc117-gsq-iq3_s", .Safe512k, .Mtp, 8789u16)
     assert safe.contains("LMX_MTP_API=1 LMX_NOTURBO=1")
     assert safe.contains("--profile 512k")
     let turbo = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .TurboDari, 8789u16)
-    assert turbo.contains("LMX_MTP_API=0 LMX_DRAFTER=turbo-dari")
-    assert turbo.contains("--profile 512k")
-    let off = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .Off, 8789u16)
+    assert turbo.contains("LMX_DRAFTER=turbo-dari")
+    assert !turbo.contains("LMX_MTP_API=0")
+    assert turbo.contains("--profile 256k-turbo")
+    let turbo_512 = build_engine_shell_cmd("sc117-gsq-iq3_s", .Safe512k, .TurboDari, 8789u16)
+    assert turbo_512.contains("LMX_MTP_API=0 LMX_DRAFTER=turbo-dari")
+    assert turbo_512.contains("--profile 512k")
+    let off = build_engine_shell_cmd("sc117-gsq-iq3_s", .Turbo256k, .Off, 8789u16)
     assert off.contains("LMX_MTP_API=0 LMX_NOTURBO=1")
     assert off.contains("--profile 256k-zs")
+    let off_zs = build_engine_shell_cmd("sc117-gsq-iq3_s", .Zs256k, .Off, 8789u16)
+    assert off_zs.contains("LMX_MTP_API=0 LMX_NOTURBO=1")
+    assert off_zs.contains("--profile 256k-zs")
 }
 
 test "parse_stats_json accepts real engine integer fields and null error" {
@@ -215,16 +239,16 @@ test "system_snapshot covers all 6 Screen 1 states" {
     let opt = system_snapshot(s)
     assert opt.kind is .Optimal
     assert opt.verdict == "Optimal" && opt.rating == 4u64
-    assert opt.slots == 2420u64 && opt.tok_s > 55.0
+    assert opt.slots == 2262u64 && opt.tok_s > 80.0
     assert opt.cpu_line.contains("8 / 16")
-    assert opt.profile_line.contains("256K-ZS")
+    assert opt.profile_line.contains("256K-TURBO")
 
     s.sys_preview = .Supported
     s.monitor_on_dgpu_preview = true
     let sup = system_snapshot(s)
     assert sup.kind is .Supported && sup.dgpu_on
     assert sup.verdict == "Supported" && sup.rating == 3u64
-    assert sup.slots == 1880u64 && sup.tok_s < opt.tok_s
+    assert sup.slots == 1722u64 && sup.tok_s < opt.tok_s
 
     s.sys_preview = .Limited
     let lim = system_snapshot(s)

@@ -473,7 +473,7 @@ pub fn draw_picker_layer(s: State, total_w: f32, total_h: f32, alpha: f32, dy: f
                     }
                     v.row("t_ctx", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
                         v.text("l", "Context", st_text(mut v, c_whisper().with_alpha(a), 11.5, F_SANS))
-                        tune_tab_p(mut v, "tp0", "256K", .Zs256k, !(s.profile is .Safe512k))
+                        tune_tab_p(mut v, "tp0", "256K", if s.drafter is .Mtp { .Zs256k } else { .Turbo256k }, !(s.profile is .Safe512k))
                         tune_tab_p(mut v, "tp1", "512K", .Safe512k, s.profile is .Safe512k)
                     }
                 }
